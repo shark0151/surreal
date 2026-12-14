@@ -793,7 +793,8 @@ bool blocked(vec3 o, vec3 d, float reach) {
 	return walk_world(o, d, reach, n, true) >= 0;
 }
 
-// The radiance cache. A slot's key is a fingerprint of its cell (0: empty); its cell holds where it was first hit
+// The radiance cache. A slot's key is a fingerprint of its cell (odd; 0: empty, CACHE_FREED: a cell was freed there,
+// which a search for another key must step past, not stop at); its cell holds where it was first hit
 // (w: the frame a pixel's ray last used it), its normal (w: refinements so far), its albedo, the bounce light arriving
 // (a running mean, as the GI buffer holds it) and the light leaving it.
 layout(std430, set = 0, binding = 6) restrict buffer CacheKeys {
@@ -811,6 +812,9 @@ layout(std430, set = 0, binding = 7) restrict buffer CacheCells {
 	Cell c[];
 }
 cells;
+const uint CACHE_FREED = 2u;
+// Whether the world_light being worked out is for a pixel's ray: the cells it reads stay alive.
+bool reading_for_pixels = false;
 
 uint hash_u(uint x) {
 	x ^= x >> 16;
@@ -832,15 +836,24 @@ int cache_slot(vec3 x, vec3 n, bool claim, out bool claimed) {
 	uint facing = a.x > a.y && a.x > a.z ? (n.x > 0.0 ? 0u : 1u) : (a.y > a.z ? (n.y > 0.0 ? 2u : 3u) : (n.z > 0.0 ? 4u : 5u));
 	uint h = hash_u(uint(cell.x) + hash_u(uint(cell.y) + hash_u(uint(cell.z) + hash_u(facing * 8u + level))));
 	uint key = hash_u(h ^ 0x9e3779b9u) | 1u;
+	int freed = -1; // the first freed slot passed, reused when claiming
 	for (uint i = 0u; i < 8u; i++) {
 		uint slot = (h + i) & f.cache.y;
 		uint was = cache_keys.k[slot];
 		if (was == key) {
 			return int(slot);
 		}
+		if (was == CACHE_FREED) {
+			freed = freed < 0 ? int(slot) : freed;
+			continue;
+		}
 		if (was == 0u) {
 			if (!claim) {
 				return -1;
+			}
+			if (freed >= 0 && atomicCompSwap(cache_keys.k[freed], CACHE_FREED, key) == CACHE_FREED) {
+				claimed = true;
+				return freed;
 			}
 			was = atomicCompSwap(cache_keys.k[slot], 0u, key);
 			if (was == 0u) {
@@ -851,6 +864,10 @@ int cache_slot(vec3 x, vec3 n, bool claim, out bool claimed) {
 				return int(slot);
 			}
 		}
+	}
+	if (claim && freed >= 0 && atomicCompSwap(cache_keys.k[freed], CACHE_FREED, key) == CACHE_FREED) {
+		claimed = true;
+		return freed;
 	}
 	return -1;
 }
@@ -877,6 +894,9 @@ vec3 smooth_cache(vec3 x, vec3 n, bool leaving) {
 			uint was = cache_keys.k[slot];
 			if (was == key) {
 				if (cells.c[slot].normal.w > 0.5) {
+					if (reading_for_pixels) {
+						cells.c[slot].pos.w = uintBitsToFloat(f.cache.x);
+					}
 					vec3 w3 = mix(1.0 - t, t, vec3(o));
 					float w = w3.x * w3.y * w3.z;
 					sum += vec4((leaving ? cells.c[slot].outgoing.rgb : cells.c[slot].incoming.rgb) * w, w);
@@ -1026,6 +1046,7 @@ bool in_glow(int hit, vec3 x) {
 }
 
 vec3 world_light(vec3 x, vec3 n, int hit, sampler2D depth_tex, sampler2D color_tex, bool from_pixels, bool with_glow, bool sharp) {
+	reading_for_pixels = from_pixels;
 	// The hit triangle's own color, if it has one (read before any shadow ray traces again).
 	vec3 triangle = traced_albedo;
 	// Without with_glow only the emissives sampled directly go without their glow here (it would count them twice);
@@ -1117,7 +1138,10 @@ vec3 world_light(vec3 x, vec3 n, int hit, sampler2D depth_tex, sampler2D color_t
 			}
 		}
 	}
-	return glow + albedo * direct_light(x, n);
+	// No refined cell here yet (just claimed, or not refined): the neighbors' bounce light, or a shaded point would be
+	// black until its cell catches up.
+	vec3 bounce = f.cache.z != 0u ? smooth_cache(x, n, false) : vec3(0.0);
+	return glow + albedo * (direct_light(x, n) + bounce);
 }
 
 )"
@@ -1584,16 +1608,20 @@ void main() {
 	vec4 result = now;
 	float stat_was_a = -1.0; // the history's hit fraction before this frame's blend (-1: none)
 	vec3 m = vec3(l, l * l, 1.0); // mean, mean of the square, frames of history
+	float fast = l; // a short running mean of the brightness, beside the long one
 	if (pc.history.x != 0) {
 		float expected;
 		vec2 pp = prev_pixel(p, expected);
 		if (on_screen(pp)) {
-			vec2 uv = (pp + 0.5) / vec2(f.sizes.xy);
+			// Where the texel was in the history: its own center, moved as far as its point moved on screen (in history
+			// texels), so a still texel reads exactly itself.
+			vec2 uv = (vec2(px) + 0.5 + (pp - vec2(fp)) * vec2(f.sizes.zw) / vec2(f.sizes.xy)) / vec2(f.sizes.zw);
 			float was = texture(prev_depth_tex, uv).r;
 			if (abs(was - expected) < 0.05 * expected) {
 				vec4 was_light = texture(prev_accum, uv);
-				vec3 was_m = texture(prev_moments, uv).xyz;
-				if (!any(isnan(was_light)) && !any(isnan(was_m))) {
+				vec4 was_m4 = texture(prev_moments, uv);
+				vec3 was_m = was_m4.xyz;
+				if (!any(isnan(was_light)) && !any(isnan(was_m4))) {
 					// A surface just uncovered takes its first frames at full weight, then settles to a long average: about
 					// 20 frames with the camera still, down to 6 while it moves (pc.history.y, by its speed). The rays
 					// read last frame's image, so light builds and fades through the history bounce after bounce: kept
@@ -1601,6 +1629,13 @@ void main() {
 					// on the tunnel's floor for seconds. Long while still, so a room lit through small windows (a few
 					// rays in a hundred reach the sky) stays smooth.
 					float frames = min(was_m.z + 1.0, 32.0);
+					// Anti-lag: where the short mean has left the long one by more than the noise explains, the light
+					// really changed (something moved past, a light switched): the long history is cut short.
+					fast = mix(was_m4.w, l, 0.3);
+					float sigma = sqrt(max(was_m.y - was_m.x * was_m.x, 0.0));
+					float allowed = 1.2 * sigma + 0.01 + 0.05 * max(fast, was_m.x);
+					float lag = clamp((abs(fast - was_m.x) - allowed) / allowed, 0.0, 1.0);
+					frames = mix(frames, 2.0, lag);
 					float alpha = max(1.0 / frames, 1.0 / float(max(pc.history.y, 1)));
 					stat_was_a = was_light.a;
 					result = mix(was_light, now, alpha);
@@ -1633,7 +1668,7 @@ void main() {
 	}
 	imageStore(accum, px, result);
 	imageStore(accum_depth, px, vec4(-p.z));
-	imageStore(moments, px, vec4(m, 0.0));
+	imageStore(moments, px, vec4(m, fast));
 	imageStore(variance, px, vec4(var));
 }
 )",
@@ -1701,6 +1736,20 @@ void main() {
 			w *= exp(-plane / (0.02 + 0.01 * z));
 			w *= pow(max(dot(n, nq), 0.0), 32.0);
 			w *= exp(-abs(luminance(cq.rgb) - lc) / sigma);
+			// The same plane isn't the same surface when something stands between them on screen (the floor on both
+			// sides of a wall): checked at a few points between the two, against the plane's depth there.
+			if (pc.step.x * max(abs(x), abs(y)) >= 2) {
+				for (int s = 1; s <= 3; s++) {
+					float t = float(s) * 0.25;
+					ivec2 m = px + ivec2(round(vec2(x, y) * float(pc.step.x) * t));
+					float zm = texelFetch(accum_depth_tex, m, 0).r;
+					float expected = 1.0 / mix(1.0 / z, 1.0 / zq, t);
+					if (zm > 0.0 && zm < expected * 0.95 - 0.05) {
+						w = 0.0;
+						break;
+					}
+				}
+			}
 			sum += cq * w;
 			weights += w;
 			var_sum += texelFetch(variance_in, q, 0).r * w * w;
@@ -1927,10 +1976,27 @@ void main() {
 		float expected;
 		vec2 pp = prev_pixel(p, expected);
 		if (on_screen(pp)) {
-			vec2 uv = (pp + 0.5) / vec2(f.sizes.xy);
+			// As in the diffuse history: the texel's own center, moved by its point's motion.
+			vec2 uv = (vec2(px) + 0.5 + (pp - vec2(fp)) * vec2(pc.size.xy) / vec2(f.sizes.xy)) / vec2(pc.size.xy);
 			float was = texture(prev_depth_tex, uv).r;
 			vec4 was_light = texture(prev_accum, uv);
 			if (abs(was - expected) < 0.05 * expected && !any(isnan(was_light))) {
+				// The history is reprojected by the surface, but a reflection moves across it as the camera moves: it's
+				// clamped to what this frame's rays around the texel found, as TAA does, tightly on a mirror (its rays
+				// barely vary), looser on rougher surfaces, whose rays are noisy.
+				vec4 mean = vec4(0.0);
+				vec4 sq = vec4(0.0);
+				for (int y = -1; y <= 1; y++) {
+					for (int x = -1; x <= 1; x++) {
+						vec4 c = texelFetch(trace_tex, clamp(px + ivec2(x, y), ivec2(0), pc.size.xy - 1), 0);
+						mean += c;
+						sq += c * c;
+					}
+				}
+				mean /= 9.0;
+				vec4 sigma = sqrt(max(sq / 9.0 - mean * mean, vec4(0.0)));
+				float gamma = mix(1.25, 3.0, min(rough * 4.0, 1.0));
+				was_light = clamp(was_light, mean - gamma * sigma, mean + gamma * sigma);
 				// Blended with each side weighted down by its brightness (as tone mapped), so a lone bright ray (a
 				// light, a glint) doesn't flare the accumulated reflection for frames.
 				float take = mix(0.45, 0.06, min(sqrt(rough * 2.5), 1.0));
@@ -1961,12 +2027,12 @@ layout(set = 0, binding = 2) uniform sampler2D color_tex;
 void main() {
 	// A quarter of the slots a frame (each cell takes a ray every fourth frame: it feeds a running mean anyway).
 	uint slot = (gl_GlobalInvocationID.y * 512u + gl_GlobalInvocationID.x) * 4u + (f.cache.x & 3u);
-	if (slot > f.cache.y || cache_keys.k[slot] == 0u) {
+	if (slot > f.cache.y || (cache_keys.k[slot] & 1u) == 0u) {
 		return;
 	}
 	Cell cell = cells.c[slot];
 	if (f.cache.x - floatBitsToUint(cell.pos.w) > 600u) {
-		cache_keys.k[slot] = 0u;
+		cache_keys.k[slot] = CACHE_FREED;
 		return;
 	}
 	vec3 n = normalize(cell.normal.xyz);
@@ -2415,7 +2481,7 @@ void PhysXGIEffect::_read_debug_cells(RenderingDevice *p_rd, const Vector3 &p_ca
 	const float *c = reinterpret_cast<const float *>(cells.ptr());
 	LocalVector<DebugCell> found;
 	for (int i = 0; i < CACHE_SLOTS; i++) {
-		if (k[i] == 0) {
+		if ((k[i] & 1u) == 0) { // empty, or a freed slot
 			continue;
 		}
 		const float *cell = c + i * 20; // pos, normal, albedo, incoming, outgoing
