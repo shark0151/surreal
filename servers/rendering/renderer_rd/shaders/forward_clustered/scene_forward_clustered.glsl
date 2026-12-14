@@ -1034,7 +1034,12 @@ layout(location = 0) out vec4 frag_color;
 #endif // RENDER DEPTH
 
 #ifdef MOTION_VECTORS
+#if defined(MODE_RENDER_DEPTH) && !defined(MODE_RENDER_VOXEL_GI)
+// The depth pre-pass with normal and roughness: the attachment after them.
+layout(location = 1) out vec2 motion_vector;
+#else
 layout(location = 2) out vec2 motion_vector;
+#endif
 #endif
 
 #include "../scene_forward_aa_inc.glsl"

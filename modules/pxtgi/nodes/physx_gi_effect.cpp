@@ -1566,7 +1566,7 @@ void main() {
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 @COMMON@
 layout(push_constant, std430) uniform Params {
-	ivec4 history; // x: there is history, y: the frames the history settles to (fewer while the camera moves)
+	ivec4 history; // x: there is history, y: the frames the history settles to (fewer while the camera moves), z: velocity_tex is valid
 }
 pc;
 layout(set = 0, binding = 0) uniform sampler2D trace_tex;
@@ -1578,6 +1578,7 @@ layout(r32f, set = 0, binding = 5) uniform restrict writeonly image2D accum_dept
 layout(set = 0, binding = 6) uniform sampler2D prev_moments;
 layout(rgba32f, set = 0, binding = 7) uniform restrict writeonly image2D moments;
 layout(r32f, set = 0, binding = 8) uniform restrict writeonly image2D variance;
+layout(set = 0, binding = 14) uniform sampler2D velocity_tex;
 // The stats view (PXTGI3D debug_view 3, f.debug_ray.w): counters summed over the frame, read back after the resolve.
 layout(std430, set = 0, binding = 16) restrict buffer Stats {
 	uint s[];
@@ -1612,6 +1613,9 @@ void main() {
 	if (pc.history.x != 0) {
 		float expected;
 		vec2 pp = prev_pixel(p, expected);
+		if (pc.history.z != 0) {
+			pp = vec2(fp) + texelFetch(velocity_tex, fp, 0).xy * vec2(f.sizes.xy); // moving objects too
+		}
 		if (on_screen(pp)) {
 			// Where the texel was in the history: its own center, moved as far as its point moved on screen (in history
 			// texels), so a still texel reads exactly itself.
@@ -1945,7 +1949,7 @@ void main() {
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 @COMMON@
 layout(push_constant, std430) uniform Params {
-	ivec4 size; // xy: the reflection texture, z: there is history
+	ivec4 size; // xy: the reflection texture, z: there is history, w: velocity_tex is valid
 }
 pc;
 layout(set = 0, binding = 0) uniform sampler2D trace_tex;
@@ -1955,6 +1959,7 @@ layout(set = 0, binding = 3) uniform sampler2D depth_tex;
 layout(set = 0, binding = 4) uniform sampler2D normal_tex;
 layout(rgba32f, set = 0, binding = 5) uniform restrict writeonly image2D accum;
 layout(r32f, set = 0, binding = 6) uniform restrict writeonly image2D accum_depth;
+layout(set = 0, binding = 14) uniform sampler2D velocity_tex;
 
 void main() {
 	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
@@ -1975,6 +1980,9 @@ void main() {
 	if (pc.size.z != 0) {
 		float expected;
 		vec2 pp = prev_pixel(p, expected);
+		if (pc.size.w != 0) {
+			pp = vec2(fp) + texelFetch(velocity_tex, fp, 0).xy * vec2(f.sizes.xy);
+		}
 		if (on_screen(pp)) {
 			// As in the diffuse history: the texel's own center, moved by its point's motion.
 			vec2 uv = (vec2(px) + 0.5 + (pp - vec2(fp)) * vec2(pc.size.xy) / vec2(f.sizes.xy)) / vec2(pc.size.xy);
@@ -2542,6 +2550,7 @@ void PhysXGIEffect::free_shared() {
 PhysXGIEffect::PhysXGIEffect() {
 	set_effect_callback_type(EFFECT_CALLBACK_TYPE_PRE_OPAQUE);
 	set_needs_normal_roughness(true);
+	set_needs_motion_vectors(true);
 	RenderingServer::get_singleton()->compositor_effect_set_callback(get_rid(), RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_OPAQUE, callable_mp(this, &PhysXGIEffect::_render));
 }
 
@@ -2775,6 +2784,8 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	const RID reflection = buffers->get_texture(gi_scope, reflection_name);
 	const RID normal = buffers->get_texture(clustered_scope, normal_name);
 	const RID depth = buffers->get_depth_texture();
+	// This frame's motion, written by the depth pre-pass (see set_needs_motion_vectors).
+	const RID velocity = buffers->has_velocity_buffer(false) ? buffers->get_velocity_buffer(false) : RID();
 	RID color = buffers->get_internal_texture(); // still last frame's image: the opaque pass hasn't run yet
 	const RD::TextureFormat out_format = rd->texture_get_format(ambient);
 	const Size2i out_size(out_format.width, out_format.height);
@@ -3127,8 +3138,8 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		motion = CLAMP(MAX(speed / 1.0f, turn / Math::deg_to_rad(45.0f)), 0.0f, 1.0f);
 	}
 	v.prev_time_usec = now_usec;
-	int32_t history[4] = { v.have_history ? 1 : 0, (int32_t)Math::round(Math::lerp(20.0f, 6.0f, motion)), 0, 0 };
-	_dispatch(rd, PASS_TEMPORAL, { sampled(0, nearest_sampler, v.trace), sampled(1, linear_sampler, v.accum[prev]), sampled(2, nearest_sampler, v.accum_depth[prev]), sampled(3, nearest_sampler, depth), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.accum_depth[v.current]), sampled(6, linear_sampler, v.moments[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, v.moments[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, v.variance), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer) }, v.trace_size, history, sizeof(history));
+	int32_t history[4] = { v.have_history ? 1 : 0, (int32_t)Math::round(Math::lerp(20.0f, 6.0f, motion)), velocity.is_valid() ? 1 : 0, 0 };
+	_dispatch(rd, PASS_TEMPORAL, { sampled(0, nearest_sampler, v.trace), sampled(1, linear_sampler, v.accum[prev]), sampled(2, nearest_sampler, v.accum_depth[prev]), sampled(3, nearest_sampler, depth), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.accum_depth[v.current]), sampled(6, linear_sampler, v.moments[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, v.moments[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, v.variance), sampled(14, nearest_sampler, velocity.is_valid() ? velocity : depth), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer) }, v.trace_size, history, sizeof(history));
 
 	// Three filter passes, the taps 1, 2 and 4 texels apart.
 	RID light_in = v.accum[v.current];
@@ -3145,7 +3156,8 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		int32_t reflect_params[4] = { v.reflect_size.x, v.reflect_size.y, 0, 0 };
 		_dispatch(rd, PASS_REFLECT, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.reflect_trace), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(12, linear_sampler, probe_atlas) }, v.reflect_size, reflect_params, sizeof(reflect_params));
 		reflect_params[2] = v.have_history ? 1 : 0;
-		_dispatch(rd, PASS_REFLECT_TEMPORAL, { sampled(0, nearest_sampler, v.reflect_trace), sampled(1, linear_sampler, v.reflect_accum[prev]), sampled(2, nearest_sampler, v.reflect_depth[prev]), sampled(3, nearest_sampler, depth), sampled(4, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.reflect_accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, v.reflect_depth[v.current]) }, v.reflect_size, reflect_params, sizeof(reflect_params));
+		reflect_params[3] = velocity.is_valid() ? 1 : 0;
+		_dispatch(rd, PASS_REFLECT_TEMPORAL, { sampled(0, nearest_sampler, v.reflect_trace), sampled(1, linear_sampler, v.reflect_accum[prev]), sampled(2, nearest_sampler, v.reflect_depth[prev]), sampled(3, nearest_sampler, depth), sampled(4, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.reflect_accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, v.reflect_depth[v.current]), sampled(14, nearest_sampler, velocity.is_valid() ? velocity : depth) }, v.reflect_size, reflect_params, sizeof(reflect_params));
 		// Two filter passes, the taps 1 and 2 texels apart, into their own textures (the history stays unfiltered).
 		for (int i = 0; i < 2; i++) {
 			int32_t step[4] = { 1 << i, 0, v.reflect_size.x, v.reflect_size.y };
