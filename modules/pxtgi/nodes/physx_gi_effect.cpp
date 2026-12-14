@@ -1444,9 +1444,19 @@ void main() {
 			}
 			float surface = linear_depth(sd, f.clip.x, f.clip.y);
 			float behind = -q.z - surface;
-			if (behind > 0.0 && behind < max(0.1 + 0.02 * surface, 1.5 * stride)) {
+			// Gone behind what the screen shows: past a thin pole or into a solid wall, the screen can't tell which, so
+			// the collision shapes take it from here.
+			if (behind >= max(0.1 + 0.02 * surface, 1.5 * stride)) {
+				break;
+			}
+			if (behind > 0.0) {
 				// The surface the ray reached, and its light on last frame's image.
 				vec2 hp = clamp(pixel_from_view(origin + dir * refine_hit(depth_tex, origin, dir, in_front, along), f.proj_info), vec2(0.0), vec2(f.sizes.xy) - 1.0);
+				// A ray reaching a surface from behind went into what's behind it (the far side of a wall): the screen
+				// doesn't show what it hit, so leave it to the collision shapes.
+				if (dot(texelFetch(normal_tex, ivec2(hp), 0).xyz * 2.0 - 1.0, dir) > 0.0) {
+					break;
+				}
 				float hd = texelFetch(depth_tex, ivec2(hp), 0).r;
 				float pd;
 				vec2 pp = prev_pixel(view_from_pixel(floor(hp), hd > 0.0 ? hd : sd, f.proj_info, f.clip.x, f.clip.y), pd);
@@ -1836,8 +1846,16 @@ void main() {
 		}
 		float surface = linear_depth(sd, f.clip.x, f.clip.y);
 		float behind = -q.z - surface;
-		if (behind > 0.0 && behind < max(0.1 + 0.02 * surface, 1.5 * stride)) {
+		// Gone behind what the screen shows: see the diffuse trace.
+		if (behind >= max(0.1 + 0.02 * surface, 1.5 * stride)) {
+			break;
+		}
+		if (behind > 0.0) {
 			vec2 hp = clamp(pixel_from_view(origin + dir * refine_hit(depth_tex, origin, dir, in_front, along), f.proj_info), vec2(0.0), vec2(f.sizes.xy) - 1.0);
+			// Reached from behind: see the diffuse trace.
+			if (dot(texelFetch(normal_tex, ivec2(hp), 0).xyz * 2.0 - 1.0, dir) > 0.0) {
+				break;
+			}
 			float hd = texelFetch(depth_tex, ivec2(hp), 0).r;
 			vec3 hv = view_from_pixel(floor(hp), hd > 0.0 ? hd : sd, f.proj_info, f.clip.x, f.clip.y);
 			// Inside a traced mesh's bounds the screen shows only the side of it the camera sees (a character's back,
