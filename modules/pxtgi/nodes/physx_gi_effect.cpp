@@ -1310,7 +1310,10 @@ vec3 emissive_candidate(vec3 x, vec3 n, vec2 xi, float pick, int count, out int 
 // flicker); a real occluder lies outside the box.
 bool emissive_blocked(vec3 x, vec3 n, vec3 l, float dist, int p_index) {
 	float reach = min(dist - 0.05, emissive_entry(x, l, f.emit_center[p_index].xyz, f.emit_x[p_index].xyz, f.emit_y[p_index].xyz, f.emit_z[p_index].xyz, 0.05) - 0.01);
-	return reach > 0.0 && blocked(x + n * 0.03, l, reach);
+	// Traced from the emissive's side: the start may lie inside a shape (the floor where a character stands in it), which
+	// a ray leaving it doesn't see.
+	vec3 o = x + n * 0.03;
+	return reach > 0.0 && blocked(o + l * reach, -l, reach);
 }
 
 // One bright sample mustn't light its surroundings for many frames.
