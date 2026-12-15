@@ -1566,7 +1566,7 @@ void main() {
 	vec3 noise = vec3(ign(vec2(px)), ign(vec2(px) + vec2(47.0, 17.0)), ign(vec2(px) + vec2(13.0, 101.0)));
 	int emissives = int(f.reflect.z);
 
-	const int RAYS = clamp(int(f.cache.w), 1, 4);
+	const int RAYS = clamp(int(f.cache.w), 1, 128);
 	const int STEPS = 24;
 	vec3 light = vec3(0.0);
 	float hits = 0.0;
@@ -1586,7 +1586,7 @@ void main() {
 			seen_before = abs(texelFetch(prev_depth_tex, tp, 0).r - expected) < 0.05 * expected;
 		}
 	}
-	const int rays_now = seen_before || int(f.misc.w) != 0 ? RAYS : 4 * RAYS;
+	const int rays_now = seen_before || int(f.misc.w) != 0 ? RAYS : min(4 * RAYS, max(RAYS, 16));
 	// This frame's rays, as one reservoir: a ray cosine-sampled is worth pi times its hit's brightness.
 	Reservoir fresh = Reservoir(vec3(0.0), vec3(0.0), vec3(0.0), 0.0, 0.0, 0.0);
 	for (int r = 0; r < rays_now; r++) {
@@ -1826,13 +1826,13 @@ void main() {
 				vec4 was_m4 = texture(prev_moments, uv);
 				vec3 was_m = was_m4.xyz;
 				if (!any(isnan(was_light)) && !any(isnan(was_m4))) {
-					// A surface just uncovered takes its first frames at full weight, then settles to a long average: about
-					// 20 frames with the camera still, down to 6 while it moves (pc.history.y, by its speed). The rays
+					// A surface just uncovered takes its first frames at full weight, then settles to a long average:
+					// history_length frames with the camera still, down to 6 while it moves (pc.history.y, by its speed). The rays
 					// read last frame's image, so light builds and fades through the history bounce after bounce: kept
 					// long while walking from a room open to the sky into a closed tunnel, the room's light lingered
 					// on the tunnel's floor for seconds. Long while still, so a room lit through small windows (a few
 					// rays in a hundred reach the sky) stays smooth.
-					float frames = min(was_m.z + 1.0, 32.0);
+					float frames = min(was_m.z + 1.0, float(max(pc.history.y, 32)));
 					// Anti-lag: where the short mean has left the long one by more than the noise explains, the light
 					// really changed (something moved past, a light switched): the long history is cut short.
 					fast = mix(was_m4.w, l, 0.3);
@@ -3473,7 +3473,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		motion = CLAMP(MAX(speed / 1.0f, turn / Math::deg_to_rad(45.0f)), 0.0f, 1.0f);
 	}
 	v.prev_time_usec = now_usec;
-	int32_t history[4] = { v.have_history ? 1 : 0, (int32_t)Math::round(Math::lerp(20.0f, 6.0f, motion)), velocity.is_valid() ? 1 : 0, 0 };
+	int32_t history[4] = { v.have_history ? 1 : 0, (int32_t)Math::round(Math::lerp(float(s.history_length), float(MIN(s.history_length, 6)), motion)), velocity.is_valid() ? 1 : 0, 0 };
 	_dispatch(rd, PASS_TEMPORAL, { sampled(0, nearest_sampler, v.trace), sampled(1, linear_sampler, v.accum[prev]), sampled(2, nearest_sampler, v.accum_depth[prev]), sampled(3, nearest_sampler, depth), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.accum_depth[v.current]), sampled(6, linear_sampler, v.moments[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, v.moments[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, v.variance), sampled(14, nearest_sampler, velocity.is_valid() ? velocity : depth), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer) }, v.trace_size, history, sizeof(history));
 
 	// Three filter passes, the taps 1, 2 and 4 texels apart.

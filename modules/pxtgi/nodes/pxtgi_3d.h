@@ -74,6 +74,7 @@ class PXTGI3D : public Node3D {
 	bool cache_reset = false;
 	bool multi_bounce = true;
 	int rays_per_texel = 4;
+	int history_length = 20;
 	int emissive_candidates = 6;
 	int reflection_mode = 2;
 	float reflection_cutoff = 0.5f;
@@ -253,8 +254,10 @@ public:
 	float get_max_distance() const { return max_distance; }
 	void set_world_ray_distance(float p_value) { world_ray_distance = MAX(p_value, 0.1f); }
 	float get_world_ray_distance() const { return world_ray_distance; }
-	void set_rays_per_texel(int p_value) { rays_per_texel = CLAMP(p_value, 1, 4); }
+	void set_rays_per_texel(int p_value) { rays_per_texel = CLAMP(p_value, 1, 128); }
 	int get_rays_per_texel() const { return rays_per_texel; }
+	void set_history_length(int p_value) { history_length = CLAMP(p_value, 1, 128); }
+	int get_history_length() const { return history_length; }
 	void set_emissive_candidates(int p_value) { emissive_candidates = CLAMP(p_value, 1, 16); }
 	int get_emissive_candidates() const { return emissive_candidates; }
 	void set_multi_bounce(bool p_value) { multi_bounce = p_value; }
