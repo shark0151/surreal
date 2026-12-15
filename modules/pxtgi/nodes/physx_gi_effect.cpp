@@ -1629,10 +1629,17 @@ void main() {
 			}
 			if (behind > 0.0) {
 				// The surface the ray reached, and its light on last frame's image.
-				vec2 hp = clamp(pixel_from_view(origin + dir * refine_hit(depth_tex, origin, dir, in_front, along), f.proj_info), vec2(0.0), vec2(f.sizes.xy) - 1.0);
+				float hit_along = refine_hit(depth_tex, origin, dir, in_front, along);
+				vec2 hp = clamp(pixel_from_view(origin + dir * hit_along, f.proj_info), vec2(0.0), vec2(f.sizes.xy) - 1.0);
 				// A ray reaching a surface from behind went into what's behind it (the far side of a wall): the screen
 				// doesn't show what it hit, so leave it to the collision shapes.
 				if (dot(texelFetch(normal_tex, ivec2(hp), 0).xyz * 2.0 - 1.0, dir) > 0.0) {
+					break;
+				}
+				// A short hit may be on what hides the real one: under a character's rounded bottom, the floor's ray goes
+				// into its underside, which the screen doesn't show, and took the lit side above it instead (the floor
+				// and that side then lit each other, a glow at the contact). Something of the shapes in the way: theirs.
+				if (hit_along < 0.15 && f.counts.x > 0 && blocked(world_origin, world_dir, hit_along)) {
 					break;
 				}
 				float hd = texelFetch(depth_tex, ivec2(hp), 0).r;
