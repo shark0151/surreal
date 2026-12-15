@@ -54,6 +54,9 @@ public:
 	RID trace; // trace size: this frame's rays (premultiplied light, hit fraction)
 	RID accum[2]; // trace size: accumulated over frames, ping-ponged
 	RID accum_depth[2]; // trace size: the linear depth each accumulated texel was for
+	RID reservoir[3][2]; // trace size: the bounce hit each texel kept (ReSTIR GI), as the trace pass describes; ping-ponged
+	RID reservoir_mid[3]; // the same, between the trace pass (reuse over time) and the spatial pass
+	RID trace_rays; // trace size: this frame's rays' plain mean light (the bounce light's color)
 	RID moments[2]; // trace size: brightness mean, its square's mean, and how many frames the history holds
 	RID variance; // trace size: how noisy each accumulated texel still is
 	RID filtered[2]; // trace size: the edge-aware filter's passes, ping-ponged
@@ -228,6 +231,7 @@ private:
 		PASS_CACHE,
 		PASS_RESOLVE,
 		PASS_REFLECT_FILTER,
+		PASS_RESTIR_SPATIAL,
 		PASS_COUNT,
 	};
 	RID shaders[PASS_COUNT];
