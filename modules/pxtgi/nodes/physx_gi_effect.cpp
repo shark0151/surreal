@@ -231,6 +231,24 @@ vec2 prev_pixel(vec3 v, out float prev_depth) {
 	return pixel_from_view(pv, f.prev_proj_info);
 }
 
+// A normal in one float, kept between frames (octahedral, 10 bits an axis; 0: none).
+float pack_normal(vec3 n) {
+	n /= abs(n.x) + abs(n.y) + abs(n.z);
+	vec2 e = n.z >= 0.0 ? n.xy : (1.0 - abs(n.yx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+	uvec2 q = uvec2(round(clamp(e * 0.5 + 0.5, 0.0, 1.0) * 1023.0));
+	return float(q.x * 1024u + q.y) + 1.0;
+}
+
+vec3 unpack_normal(float v) {
+	uint u = uint(v - 1.0);
+	vec2 e = vec2(float(u >> 10u), float(u & 1023u)) / 1023.0 * 2.0 - 1.0;
+	vec3 n = vec3(e, 1.0 - abs(e.x) - abs(e.y));
+	if (n.z < 0.0) {
+		n.xy = (1.0 - abs(n.yx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+	}
+	return normalize(n);
+}
+
 ivec2 frame_pixel(ivec2 px, ivec2 size) {
 	return ivec2((vec2(px) + 0.5) * vec2(f.sizes.xy) / vec2(size));
 }
@@ -1045,6 +1063,8 @@ bool in_glow(int hit, vec3 x) {
 	return all(greaterThanEqual(l, prims.p[hit].glow_lo.xyz)) && all(lessThanEqual(l, prims.p[hit].glow_hi.xyz));
 }
 
+int emissive_at(vec3 w);
+
 vec3 world_light(vec3 x, vec3 n, int hit, sampler2D depth_tex, sampler2D color_tex, bool from_pixels, bool with_glow, bool sharp) {
 	reading_for_pixels = from_pixels;
 	// The hit triangle's own color, if it has one (read before any shadow ray traces again).
@@ -1061,7 +1081,10 @@ vec3 world_light(vec3 x, vec3 n, int hit, sampler2D depth_tex, sampler2D color_t
 		if (on_screen(sp)) {
 			float sd = texelFetch(depth_tex, ivec2(sp), 0).r;
 			float surface = sd > 0.0 ? linear_depth(sd, f.clip.x, f.clip.y) : 1e9;
-			if (abs(surface + v.z) < 0.1 + 0.02 * surface) {
+			// The pixel must show this surface, not an emissive close in front of it (a lamp just below the ceiling, at
+			// a distance where the depth can't tell them apart): its whole glow would be taken for this surface's light.
+			bool other_glow = !glowing_here && sd > 0.0 && emissive_at((f.view_to_world * vec4(view_from_pixel(floor(sp), sd, f.proj_info, f.clip.x, f.clip.y), 1.0)).xyz) >= 0;
+			if (!other_glow && abs(surface + v.z) < 0.1 + 0.02 * surface) {
 				float pd;
 				vec2 pp = prev_pixel(v, pd);
 				if (on_screen(pp)) {
@@ -1178,9 +1201,46 @@ float emissive_entry(vec3 x, vec3 l, vec3 c, vec3 ax, vec3 ay, vec3 az, float p_
 	return max(max(lo.x, max(lo.y, lo.z)), 0.0);
 }
 
-// One emissive (picked by its share), one point on the faces of its box that look toward x (a face pair chosen by its
-// area): the light it would give x if nothing is in the way, as the GI buffer holds light (irradiance / pi), and where
-// a shadow ray must go to check that.
+// The solid angle rectangle q + s * eu + t * ev (s in [0, lu], t in [0, lv], eu and ev unit, at right angles) covers
+// from x; with r_point set to a point on it picked uniformly over that solid angle from xi (Urena et al. 2013).
+float rect_sample(vec3 x, vec3 q, vec3 eu, float lu, vec3 ev, float lv, vec2 xi, out vec3 r_point) {
+	vec3 ez = cross(eu, ev);
+	vec3 dir = q - x;
+	float z0 = dot(dir, ez);
+	if (z0 > 0.0) {
+		ez = -ez;
+		z0 = -z0;
+	}
+	float x0 = dot(dir, eu);
+	float y0 = dot(dir, ev);
+	float x1 = x0 + lu;
+	float y1 = y0 + lv;
+	vec4 diff = vec4(x0, y1, x1, y0) - vec4(x1, y0, x0, y1);
+	vec4 nz = vec4(y0, x1, y1, x0) * diff;
+	nz = nz / sqrt(z0 * z0 * diff * diff + nz * nz);
+	float g0 = acos(clamp(-nz.x * nz.y, -1.0, 1.0));
+	float g1 = acos(clamp(-nz.y * nz.z, -1.0, 1.0));
+	float g2 = acos(clamp(-nz.z * nz.w, -1.0, 1.0));
+	float g3 = acos(clamp(-nz.w * nz.x, -1.0, 1.0));
+	float k = 6.28318531 - g2 - g3;
+	float s = g0 + g1 - k;
+	float au = xi.x * s + k;
+	float fu = (cos(au) * nz.x - nz.z) / sin(au);
+	float cu = clamp(sign(fu) / sqrt(fu * fu + nz.x * nz.x), -1.0, 1.0);
+	float xu = clamp(-(cu * z0) / max(sqrt(1.0 - cu * cu), 1e-7), x0, x1);
+	float d = sqrt(xu * xu + z0 * z0);
+	float h0 = y0 / sqrt(d * d + y0 * y0);
+	float h1 = y1 / sqrt(d * d + y1 * y1);
+	float hv = h0 + xi.y * (h1 - h0);
+	float yv = hv * hv < 1.0 - 1e-6 ? hv * d / sqrt(1.0 - hv * hv) : y1;
+	r_point = x + xu * eu + yv * ev + z0 * ez;
+	return s;
+}
+
+// One emissive (picked by its share), one point on the faces of its box that look toward x: a face picked by the
+// solid angle it covers from x, a point on it uniform over that solid angle (a texel beside a thin side face gets that
+// face as often as it lights it, and no one sample far brighter than the rest). Returns the light it would give x if
+// nothing is in the way, as the GI buffer holds light (irradiance / pi), and where a shadow ray must go to check that.
 vec3 emissive_candidate(vec3 x, vec3 n, vec2 xi, float pick, int count, out int r_index, out vec3 r_dir, out float r_dist) {
 	r_index = 0;
 	r_dir = vec3(0.0, 1.0, 0.0);
@@ -1202,106 +1262,113 @@ vec3 emissive_candidate(vec3 x, vec3 n, vec2 xi, float pick, int count, out int 
 		return vec3(0.0);
 	}
 	vec3 c = f.emit_center[i].xyz;
-	vec3 ax = f.emit_x[i].xyz;
-	vec3 ay = f.emit_y[i].xyz;
-	vec3 az = f.emit_z[i].xyz;
-	float lx = length(ax);
-	float ly = length(ay);
-	float lz = length(az);
-	float a0 = ly * lz;
-	float a1 = lx * lz;
-	float a2 = lx * ly;
-	float total = a0 + a1 + a2;
-	if (total <= 0.0) {
+	vec3 axes[3] = vec3[3](f.emit_x[i].xyz, f.emit_y[i].xyz, f.emit_z[i].xyz);
+	vec3 lens = vec3(length(axes[0]), length(axes[1]), length(axes[2]));
+	vec3 facing = vec3(f.emit_x[i].w, f.emit_y[i].w, f.emit_z[i].w);
+	bool one_sided = dot(facing, facing) > 0.5;
+	int front = -1;
+	if (one_sided) {
+		// A panel, a strip: only the face whose axis lines up best with the way it faces glows (for a flat box, its
+		// flat axis).
+		vec3 al = abs(vec3(dot(facing, axes[0]) / max(lens.x, 1e-6), dot(facing, axes[1]) / max(lens.y, 1e-6), dot(facing, axes[2]) / max(lens.z, 1e-6)));
+		for (int a = 0; a < 3; a++) {
+			if (lens[a] < 1e-5) {
+				al[a] = 2.0;
+				break;
+			}
+		}
+		front = al.x >= al.y && al.x >= al.z ? 0 : (al.y >= al.z ? 1 : 2);
+	}
+	// The faces x sees (one per axis at most), each with its solid angle from x: exact up close, area over distance
+	// squared far off (where they agree, and the exact one runs out of float precision).
+	vec3 f_c[3];
+	vec3 f_u[3];
+	vec3 f_v[3];
+	vec3 f_n[3];
+	float f_w[3];
+	bool f_exact[3];
+	float w_total = 0.0;
+	for (int a = 0; a < 3; a++) {
+		f_w[a] = 0.0;
+		f_exact[a] = false;
+		vec3 u = axes[(a + 1) % 3];
+		vec3 v = axes[(a + 2) % 3];
+		float lu = lens[(a + 1) % 3];
+		float lv = lens[(a + 2) % 3];
+		if ((one_sided && a != front) || lu < 1e-5 || lv < 1e-5) {
+			continue;
+		}
+		vec3 fn = lens[a] > 1e-5 ? axes[a] / lens[a] : normalize(cross(u, v));
+		float side = dot(x - c, fn);
+		if (one_sided ? dot(fn, facing) < 0.0 : side < 0.0) {
+			fn = -fn;
+			side = -side;
+		}
+		float above = side - lens[a];
+		if (above <= 1e-4) {
+			continue;
+		}
+		vec3 fc = c + fn * lens[a];
+		vec3 to = fc - x;
+		float d2 = dot(to, to);
+		float area = 4.0 * lu * lv;
+		f_c[a] = fc;
+		f_u[a] = u;
+		f_v[a] = v;
+		f_n[a] = fn;
+		if (d2 > 64.0 * 4.0 * (lu * lu + lv * lv)) {
+			f_w[a] = area * above / (d2 * sqrt(d2));
+		} else {
+			vec3 unused;
+			f_w[a] = max(rect_sample(x, fc - u - v, u / lu, 2.0 * lu, v / lv, 2.0 * lv, vec2(0.5), unused), 0.0);
+			f_exact[a] = true;
+		}
+		w_total += f_w[a];
+	}
+	if (w_total <= 0.0) {
 		return vec3(0.0);
 	}
-	vec3 face;
-	vec3 u;
-	vec3 v;
-	vec3 face_n;
-	// The area the point was picked over (a quarter of it: the axes are half axes).
-	float area;
-	vec3 facing = vec3(f.emit_x[i].w, f.emit_y[i].w, f.emit_z[i].w);
-	if (dot(facing, facing) > 0.5) {
-		// One-sided (a panel, a strip): only its front face glows, and only toward what is in front of it. The front
-		// face: the box face whose axis lines up best with the way it faces (for a flat box, its flat axis).
-		if (dot(x - c, facing) <= 0.0) {
-			return vec3(0.0);
-		}
-		vec3 al = abs(vec3(dot(facing, ax) / max(lx, 1e-6), dot(facing, ay) / max(ly, 1e-6), dot(facing, az) / max(lz, 1e-6)));
-		if (lx < 1e-5) {
-			al.x = 2.0;
-		} else if (ly < 1e-5) {
-			al.y = 2.0;
-		} else if (lz < 1e-5) {
-			al.z = 2.0;
-		}
-		if (al.x >= al.y && al.x >= al.z) {
-			face_n = lx > 1e-5 ? ax / lx : normalize(cross(ay, az));
-			face = face_n * lx;
-			u = ay;
-			v = az;
-			area = a0;
-		} else if (al.y >= al.z) {
-			face_n = ly > 1e-5 ? ay / ly : normalize(cross(az, ax));
-			face = face_n * ly;
-			u = ax;
-			v = az;
-			area = a1;
-		} else {
-			face_n = lz > 1e-5 ? az / lz : normalize(cross(ax, ay));
-			face = face_n * lz;
-			u = ax;
-			v = ay;
-			area = a2;
-		}
-		if (dot(face_n, facing) < 0.0) {
-			face = -face;
-			face_n = -face_n;
-		}
-		if (area <= 0.0) {
-			return vec3(0.0);
-		}
-	} else {
-		float r = xi.x * total;
-		if (r < a0) {
-			face = ax;
-			u = ay;
-			v = az;
-			xi.x = r / a0;
-		} else if (r < a0 + a1) {
-			face = ay;
-			u = ax;
-			v = az;
-			xi.x = (r - a0) / a1;
-		} else {
-			face = az;
-			u = ax;
-			v = ay;
-			xi.x = (r - a0 - a1) / a2;
-		}
-		face_n = normalize(face);
-		if (dot(x - c, face_n) < 0.0) {
-			face = -face;
-			face_n = -face_n;
-		}
-		area = total;
+	// The face whose share of the solid angle holds xi.x, and xi.x spread over it again.
+	int a = 0;
+	float r = xi.x * w_total;
+	while (a < 2 && (f_w[a] <= 0.0 || r >= f_w[a])) {
+		r -= f_w[a];
+		a++;
 	}
-	vec3 point = c + face + u * (2.0 * xi.x - 1.0) + v * (2.0 * xi.y - 1.0);
+	if (f_w[a] <= 0.0) {
+		return vec3(0.0);
+	}
+	float p_face = f_w[a] / w_total;
+	xi.x = clamp(r / max(f_w[a], 1e-12), 0.0, 1.0);
+	vec3 u = f_u[a];
+	vec3 v = f_v[a];
+	float lu = length(u);
+	float lv = length(v);
+	vec3 point;
+	// Light over the pdf of picking this point's direction (per solid angle), apart from the cosine at x.
+	float weight;
+	if (f_exact[a]) {
+		float s = rect_sample(x, f_c[a] - u - v, u / lu, 2.0 * lu, v / lv, 2.0 * lv, xi, point);
+		weight = s;
+	} else {
+		point = f_c[a] + u * (2.0 * xi.x - 1.0) + v * (2.0 * xi.y - 1.0);
+	}
 	vec3 to = point - x;
-	float d2 = max(dot(to, to), 1e-2);
+	float d2 = max(dot(to, to), 1e-8);
 	float dist = sqrt(d2);
 	vec3 l = to / dist;
 	float cos_x = dot(n, l);
-	float cos_e = dot(face_n, -l);
+	float cos_e = dot(f_n[a], -l);
 	if (cos_x <= 0.0 || cos_e <= 0.0) {
 		return vec3(0.0);
+	}
+	if (!f_exact[a]) {
+		weight = 4.0 * lu * lv * cos_e / d2;
 	}
 	r_index = i;
 	r_dir = l;
 	r_dist = dist;
-	// pdf over the area picked from: 1 / (4 * area); this emissive picked with its share.
-	return f.emit_color[i].rgb * cos_x * cos_e * (4.0 * area) / d2 / share / 3.14159265;
+	return f.emit_color[i].rgb * cos_x * weight / p_face / share / 3.14159265;
 }
 
 // Whether something lies between x and the point on emissive p_index. The shadow ray stops where it enters the emissive's
@@ -1346,11 +1413,15 @@ vec3 sample_emissive_resampled(vec3 x, vec3 n, vec2 xi, float pick, float p_choo
 	vec3 kept_dir = vec3(0.0, 1.0, 0.0);
 	float kept_dist = 0.0;
 	int kept_index = 0;
+	// xi steps once a frame; step it a whole set further, so a frame's candidates aren't mostly the last frame's (one
+	// texel kept the same few points, and their shadow rays' answers, for many frames: blotches).
+	const vec2 r2 = vec2(0.7548776662, 0.5698402910);
+	xi = fract(xi + fract(f.misc.x * fract(float(candidates - 1) * r2)));
 	for (int k = 0; k < candidates; k++) {
 		int i;
 		vec3 l;
 		float dist;
-		vec3 e = emissive_candidate(x, n, fract(xi + float(k) * vec2(0.7548776662, 0.5698402910)), fract(pick + float(k) / float(candidates)), count, i, l, dist);
+		vec3 e = emissive_candidate(x, n, fract(xi + float(k) * r2), fract(pick + float(k) / float(candidates)), count, i, l, dist);
 		float lum = dot(e, vec3(0.2126, 0.7152, 0.0722));
 		if (lum <= 0.0) {
 			continue;
@@ -1427,23 +1498,6 @@ bool visible(vec3 x, vec3 pos) {
 	return len <= 0.1 || !blocked(pos + d / len * 0.05, d / len, len - 0.05);
 }
 
-// The texel's own normal, kept in res_c.w between frames (octahedral, 10 bits an axis; 0: none).
-float pack_normal(vec3 n) {
-	n /= abs(n.x) + abs(n.y) + abs(n.z);
-	vec2 e = n.z >= 0.0 ? n.xy : (1.0 - abs(n.yx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
-	uvec2 q = uvec2(round(clamp(e * 0.5 + 0.5, 0.0, 1.0) * 1023.0));
-	return float(q.x * 1024u + q.y) + 1.0;
-}
-
-vec3 unpack_normal(float v) {
-	uint u = uint(v - 1.0);
-	vec2 e = vec2(float(u >> 10u), float(u & 1023u)) / 1023.0 * 2.0 - 1.0;
-	vec3 n = vec3(e, 1.0 - abs(e.x) - abs(e.y));
-	if (n.z < 0.0) {
-		n.xy = (1.0 - abs(n.yx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
-	}
-	return normalize(n);
-}
 )";
 
 const char *SHADERS[9] = {
@@ -1472,7 +1526,7 @@ layout(rgba32f, set = 0, binding = 18) uniform restrict writeonly image2D res_b;
 layout(rgba32f, set = 0, binding = 19) uniform restrict writeonly image2D res_c;
 layout(rgba16f, set = 0, binding = 20) uniform restrict writeonly image2D rays_out; // this frame's rays' plain mean light
 layout(push_constant, std430) uniform Params {
-	ivec4 reuse; // x: last frame's reservoirs are valid
+	ivec4 reuse; // x: last frame's reservoirs are valid, y: history_length
 }
 pc;
 // The ray view: for the texel at f.debug_ray.xy, each ray's start (w: how it ended, as DebugRayKind), end and light,
@@ -1501,6 +1555,15 @@ float ign(vec2 p) {
 // A kept hit's light, read again from the latest image if it's in view (so a reused hit follows the light changing),
 // as it was otherwise (off screen, or hidden: as the collision shapes lit it). Not valid when the screen sees past it:
 // what was hit has moved away.
+// Whether last frame showed the same surface at its pixel pp (pd: the depth expected there): where something just came
+// into view, last frame's image holds what hid it. Loose: the history's depth is per texel, and a floor seen at a
+// grazing angle changes depth a lot within one; what hid a surface is mostly well in front of it.
+bool was_there(vec2 pp, float pd) {
+	ivec2 tp = clamp(ivec2((pp + 0.5) * vec2(f.sizes.zw) / vec2(f.sizes.xy)), ivec2(0), f.sizes.zw - 1);
+	float was = texelFetch(prev_depth_tex, tp, 0).r;
+	return was > 0.0 && abs(was - pd) < 0.25 * pd + 0.1;
+}
+
 vec3 refreshed(vec3 pos, vec3 nrm, vec3 light, int emissives, out bool valid) {
 	valid = true;
 	vec3 v = (f.world_to_view * vec4(pos, 1.0)).xyz;
@@ -1523,12 +1586,16 @@ vec3 refreshed(vec3 pos, vec3 nrm, vec3 light, int emissives, out bool valid) {
 	}
 	float pd;
 	vec2 pp = prev_pixel(v, pd);
-	if (!on_screen(pp)) {
+	if (!on_screen(pp) || !was_there(pp, pd)) {
 		return light;
 	}
 	vec3 seen = texture(color_tex, (pp + 0.5) / vec2(f.sizes.xy)).rgb;
 	if (emissives > 0) {
 		int e = emissive_at(pos);
+		// The pixel shows an emissive the hit isn't on (one close in front of it): its glow isn't this hit's light.
+		if (e < 0 && emissive_at((f.view_to_world * vec4(view_from_pixel(floor(q), d, f.proj_info, f.clip.x, f.clip.y), 1.0)).xyz) >= 0) {
+			return light;
+		}
 		if (e >= 0) {
 			seen = max(seen - f.emit_color[e].rgb, vec3(0.0));
 		}
@@ -1645,6 +1712,9 @@ void main() {
 				float hd = texelFetch(depth_tex, ivec2(hp), 0).r;
 				float pd;
 				vec2 pp = prev_pixel(view_from_pixel(floor(hp), hd > 0.0 ? hd : sd, f.proj_info, f.clip.x, f.clip.y), pd);
+				if (on_screen(pp) && !was_there(pp, pd)) {
+					break;
+				}
 				if (on_screen(pp)) {
 					vec3 seen = texture(color_tex, (pp + 0.5) / vec2(f.sizes.xy)).rgb;
 					if (emissives > 0) {
@@ -1739,13 +1809,29 @@ void main() {
 	// would have gathered from it by chance (they no longer count its glow), in the GI buffer's units (the mean of the
 	// light arriving, cosine weighted: irradiance / pi).
 	if (emissives > 0) {
-		vec3 xw = (f.view_to_world * vec4(p, 1.0)).xyz;
-		vec3 nw = normalize(mat3(f.view_to_world) * n);
 		float index = f.misc.x;
 		// Hashed by texel, as the cache's cells are, not ign(): its offsets and directions are all the one regular pattern,
 		// so the emissive picked and the point on it stayed related, and neighboring texels stepped through the frame
 		// sequence together, which nearly repeats every 21 frames (a slow pulse, a crawl, on what the emissives light).
 		uint h = hash_u(uint(px.x) | (uint(px.y) << 16u));
+		// Lit from a different pixel of the texel's each frame (on the same surface), so it takes the mean over its area:
+		// beside a light the light falls off within a texel, and the center alone made a texel bright or not by where
+		// the edge crossed the texel grid (blobs along it). Not without history: there it would only be noise.
+		vec3 pe = p;
+		vec3 ne = n;
+		vec2 jitter = fract(vec2(float(hash_u(h ^ 0x27d4eb2fu) & 0xffffu), float(hash_u(h ^ 0x85ebca6bu) & 0xffffu)) / 65536.0 + index * vec2(0.7548776662, 0.5698402910));
+		ivec2 jp = clamp(ivec2((vec2(px) + jitter) * vec2(f.sizes.xy) / vec2(f.sizes.zw)), ivec2(0), ivec2(f.sizes.xy) - 1);
+		float jd = texelFetch(depth_tex, jp, 0).r;
+		if (pc.reuse.y > 1 && jd > 0.0) {
+			vec3 pj = view_from_pixel(vec2(jp), jd, f.proj_info, f.clip.x, f.clip.y);
+			vec3 nj = normalize(texelFetch(normal_tex, jp, 0).xyz * 2.0 - 1.0);
+			if (dot(nj, n) > 0.95 && abs(dot(pj - p, n)) < 0.01 + 0.002 * -p.z) {
+				pe = pj;
+				ne = nj;
+			}
+		}
+		vec3 xw = (f.view_to_world * vec4(pe, 1.0)).xyz;
+		vec3 nw = normalize(mat3(f.view_to_world) * ne);
 		vec2 xi = vec2(fract(float(h & 0xffffu) / 65536.0 + index * 0.7548776662), fract(float(h >> 16u) / 65536.0 + index * 0.5698402910));
 		float pick = fract(float(hash_u(h ^ 0x165667b1u) & 0xffffu) / 65536.0 + index * 0.6180339887);
 		float choose = float(hash_u(h ^ 0x9e3779b9u) & 0xffffu) / 65536.0 + index * 0.3819660113;
@@ -1774,8 +1860,9 @@ layout(set = 0, binding = 1) uniform sampler2D prev_accum;
 layout(set = 0, binding = 2) uniform sampler2D prev_depth_tex;
 layout(set = 0, binding = 3) uniform sampler2D depth_tex;
 layout(rgba32f, set = 0, binding = 4) uniform restrict writeonly image2D accum;
-layout(r32f, set = 0, binding = 5) uniform restrict writeonly image2D accum_depth;
+layout(rg32f, set = 0, binding = 5) uniform restrict writeonly image2D accum_depth;
 layout(set = 0, binding = 6) uniform sampler2D prev_moments;
+layout(set = 0, binding = 10) uniform sampler2D normal_tex;
 layout(rgba32f, set = 0, binding = 7) uniform restrict writeonly image2D moments;
 layout(r32f, set = 0, binding = 8) uniform restrict writeonly image2D variance;
 layout(set = 0, binding = 14) uniform sampler2D velocity_tex;
@@ -1804,6 +1891,7 @@ void main() {
 		return;
 	}
 	vec3 p = view_from_pixel(vec2(fp), depth, f.proj_info, f.clip.x, f.clip.y);
+	vec3 world_n = normalize(mat3(f.view_to_world) * (texelFetch(normal_tex, fp, 0).xyz * 2.0 - 1.0));
 	vec4 now = texelFetch(trace_tex, px, 0);
 	float l = luminance(now.rgb);
 	vec4 result = now;
@@ -1820,10 +1908,33 @@ void main() {
 			// Where the texel was in the history: its own center, moved as far as its point moved on screen (in history
 			// texels), so a still texel reads exactly itself.
 			vec2 uv = (vec2(px) + 0.5 + (pp - vec2(fp)) * vec2(f.sizes.zw) / vec2(f.sizes.xy)) / vec2(f.sizes.zw);
-			float was = texture(prev_depth_tex, uv).r;
-			if (abs(was - expected) < 0.05 * expected) {
-				vec4 was_light = texture(prev_accum, uv);
-				vec4 was_m4 = texture(prev_moments, uv);
+			// The four history texels around it, each only if it held this surface (the same depth, facing the same
+			// way): filtered as one, a texel at an edge took its neighbor's light across it (a lit floor's onto its
+			// unlit side, smeared further each frame the camera moved).
+			vec2 tc = uv * vec2(f.sizes.zw) - 0.5;
+			ivec2 base = ivec2(floor(tc));
+			vec2 fr = tc - vec2(base);
+			vec4 was_light = vec4(0.0);
+			vec4 was_m4 = vec4(0.0);
+			float taken = 0.0;
+			for (int k = 0; k < 4; k++) {
+				ivec2 o = ivec2(k & 1, k >> 1);
+				ivec2 t = base + o;
+				if (any(lessThan(t, ivec2(0))) || any(greaterThanEqual(t, f.sizes.zw))) {
+					continue;
+				}
+				vec2 dn = texelFetch(prev_depth_tex, t, 0).rg;
+				if (abs(dn.x - expected) >= 0.05 * expected || dn.y < 1.0 || dot(unpack_normal(dn.y), world_n) < 0.9) {
+					continue;
+				}
+				float w = (o.x == 1 ? fr.x : 1.0 - fr.x) * (o.y == 1 ? fr.y : 1.0 - fr.y);
+				was_light += texelFetch(prev_accum, t, 0) * w;
+				was_m4 += texelFetch(prev_moments, t, 0) * w;
+				taken += w;
+			}
+			if (taken > 0.05) {
+				was_light /= taken;
+				was_m4 /= taken;
 				vec3 was_m = was_m4.xyz;
 				if (!any(isnan(was_light)) && !any(isnan(was_m4))) {
 					// A surface just uncovered takes its first frames at full weight, then settles to a long average:
@@ -1871,7 +1982,7 @@ void main() {
 		}
 	}
 	imageStore(accum, px, result);
-	imageStore(accum_depth, px, vec4(-p.z));
+	imageStore(accum_depth, px, vec4(-p.z, pack_normal(world_n), 0.0, 0.0));
 	imageStore(moments, px, vec4(m, fast));
 	imageStore(variance, px, vec4(var));
 }
@@ -3021,9 +3132,13 @@ void PhysXGIView::ensure(RenderingDevice *p_rd, const Size2i &p_frame) {
 	for (int j = 0; j < 3; j++) {
 		reservoir_mid[j] = p_rd->texture_create(tf, RD::TextureView());
 	}
-	tf.format = RD::DATA_FORMAT_R32_SFLOAT;
+	// The history's depth, and its normal (packed): what a texel reads back must be the same surface.
+	tf.format = RD::DATA_FORMAT_R32G32_SFLOAT;
 	for (int i = 0; i < 2; i++) {
 		accum_depth[i] = p_rd->texture_create(tf, RD::TextureView());
+	}
+	tf.format = RD::DATA_FORMAT_R32_SFLOAT;
+	for (int i = 0; i < 2; i++) {
 		filtered_variance[i] = p_rd->texture_create(tf, RD::TextureView());
 	}
 	variance = p_rd->texture_create(tf, RD::TextureView());
@@ -3451,7 +3566,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	if (s.multi_bounce && s.primitive_count > 0) {
 		_dispatch(rd, PASS_CACHE, { sampled(0, nearest_sampler, depth), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map) }, Size2i(CACHE_ROW, CACHE_SLOTS / CACHE_ROW / 4), nullptr, 0);
 	}
-	const int32_t reuse[4] = { v.have_history ? 1 : 0, 0, 0, 0 };
+	const int32_t reuse[4] = { v.have_history ? 1 : 0, s.history_length, 0, 0 };
 	_dispatch(rd, PASS_TRACE, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.trace), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 13, debug_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer), sampled(8, nearest_sampler, v.reservoir[0][prev]), sampled(12, nearest_sampler, v.reservoir[1][prev]), sampled(14, nearest_sampler, v.reservoir[2][prev]), sampled(15, nearest_sampler, v.accum_depth[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 17, v.reservoir_mid[0]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 18, v.reservoir_mid[1]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 19, v.reservoir_mid[2]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 20, v.trace_rays) }, v.trace_size, reuse, sizeof(reuse));
 	_dispatch(rd, PASS_RESTIR_SPATIAL, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.trace), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(8, nearest_sampler, v.reservoir_mid[0]), sampled(12, nearest_sampler, v.reservoir_mid[1]), sampled(14, nearest_sampler, v.reservoir_mid[2]), sampled(15, nearest_sampler, v.trace_rays), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 17, v.reservoir[0][v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 18, v.reservoir[1][v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 19, v.reservoir[2][v.current]) }, v.trace_size, nullptr, 0);
 	// The debug views: read back here (stalling for the GPU: only while one is on). The cache's cells only now and then.
@@ -3474,7 +3589,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	}
 	v.prev_time_usec = now_usec;
 	int32_t history[4] = { v.have_history ? 1 : 0, (int32_t)Math::round(Math::lerp(float(s.history_length), float(MIN(s.history_length, 6)), motion)), velocity.is_valid() ? 1 : 0, 0 };
-	_dispatch(rd, PASS_TEMPORAL, { sampled(0, nearest_sampler, v.trace), sampled(1, linear_sampler, v.accum[prev]), sampled(2, nearest_sampler, v.accum_depth[prev]), sampled(3, nearest_sampler, depth), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.accum_depth[v.current]), sampled(6, linear_sampler, v.moments[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, v.moments[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, v.variance), sampled(14, nearest_sampler, velocity.is_valid() ? velocity : depth), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer) }, v.trace_size, history, sizeof(history));
+	_dispatch(rd, PASS_TEMPORAL, { sampled(0, nearest_sampler, v.trace), sampled(1, linear_sampler, v.accum[prev]), sampled(2, nearest_sampler, v.accum_depth[prev]), sampled(3, nearest_sampler, depth), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.accum_depth[v.current]), sampled(6, linear_sampler, v.moments[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, v.moments[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, v.variance), sampled(14, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(10, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer) }, v.trace_size, history, sizeof(history));
 
 	// Three filter passes, the taps 1, 2 and 4 texels apart.
 	RID light_in = v.accum[v.current];
