@@ -40,7 +40,7 @@
 	</methods>
 	<members>
 		<member name="debug" type="int" setter="set_debug" getter="get_debug" default="0">
-			Shows one stage of the work instead of the lit scene, to see what each adds. [code]0[/code] is off (the normal result).
+			Shows one stage of the work instead of the lit scene, to see what each adds. [code]0[/code] is off (the normal result). [code]6[/code] (GI Only) switches the viewport to its GI buffer view: only the light PXTGI gives, on white surfaces, without Godot's direct lighting (in a running game; in the editor, use the 3D view's Display Advanced > GI Buffer instead).
 		</member>
 		<member name="debug_point" type="Vector2" setter="set_debug_point" getter="get_debug_point" default="Vector2(0.5, 0.5)">
 			Where on the screen the [member debug_view]'s rays are drawn from, as a fraction of its width and height ([code]Vector2(0.5, 0.5)[/code]: its center).

@@ -2055,7 +2055,17 @@ void PXTGI3D::_publish() {
 	s.intensity = intensity;
 	s.max_distance = max_distance;
 	s.world_distance = world_ray_distance;
-	s.debug = debug;
+	// GI Only: the viewport shows its GI buffer (the light PXTGI gives, on white), the trace itself runs as normal.
+	if (Viewport *vp = Engine::get_singleton()->is_editor_hint() ? nullptr : get_viewport()) {
+		if (debug == DEBUG_GI_ONLY && vp->get_debug_draw() != Viewport::DEBUG_DRAW_GI_BUFFER) {
+			vp->set_debug_draw(Viewport::DEBUG_DRAW_GI_BUFFER);
+			gi_only_drawn = true;
+		} else if (debug != DEBUG_GI_ONLY && gi_only_drawn) {
+			vp->set_debug_draw(Viewport::DEBUG_DRAW_DISABLED);
+			gi_only_drawn = false;
+		}
+	}
+	s.debug = debug == DEBUG_GI_ONLY ? 0 : debug;
 	s.debug_view = debug_view;
 	s.debug_point = debug_point;
 	s.history_serial = history_serial;
@@ -2395,7 +2405,7 @@ void PXTGI3D::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "multi_bounce"), "set_multi_bounce", "get_multi_bounce");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "reflection_mode", PROPERTY_HINT_ENUM, "Godot,Screen Space,Traced,Traced + Probes"), "set_reflection_mode", "get_reflection_mode");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "reflection_roughness_cutoff", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_reflection_roughness_cutoff", "get_reflection_roughness_cutoff");
-	ADD_PROPERTY(PropertyInfo(Variant::INT, "debug", PROPERTY_HINT_ENUM, "Off,Last Frame,Round Trip,World Only,World Hits,World Position"), "set_debug", "get_debug");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "debug", PROPERTY_HINT_ENUM, "Off,Last Frame,Round Trip,World Only,World Hits,World Position,GI Only"), "set_debug", "get_debug");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "debug_view", PROPERTY_HINT_ENUM, "Off,Rays,Cache,Stats"), "set_debug_view", "get_debug_view");
 	ADD_PROPERTY(PropertyInfo(Variant::VECTOR2, "debug_point"), "set_debug_point", "get_debug_point");
 }
