@@ -75,8 +75,9 @@ class PXTGI3D : public Node3D {
 	uint32_t history_serial = 0;
 	bool cache_reset = false;
 	bool multi_bounce = true;
+	bool path_traced_reference = false;
 	int rays_per_texel = 4;
-	int history_length = 20;
+	int history_length = 4;
 	int emissive_candidates = 6;
 	int reflection_mode = 2;
 	float reflection_cutoff = 0.5f;
@@ -264,6 +265,8 @@ public:
 	int get_emissive_candidates() const { return emissive_candidates; }
 	void set_multi_bounce(bool p_value) { multi_bounce = p_value; }
 	bool get_multi_bounce() const { return multi_bounce; }
+	void set_path_traced_reference(bool p_value) { path_traced_reference = p_value; }
+	bool get_path_traced_reference() const { return path_traced_reference; }
 	void set_reflection_mode(int p_value) {
 		reflection_mode = CLAMP(p_value, 0, 3);
 		update_configuration_warnings();

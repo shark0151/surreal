@@ -55,16 +55,17 @@ public:
 	RID accum[2]; // trace size: accumulated over frames, ping-ponged
 	RID accum_depth[2]; // trace size: the linear depth each accumulated texel was for
 	RID reservoir[3][2]; // trace size: the bounce hit each texel kept (ReSTIR GI), as the trace pass describes; ping-ponged
-	RID reservoir_mid[3]; // the same, between the trace pass (reuse over time) and the spatial pass
-	RID trace_rays; // trace size: this frame's rays' plain mean light (the bounce light's color)
-	RID moments[2]; // trace size: brightness mean, its square's mean, and how many frames the history holds
-	RID variance; // trace size: how noisy each accumulated texel still is
+	RID trace_rays; // trace size: this frame's rays' plain mean light (the bounce light's color), mean inverse hit distance
+	RID accum_info[2]; // trace size: frames the history holds, its rays' mean inverse hit distance; ping-ponged
 	RID filtered[2]; // trace size: the edge-aware filter's passes, ping-ponged
-	RID filtered_variance[2];
 	RID reflect_trace; // half size: this frame's reflection rays (light, found)
 	RID reflect_accum[2]; // half size: accumulated, ping-ponged
 	RID reflect_depth[2];
 	RID reflect_filtered[2]; // half size: the accumulated reflections after each filter pass (for the resolve only)
+	RID reference_sum; // the GI buffer's size: PXTGI3D path_traced_reference's paths summed (light, first rays that hit)
+	Size2i reference_size;
+	uint32_t reference_samples = 0; // paths a pixel summed so far
+	uint32_t reference_key = 0; // the view, shapes and lights they were for
 	Size2i reflect_size;
 	Size2i trace_size;
 	Size2i targets_for;
@@ -73,7 +74,6 @@ public:
 	uint32_t history_serial = 0; // PXTGI3D::reset_history's count when this view last dropped its history
 	Transform3D prev_cam_transform;
 	Projection prev_projection;
-	uint64_t prev_time_usec = 0; // when the last frame was drawn, for the camera's speed
 
 	void ensure(RenderingDevice *p_rd, const Size2i &p_frame);
 	void configure(RenderSceneBuffersRD *p_render_buffers) override {}
@@ -140,7 +140,7 @@ public:
 		float max_distance = 8.0f;
 		float world_distance = 30.0f; // how far a GI ray goes against the collision shapes
 		int rays_per_texel = 4;
-		int history_length = 20; // frames the bounce light is averaged over with the camera still
+		int history_length = 4; // frames the bounce light is averaged over
 		int emissive_candidates = 6; // weighed by a texel for its one emissive shadow ray
 		// Emissive shapes sampled directly by every texel (the nearest to the camera): an oriented box each (center and
 		// three half axes, world space) and the light its surface gives off.
@@ -181,6 +181,7 @@ public:
 		// radiance cache.
 		uint32_t history_serial = 0;
 		bool cache_reset = false;
+		bool reference = false; // PXTGI3D path_traced_reference: the GI buffer path traced instead
 	};
 
 	// What the debug views draw. A ray of the texel at the debug point: where it started and ended (world space), how it
@@ -233,8 +234,10 @@ private:
 		PASS_RESOLVE,
 		PASS_REFLECT_FILTER,
 		PASS_RESTIR_SPATIAL,
+		PASS_REFERENCE,
 		PASS_COUNT,
 	};
+	static constexpr uint32_t REFERENCE_PATHS = 4096; // per pixel, then the reference stops tracing
 	RID shaders[PASS_COUNT];
 	RID pipelines[PASS_COUNT];
 	// The tracing passes again, built to walk the shapes and the meshes in one loop (Snapshot::mesh_walk).

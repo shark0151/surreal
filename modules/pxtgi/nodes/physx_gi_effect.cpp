@@ -172,12 +172,20 @@ float linear_depth(float depth, float near, float far) {
 	return 2.0 * near * far / (far + near + z * (far - near));
 }
 
+// The view point at pixel px's center (px: its index; pixel_from_view gives continuous coordinates, its center at
+// px + 0.5).
 vec3 view_from_pixel(vec2 px, float depth, vec4 pi, float near, float far) {
 	vec3 p;
 	p.z = -linear_depth(depth, near, far);
-	p.xy = (px * pi.xy + pi.zw) * p.z;
+	p.xy = ((px + 0.5) * pi.xy + pi.zw) * p.z;
 	p.y = -p.y;
 	return p;
+}
+
+// Where a pixel's rays start: off the surface toward the camera, where nothing is (along the normal, where bodies meet,
+// the lowest pixels of one would start inside the other), and a little along the normal for a surface seen edge on.
+vec3 ray_start(vec3 p, vec3 n) {
+	return p - normalize(p) * (0.002 + 0.0005 * -p.z) + n * (0.002 + 0.0002 * -p.z);
 }
 
 vec2 pixel_from_view(vec3 v, vec4 pi) {
@@ -188,7 +196,7 @@ vec2 pixel_from_view(vec3 v, vec4 pi) {
 vec3 view_from_linear(vec2 px, float linear, vec4 pi) {
 	vec3 p;
 	p.z = -linear;
-	p.xy = (px * pi.xy + pi.zw) * p.z;
+	p.xy = ((px + 0.5) * pi.xy + pi.zw) * p.z;
 	p.y = -p.y;
 	return p;
 }
@@ -397,16 +405,6 @@ layout(std430, set = 0, binding = 5) restrict readonly buffer Nodes {
 	Node n[];
 }
 bvh;
-
-bool hit_box(vec3 o, vec3 inv, vec3 lo, vec3 hi, float best) {
-	vec3 t0 = (lo - o) * inv;
-	vec3 t1 = (hi - o) * inv;
-	vec3 near_t = min(t0, t1);
-	vec3 far_t = max(t0, t1);
-	float enter = max(max(near_t.x, near_t.y), max(near_t.z, 0.0));
-	float leave = min(min(far_t.x, far_t.y), min(far_t.z, best));
-	return enter <= leave;
-}
 
 // The nearest of the collision shapes along a world-space ray, closer than best; its world normal.
 bool hit_primitive(Primitive q, vec3 o, vec3 d, inout float best, out vec3 normal) {
@@ -1065,6 +1063,16 @@ bool in_glow(int hit, vec3 x) {
 
 int emissive_at(vec3 w);
 
+#ifndef SCREEN_HELPERS
+vec2 screen_prev(vec2 sp, vec3 v, out float r_depth) {
+	return prev_pixel(v, r_depth);
+}
+
+bool screen_glossy(vec2 sp) {
+	return false;
+}
+#endif
+
 vec3 world_light(vec3 x, vec3 n, int hit, sampler2D depth_tex, sampler2D color_tex, bool from_pixels, bool with_glow, bool sharp) {
 	reading_for_pixels = from_pixels;
 	// The hit triangle's own color, if it has one (read before any shadow ray traces again).
@@ -1084,11 +1092,11 @@ vec3 world_light(vec3 x, vec3 n, int hit, sampler2D depth_tex, sampler2D color_t
 			// The pixel must show this surface, not an emissive close in front of it (a lamp just below the ceiling, at
 			// a distance where the depth can't tell them apart): its whole glow would be taken for this surface's light.
 			bool other_glow = !glowing_here && sd > 0.0 && emissive_at((f.view_to_world * vec4(view_from_pixel(floor(sp), sd, f.proj_info, f.clip.x, f.clip.y), 1.0)).xyz) >= 0;
-			if (!other_glow && abs(surface + v.z) < 0.1 + 0.02 * surface) {
+			if (!other_glow && abs(surface + v.z) < 0.1 + 0.02 * surface && !screen_glossy(sp)) {
 				float pd;
-				vec2 pp = prev_pixel(v, pd);
+				vec2 pp = screen_prev(sp, v, pd);
 				if (on_screen(pp)) {
-					vec3 seen = texture(color_tex, (pp + 0.5) / vec2(f.sizes.xy)).rgb;
+					vec3 seen = texture(color_tex, pp / vec2(f.sizes.xy)).rgb;
 					return glows || !glowing_here ? seen : max(seen - prims.p[hit].emission.rgb * f.sun_color.w, vec3(0.0));
 				}
 			}
@@ -1500,7 +1508,7 @@ bool visible(vec3 x, vec3 pos) {
 
 )";
 
-const char *SHADERS[9] = {
+const char *SHADERS[10] = {
 	// PASS_TRACE: a few rays per texel from the surface, cosine-weighted about its normal, marched against the depth
 	// buffer; a hit takes the light that point had on last frame's image. Stores the hits' light / rays (so,
 	// premultiplied) and the fraction of rays that hit: misses are left to Godot's own ambient light.
@@ -1514,9 +1522,9 @@ layout(set = 0, binding = 1) uniform sampler2D normal_tex;
 layout(set = 0, binding = 2) uniform sampler2D color_tex;
 layout(rgba16f, set = 0, binding = 3) uniform restrict writeonly image2D dst;
 // The bounce reservoirs (ReSTIR GI, trace size): the hit a texel keeps, as a: its position (xyz) and weight (w), b: the
-// light leaving it (rgb) and how many rays it stands for (a), c: its normal (w: the texel's own, packed, as the spatial
-// pass writes it; as this pass writes it, whether the texel just came into view). Read: last frame's, after the spatial pass;
-// written: this frame's rays and that, for the spatial pass.
+// light leaving it (rgb) and how many rays it stands for (a), c: its normal (w: the texel's own, packed; negative when the
+// texel just came into view). Read: last frame's; written: this frame's rays and that, for the spatial pass and the next
+// frame (the spatial pass's picks don't carry over: passed on, one lucky hit spread into a patch that lasted).
 layout(set = 0, binding = 8) uniform sampler2D prev_res_a;
 layout(set = 0, binding = 12) uniform sampler2D prev_res_b;
 layout(set = 0, binding = 14) uniform sampler2D prev_res_c;
@@ -1524,9 +1532,10 @@ layout(set = 0, binding = 15) uniform sampler2D prev_depth_tex; // the history's
 layout(rgba32f, set = 0, binding = 17) uniform restrict writeonly image2D res_a;
 layout(rgba32f, set = 0, binding = 18) uniform restrict writeonly image2D res_b;
 layout(rgba32f, set = 0, binding = 19) uniform restrict writeonly image2D res_c;
-layout(rgba16f, set = 0, binding = 20) uniform restrict writeonly image2D rays_out; // this frame's rays' plain mean light
+layout(rgba16f, set = 0, binding = 20) uniform restrict writeonly image2D rays_out; // the rays' plain mean light, mean inverse hit distance
+layout(set = 0, binding = 21) uniform sampler2D velocity_tex;
 layout(push_constant, std430) uniform Params {
-	ivec4 reuse; // x: last frame's reservoirs are valid, y: history_length
+	ivec4 reuse; // x: last frame's reservoirs are valid, y: history_length, z: velocity_tex is valid
 }
 pc;
 // The ray view: for the texel at f.debug_ray.xy, each ray's start (w: how it ended, as DebugRayKind), end and light,
@@ -1541,15 +1550,24 @@ layout(std430, set = 0, binding = 16) restrict buffer Stats {
 }
 stats;
 
-@WORLD@
-
-// Interleaved gradient noise: neighboring texels get evenly spread values (blue-ish noise), which a small filter and
-// a few frames average out far faster than white noise. Each dimension of a ray's sample (its direction's two angles,
-// the march's jitter) takes its own, differently offset noise, stepped along an R2 sequence by frame and ray, so a
-// texel's directions cover the hemisphere evenly over time.
-float ign(vec2 p) {
-	return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+// Where the surface at pixel sp (view point v) was on last frame's image: by the motion vectors, so a moving body's
+// light is read where it was; by the camera alone without them. r_depth: its depth then, by the camera.
+#define SCREEN_HELPERS
+vec2 screen_prev(vec2 sp, vec3 v, out float r_depth) {
+	vec2 pp = prev_pixel(v, r_depth);
+	if (pc.reuse.z != 0) {
+		pp = floor(sp) + 0.5 + texelFetch(velocity_tex, ivec2(sp), 0).xy * vec2(f.sizes.xy);
+	}
+	return pp;
 }
+
+// A glossy pixel shows mostly what it reflects toward the camera (a highlight, a mirror's view), not light it would
+// scatter toward a texel: its color isn't a diffuse bounce's light.
+bool screen_glossy(vec2 sp) {
+	return decode_roughness(texelFetch(normal_tex, ivec2(sp), 0).w) < 0.35;
+}
+
+@WORLD@
 
 @RESTIR@
 // A kept hit's light, read again from the latest image if it's in view (so a reused hit follows the light changing),
@@ -1559,7 +1577,7 @@ float ign(vec2 p) {
 // into view, last frame's image holds what hid it. Loose: the history's depth is per texel, and a floor seen at a
 // grazing angle changes depth a lot within one; what hid a surface is mostly well in front of it.
 bool was_there(vec2 pp, float pd) {
-	ivec2 tp = clamp(ivec2((pp + 0.5) * vec2(f.sizes.zw) / vec2(f.sizes.xy)), ivec2(0), f.sizes.zw - 1);
+	ivec2 tp = clamp(ivec2(pp * vec2(f.sizes.zw) / vec2(f.sizes.xy)), ivec2(0), f.sizes.zw - 1);
 	float was = texelFetch(prev_depth_tex, tp, 0).r;
 	return was > 0.0 && abs(was - pd) < 0.25 * pd + 0.1;
 }
@@ -1581,15 +1599,15 @@ vec3 refreshed(vec3 pos, vec3 nrm, vec3 light, int emissives, out bool valid) {
 		valid = false;
 		return light;
 	}
-	if (abs(linear_depth(d, f.clip.x, f.clip.y) + v.z) > tolerance) {
+	if (abs(linear_depth(d, f.clip.x, f.clip.y) + v.z) > tolerance || screen_glossy(q)) {
 		return light;
 	}
 	float pd;
-	vec2 pp = prev_pixel(v, pd);
+	vec2 pp = screen_prev(q, v, pd);
 	if (!on_screen(pp) || !was_there(pp, pd)) {
 		return light;
 	}
-	vec3 seen = texture(color_tex, (pp + 0.5) / vec2(f.sizes.xy)).rgb;
+	vec3 seen = texture(color_tex, pp / vec2(f.sizes.xy)).rgb;
 	if (emissives > 0) {
 		int e = emissive_at(pos);
 		// The pixel shows an emissive the hit isn't on (one close in front of it): its glow isn't this hit's light.
@@ -1630,14 +1648,21 @@ void main() {
 	vec3 n = normalize(texelFetch(normal_tex, fp, 0).xyz * 2.0 - 1.0);
 	vec3 t = normalize(cross(n, abs(n.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
 	vec3 b = cross(n, t);
-	vec3 noise = vec3(ign(vec2(px)), ign(vec2(px) + vec2(47.0, 17.0)), ign(vec2(px) + vec2(13.0, 101.0)));
+	// Each dimension of a ray's sample (its direction's two angles, the march's jitter) starts from a hashed offset per
+	// texel and steps along an R2 sequence by frame and ray: a texel's directions cover the hemisphere evenly over time,
+	// and neighbors' are unrelated (a regular pattern brightened and darkened whole regions together).
+	uint texel_hash = hash_u(uint(px.x) | (uint(px.y) << 16u));
+	vec3 noise = vec3(float(hash_u(texel_hash ^ 0x68e31da4u) & 0xffffu), float(hash_u(texel_hash ^ 0xb5297a4du) & 0xffffu), float(hash_u(texel_hash ^ 0x1b56c4e9u) & 0xffffu)) / 65536.0;
 	int emissives = int(f.reflect.z);
 
 	const int RAYS = clamp(int(f.cache.w), 1, 128);
 	const int STEPS = 24;
 	vec3 light = vec3(0.0);
 	float hits = 0.0;
-	vec3 origin = p + n * (0.02 + 0.002 * -p.z);
+	float inv_dist = 0.0; // the rays' 1 / hit distance, summed: how near what lights the texel is
+	vec3 origin = ray_start(p, n);
+	// The march can't tell a surface from the one it starts on any closer than this: nearer, the shapes decide.
+	float near = 0.02 + 0.002 * -p.z;
 	vec3 world_origin = (f.view_to_world * vec4(origin, 1.0)).xyz;
 	vec3 world_n = normalize(mat3(f.view_to_world) * n);
 	rng_state = hash_u(uint(px.x) | (uint(px.y) << 16u)) ^ hash_u(uint(f.misc.x) + 0x632be5abu);
@@ -1649,7 +1674,7 @@ void main() {
 		float expected;
 		vec2 pp = prev_pixel(p, expected);
 		if (on_screen(pp)) {
-			tp = clamp(ivec2((pp + 0.5) * vec2(f.sizes.zw) / vec2(f.sizes.xy)), ivec2(0), f.sizes.zw - 1);
+			tp = clamp(ivec2(pp * vec2(f.sizes.zw) / vec2(f.sizes.xy)), ivec2(0), f.sizes.zw - 1);
 			seen_before = abs(texelFetch(prev_depth_tex, tp, 0).r - expected) < 0.05 * expected;
 		}
 	}
@@ -1697,6 +1722,9 @@ void main() {
 			if (behind > 0.0) {
 				// The surface the ray reached, and its light on last frame's image.
 				float hit_along = refine_hit(depth_tex, origin, dir, in_front, along);
+				if (hit_along < near) {
+					break;
+				}
 				vec2 hp = clamp(pixel_from_view(origin + dir * hit_along, f.proj_info), vec2(0.0), vec2(f.sizes.xy) - 1.0);
 				// A ray reaching a surface from behind went into what's behind it (the far side of a wall): the screen
 				// doesn't show what it hit, so leave it to the collision shapes.
@@ -1709,14 +1737,17 @@ void main() {
 				if (hit_along < 0.15 && f.counts.x > 0 && blocked(world_origin, world_dir, hit_along)) {
 					break;
 				}
+				if (screen_glossy(hp)) {
+					break;
+				}
 				float hd = texelFetch(depth_tex, ivec2(hp), 0).r;
 				float pd;
-				vec2 pp = prev_pixel(view_from_pixel(floor(hp), hd > 0.0 ? hd : sd, f.proj_info, f.clip.x, f.clip.y), pd);
+				vec2 pp = screen_prev(hp, view_from_pixel(floor(hp), hd > 0.0 ? hd : sd, f.proj_info, f.clip.x, f.clip.y), pd);
 				if (on_screen(pp) && !was_there(pp, pd)) {
 					break;
 				}
 				if (on_screen(pp)) {
-					vec3 seen = texture(color_tex, (pp + 0.5) / vec2(f.sizes.xy)).rgb;
+					vec3 seen = texture(color_tex, pp / vec2(f.sizes.xy)).rgb;
 					if (emissives > 0) {
 						int e = emissive_at((f.view_to_world * vec4(view_from_pixel(floor(hp), hd > 0.0 ? hd : sd, f.proj_info, f.clip.x, f.clip.y), 1.0)).xyz);
 						if (e >= 0) {
@@ -1725,6 +1756,7 @@ void main() {
 					}
 					light += clamp_firefly(seen);
 					hits += 1.0;
+					inv_dist += 1.0 / max(hit_along, 0.05);
 					found = true;
 					vec3 hit_v = view_from_pixel(floor(hp), hd > 0.0 ? hd : sd, f.proj_info, f.clip.x, f.clip.y);
 					vec3 hit_pos = (f.view_to_world * vec4(hit_v, 1.0)).xyz;
@@ -1747,6 +1779,7 @@ void main() {
 				vec3 seen = clamp_firefly(world_light(world_origin + world_dir * t, wn, hit, depth_tex, color_tex, true, emissives == 0, false));
 				light += seen;
 				hits += 1.0;
+				inv_dist += 1.0 / max(t, 0.05);
 				found = true;
 				vec3 hit_pos = world_origin + world_dir * t;
 				res_add(fresh, hit_pos, wn, seen, hit_target(world_origin, world_n, hit_pos, seen), 3.14159265 * dot(seen, vec3(0.2126, 0.7152, 0.0722)), 0.0);
@@ -1779,7 +1812,7 @@ void main() {
 		vec4 a4 = texelFetch(prev_res_a, tp, 0);
 		vec4 b4 = texelFetch(prev_res_b, tp, 0);
 		vec4 c4 = texelFetch(prev_res_c, tp, 0);
-		bool valid = a4.w > 0.0 && b4.a > 0.0 && c4.w >= 1.0 && dot(unpack_normal(c4.w), world_n) > 0.9 && dot(c4.xyz, world_origin - a4.xyz) > 0.0;
+		bool valid = a4.w > 0.0 && b4.a > 0.0 && abs(c4.w) >= 1.0 && dot(unpack_normal(abs(c4.w)), world_n) > 0.9 && dot(c4.xyz, world_origin - a4.xyz) > 0.0;
 		vec3 hit_light = vec3(0.0);
 		if (valid) {
 			hit_light = refreshed(a4.xyz, c4.xyz, b4.rgb, emissives, valid);
@@ -1798,8 +1831,8 @@ void main() {
 	float weight = res.target > 0.0 ? res.w_sum / (res.m * res.target) : 0.0;
 	imageStore(res_a, px, vec4(res.pos, weight));
 	imageStore(res_b, px, vec4(res.light, res.m));
-	imageStore(res_c, px, vec4(res.nrm, seen_before ? 0.0 : 1.0)); // w: just come into view
-	imageStore(rays_out, px, vec4(result.rgb, 0.0));
+	imageStore(res_c, px, vec4(res.nrm, seen_before ? pack_normal(world_n) : -pack_normal(world_n)));
+	imageStore(rays_out, px, vec4(result.rgb, inv_dist / float(rays_now)));
 	result.rgb = vec3(0.0); // the spatial pass adds the bounce light
 	if (f.debug_ray.w != 0) {
 		atomicAdd(stats.s[0], uint(rays_now));
@@ -1810,9 +1843,8 @@ void main() {
 	// light arriving, cosine weighted: irradiance / pi).
 	if (emissives > 0) {
 		float index = f.misc.x;
-		// Hashed by texel, as the cache's cells are, not ign(): its offsets and directions are all the one regular pattern,
-		// so the emissive picked and the point on it stayed related, and neighboring texels stepped through the frame
-		// sequence together, which nearly repeats every 21 frames (a slow pulse, a crawl, on what the emissives light).
+		// Hashed by texel, as the rays are: with a regular pattern, neighboring texels stepped through the frame sequence
+		// together (a slow pulse on what the emissives light).
 		uint h = hash_u(uint(px.x) | (uint(px.y) << 16u));
 		// Lit from a different pixel of the texel's each frame (on the same surface), so it takes the mean over its area:
 		// beside a light the light falls off within a texel, and the center alone made a texel bright or not by where
@@ -1835,7 +1867,9 @@ void main() {
 		vec2 xi = vec2(fract(float(h & 0xffffu) / 65536.0 + index * 0.7548776662), fract(float(h >> 16u) / 65536.0 + index * 0.5698402910));
 		float pick = fract(float(hash_u(h ^ 0x165667b1u) & 0xffffu) / 65536.0 + index * 0.6180339887);
 		float choose = float(hash_u(h ^ 0x9e3779b9u) & 0xffffu) / 65536.0 + index * 0.3819660113;
+#ifndef PART_BOUNCE // TEMP DIAG
 		result.rgb += sample_emissive_resampled(xw, nw, xi, pick, fract(choose), emissives);
+#endif
 	}
 	// One bad sample would otherwise live on in the accumulation forever.
 	if (f.debug_ray.w != 0 && (any(isnan(result)) || any(isinf(result)))) {
@@ -1852,7 +1886,7 @@ void main() {
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 @COMMON@
 layout(push_constant, std430) uniform Params {
-	ivec4 history; // x: there is history, y: the frames the history settles to (fewer while the camera moves), z: velocity_tex is valid
+	ivec4 history; // x: there is history, y: history_length, z: velocity_tex is valid
 }
 pc;
 layout(set = 0, binding = 0) uniform sampler2D trace_tex;
@@ -1861,10 +1895,10 @@ layout(set = 0, binding = 2) uniform sampler2D prev_depth_tex;
 layout(set = 0, binding = 3) uniform sampler2D depth_tex;
 layout(rgba32f, set = 0, binding = 4) uniform restrict writeonly image2D accum;
 layout(rg32f, set = 0, binding = 5) uniform restrict writeonly image2D accum_depth;
-layout(set = 0, binding = 6) uniform sampler2D prev_moments;
+layout(set = 0, binding = 6) uniform sampler2D prev_info;
 layout(set = 0, binding = 10) uniform sampler2D normal_tex;
-layout(rgba32f, set = 0, binding = 7) uniform restrict writeonly image2D moments;
-layout(r32f, set = 0, binding = 8) uniform restrict writeonly image2D variance;
+layout(set = 0, binding = 11) uniform sampler2D rays_tex; // a: the rays' mean inverse hit distance
+layout(rg32f, set = 0, binding = 7) uniform restrict writeonly image2D info; // x: frames of history, y: mean inverse hit distance
 layout(set = 0, binding = 14) uniform sampler2D velocity_tex;
 // The stats view (PXTGI3D debug_view 3, f.debug_ray.w): counters summed over the frame, read back after the resolve.
 layout(std430, set = 0, binding = 16) restrict buffer Stats {
@@ -1886,28 +1920,36 @@ void main() {
 	if (depth <= 0.0) {
 		imageStore(accum, px, vec4(0.0));
 		imageStore(accum_depth, px, vec4(0.0));
-		imageStore(moments, px, vec4(0.0));
-		imageStore(variance, px, vec4(0.0));
+		imageStore(info, px, vec4(0.0));
 		return;
 	}
 	vec3 p = view_from_pixel(vec2(fp), depth, f.proj_info, f.clip.x, f.clip.y);
 	vec3 world_n = normalize(mat3(f.view_to_world) * (texelFetch(normal_tex, fp, 0).xyz * 2.0 - 1.0));
 	vec4 now = texelFetch(trace_tex, px, 0);
 	float l = luminance(now.rgb);
+	// Brighter than all eight around it: a lone lucky hit, not the light here (it would show as a spot for frames).
+	float most = 0.0;
+	for (int k = 0; k < 9; k++) {
+		ivec2 q = clamp(px + ivec2(k % 3 - 1, k / 3 - 1), ivec2(0), f.sizes.zw - 1);
+		most = k == 4 ? most : max(most, luminance(texelFetch(trace_tex, q, 0).rgb));
+	}
+	if (l > most) {
+		now.rgb *= most / l;
+	}
 	vec4 result = now;
 	float stat_was_a = -1.0; // the history's hit fraction before this frame's blend (-1: none)
-	vec3 m = vec3(l, l * l, 1.0); // mean, mean of the square, frames of history
-	float fast = l; // a short running mean of the brightness, beside the long one
+	float frames = 1.0;
+	float inv_dist = texelFetch(rays_tex, px, 0).a;
 	if (pc.history.x != 0) {
 		float expected;
 		vec2 pp = prev_pixel(p, expected);
 		if (pc.history.z != 0) {
-			pp = vec2(fp) + texelFetch(velocity_tex, fp, 0).xy * vec2(f.sizes.xy); // moving objects too
+			pp = vec2(fp) + 0.5 + texelFetch(velocity_tex, fp, 0).xy * vec2(f.sizes.xy); // moving objects too
 		}
 		if (on_screen(pp)) {
 			// Where the texel was in the history: its own center, moved as far as its point moved on screen (in history
 			// texels), so a still texel reads exactly itself.
-			vec2 uv = (vec2(px) + 0.5 + (pp - vec2(fp)) * vec2(f.sizes.zw) / vec2(f.sizes.xy)) / vec2(f.sizes.zw);
+			vec2 uv = (vec2(px) + 0.5 + (pp - vec2(fp) - 0.5) * vec2(f.sizes.zw) / vec2(f.sizes.xy)) / vec2(f.sizes.zw);
 			// The four history texels around it, each only if it held this surface (the same depth, facing the same
 			// way): filtered as one, a texel at an edge took its neighbor's light across it (a lit floor's onto its
 			// unlit side, smeared further each frame the camera moved).
@@ -1915,7 +1957,7 @@ void main() {
 			ivec2 base = ivec2(floor(tc));
 			vec2 fr = tc - vec2(base);
 			vec4 was_light = vec4(0.0);
-			vec4 was_m4 = vec4(0.0);
+			vec2 was_info = vec2(0.0);
 			float taken = 0.0;
 			for (int k = 0; k < 4; k++) {
 				ivec2 o = ivec2(k & 1, k >> 1);
@@ -1929,40 +1971,23 @@ void main() {
 				}
 				float w = (o.x == 1 ? fr.x : 1.0 - fr.x) * (o.y == 1 ? fr.y : 1.0 - fr.y);
 				was_light += texelFetch(prev_accum, t, 0) * w;
-				was_m4 += texelFetch(prev_moments, t, 0) * w;
+				was_info += texelFetch(prev_info, t, 0).rg * w;
 				taken += w;
 			}
 			if (taken > 0.05) {
 				was_light /= taken;
-				was_m4 /= taken;
-				vec3 was_m = was_m4.xyz;
-				if (!any(isnan(was_light)) && !any(isnan(was_m4))) {
-					// A surface just uncovered takes its first frames at full weight, then settles to a long average:
-					// history_length frames with the camera still, down to 6 while it moves (pc.history.y, by its speed). The rays
-					// read last frame's image, so light builds and fades through the history bounce after bounce: kept
-					// long while walking from a room open to the sky into a closed tunnel, the room's light lingered
-					// on the tunnel's floor for seconds. Long while still, so a room lit through small windows (a few
-					// rays in a hundred reach the sky) stays smooth.
-					float frames = min(was_m.z + 1.0, float(max(pc.history.y, 32)));
-					// Anti-lag: where the short mean has left the long one by more than the noise explains, the light
-					// really changed (something moved past, a light switched): the long history is cut short.
-					fast = mix(was_m4.w, l, 0.3);
-					float sigma = sqrt(max(was_m.y - was_m.x * was_m.x, 0.0));
-					float allowed = 1.2 * sigma + 0.01 + 0.05 * max(fast, was_m.x);
-					float lag = clamp((abs(fast - was_m.x) - allowed) / allowed, 0.0, 1.0);
-					frames = mix(frames, 2.0, lag);
+				was_info /= taken;
+				if (!any(isnan(was_light)) && !any(isnan(was_info))) {
+					// A surface just uncovered takes its first frames at full weight, then settles to the last
+					// history_length frames.
+					frames = min(was_info.x + 1.0, float(max(pc.history.y, 32)));
 					float alpha = max(1.0 / frames, 1.0 / float(max(pc.history.y, 1)));
 					stat_was_a = was_light.a;
 					result = mix(was_light, now, alpha);
-					m = vec3(mix(was_m.xy, vec2(l, l * l), alpha), frames);
+					inv_dist = mix(was_info.y, inv_dist, alpha);
 				}
 			}
 		}
-	}
-	// Variance of the accumulated brightness; a young history hasn't seen enough frames to tell, so it's taken as noisy.
-	float var = max(m.y - m.x * m.x, 0.0);
-	if (m.z < 4.0) {
-		var = max(var, 0.25 * m.x * m.x + 0.01);
 	}
 	if (f.debug_ray.w != 0) {
 		atomicAdd(stats.s[3], 1u);
@@ -1983,31 +2008,32 @@ void main() {
 	}
 	imageStore(accum, px, result);
 	imageStore(accum_depth, px, vec4(-p.z, pack_normal(world_n), 0.0, 0.0));
-	imageStore(moments, px, vec4(m, fast));
-	imageStore(variance, px, vec4(var));
+	imageStore(info, px, vec4(frames, inv_dist, 0.0, 0.0));
 }
 )",
-	// PASS_ATROUS: one pass of an edge-aware a-trous filter (5x5 taps, spaced by the pass's step): neighbors on the same
-	// surface (the same plane, facing the same way) are averaged, more where the texel is still noisy, and the variance
-	// is carried to the next pass.
+	// PASS_ATROUS: one pass of an edge-aware a-trous filter (5x5 taps, spaced by the pass's step) over neighbors on the
+	// same surface (the same plane, facing the same way), within a reach set by how far what lights the texel is: a
+	// fraction of its rays' harmonic mean hit distance, as an irradiance cache sizes a record's reach. Light from far away
+	// changes slowly along a surface and is shared widely; a near wall's or a contact's isn't. A pair shares only within
+	// the shorter of their reaches, so a contact's shade doesn't spread onto the open floor around it, and the wide passes
+	// stop at a step in brightness (an emissive's shadow), which the first two have already cleaned of noise.
 	R"(
 #[compute]
 #version 450
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 @COMMON@
 layout(push_constant, std430) uniform Params {
-	ivec4 step; // x: the tap spacing
+	ivec4 step; // x: the tap spacing, y: the reach per meter of hit distance (float bits)
 }
 pc;
 layout(set = 0, binding = 0) uniform sampler2D light_in;
-layout(set = 0, binding = 1) uniform sampler2D variance_in;
 layout(set = 0, binding = 2) uniform sampler2D accum_depth_tex;
-layout(set = 0, binding = 3) uniform sampler2D normal_tex;
+layout(set = 0, binding = 6) uniform sampler2D info_tex; // x: frames of history, y: mean inverse hit distance
 layout(rgba16f, set = 0, binding = 4) uniform restrict writeonly image2D light_out;
-layout(r32f, set = 0, binding = 5) uniform restrict writeonly image2D variance_out;
 
-float luminance(vec3 c) {
-	return dot(c, vec3(0.2126, 0.7152, 0.0722));
+// A young history (just uncovered) is noisier: it borrows from further.
+float reach_of(vec2 info) {
+	return intBitsToFloat(pc.step.y) * min(1.0 / max(info.y, 0.02), 50.0) * (info.x < 4.0 ? 1.5 : 1.0);
 }
 
 void main() {
@@ -2016,49 +2042,51 @@ void main() {
 		return;
 	}
 	vec4 c = texelFetch(light_in, px, 0);
-	float v = texelFetch(variance_in, px, 0).r;
-	float z = texelFetch(accum_depth_tex, px, 0).r;
-	if (z <= 0.0) {
+	vec2 zn = texelFetch(accum_depth_tex, px, 0).rg;
+	float z = zn.x;
+	float reach = reach_of(texelFetch(info_tex, px, 0).rg);
+	float lum = dot(c.rgb, vec3(0.2126, 0.7152, 0.0722));
+	float texel = abs(f.proj_info.x) * z * float(f.sizes.x) / float(f.sizes.z);
+	// This pass's taps are all beyond the reach.
+	if (z <= 0.0 || zn.y < 1.0 || float(pc.step.x) * texel > 2.5 * reach) {
 		imageStore(light_out, px, c);
-		imageStore(variance_out, px, vec4(v));
 		return;
 	}
-	vec2 fpc = vec2(frame_pixel(px, f.sizes.zw));
-	vec3 pos = view_from_linear(fpc, z, f.proj_info);
-	vec3 n = normalize(texelFetch(normal_tex, ivec2(fpc), 0).xyz * 2.0 - 1.0);
-	float lc = luminance(c.rgb);
-	float sigma = 4.0 * sqrt(v) + 1e-3;
+	vec3 pos = view_from_linear(vec2(frame_pixel(px, f.sizes.zw)), z, f.proj_info);
+	vec3 n = normalize(mat3(f.world_to_view) * unpack_normal(zn.y));
+	float plane_tolerance = 0.02 + 0.01 * z;
 	const float k[3] = float[](0.375, 0.25, 0.0625);
 	vec4 sum = vec4(0.0);
 	float weights = 0.0;
-	float var_sum = 0.0;
 	for (int y = -2; y <= 2; y++) {
 		for (int x = -2; x <= 2; x++) {
 			ivec2 q = px + ivec2(x, y) * pc.step.x;
 			if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, f.sizes.zw))) {
 				continue;
 			}
-			float zq = texelFetch(accum_depth_tex, q, 0).r;
-			if (zq <= 0.0) {
+			vec2 zq = texelFetch(accum_depth_tex, q, 0).rg;
+			if (zq.x <= 0.0 || zq.y < 1.0) {
 				continue;
 			}
-			vec2 fq = vec2(frame_pixel(q, f.sizes.zw));
-			vec3 nq = normalize(texelFetch(normal_tex, ivec2(fq), 0).xyz * 2.0 - 1.0);
-			vec4 cq = texelFetch(light_in, q, 0);
-			// Same plane: the neighbour's distance from this texel's tangent plane, against a tolerance growing with depth.
-			float plane = abs(dot(n, view_from_linear(fq, zq, f.proj_info) - pos));
-			float w = k[abs(x)] * k[abs(y)];
-			w *= exp(-plane / (0.02 + 0.01 * z));
+			vec3 d = view_from_linear(vec2(frame_pixel(q, f.sizes.zw)), zq.x, f.proj_info) - pos;
+			vec3 nq = mat3(f.world_to_view) * unpack_normal(zq.y);
+			float r = min(reach, reach_of(texelFetch(info_tex, q, 0).rg));
+			float w = k[abs(x)] * k[abs(y)] * exp(-abs(dot(n, d)) / plane_tolerance - dot(d, d) / (2.0 * r * r));
 			w *= pow(max(dot(n, nq), 0.0), 32.0);
-			w *= exp(-abs(luminance(cq.rgb) - lc) / sigma);
+			vec4 cq = texelFetch(light_in, q, 0);
+			if (pc.step.x >= 4) {
+				float lq = dot(cq.rgb, vec3(0.2126, 0.7152, 0.0722));
+				float rd = abs(lq - lum) / max(max(lq, lum), 1e-4);
+				w *= exp(-rd * rd * 8.0);
+			}
 			// The same plane isn't the same surface when something stands between them on screen (the floor on both
 			// sides of a wall): checked at a few points between the two, against the plane's depth there.
-			if (pc.step.x * max(abs(x), abs(y)) >= 2) {
+			if (w > 1e-4 && pc.step.x * max(abs(x), abs(y)) >= 2) {
 				for (int s = 1; s <= 3; s++) {
 					float t = float(s) * 0.25;
 					ivec2 m = px + ivec2(round(vec2(x, y) * float(pc.step.x) * t));
 					float zm = texelFetch(accum_depth_tex, m, 0).r;
-					float expected = 1.0 / mix(1.0 / z, 1.0 / zq, t);
+					float expected = 1.0 / mix(1.0 / z, 1.0 / zq.x, t);
 					if (zm > 0.0 && zm < expected * 0.95 - 0.05) {
 						w = 0.0;
 						break;
@@ -2067,13 +2095,9 @@ void main() {
 			}
 			sum += cq * w;
 			weights += w;
-			var_sum += texelFetch(variance_in, q, 0).r * w * w;
 		}
 	}
-	vec4 result = weights > 1e-6 ? sum / weights : c;
-	float var = weights > 1e-6 ? var_sum / (weights * weights) : v;
-	imageStore(light_out, px, result);
-	imageStore(variance_out, px, vec4(var));
+	imageStore(light_out, px, weights > 1e-6 ? sum / weights : c);
 }
 )",
 	// PASS_REFLECT: one reflection ray per texel at half size, the view mirrored about a normal drawn from the surface's
@@ -2230,7 +2254,7 @@ void main() {
 			float pd;
 			vec2 pp = prev_pixel(hv, pd);
 			if (on_screen(pp)) {
-				light = texture(color_tex, (pp + 0.5) / vec2(f.sizes.xy)).rgb;
+				light = texture(color_tex, pp / vec2(f.sizes.xy)).rgb;
 				found = true;
 			}
 			break;
@@ -2292,11 +2316,11 @@ void main() {
 		float expected;
 		vec2 pp = prev_pixel(p, expected);
 		if (pc.size.w != 0) {
-			pp = vec2(fp) + texelFetch(velocity_tex, fp, 0).xy * vec2(f.sizes.xy);
+			pp = vec2(fp) + 0.5 + texelFetch(velocity_tex, fp, 0).xy * vec2(f.sizes.xy);
 		}
 		if (on_screen(pp)) {
 			// As in the diffuse history: the texel's own center, moved by its point's motion.
-			vec2 uv = (vec2(px) + 0.5 + (pp - vec2(fp)) * vec2(pc.size.xy) / vec2(f.sizes.xy)) / vec2(pc.size.xy);
+			vec2 uv = (vec2(px) + 0.5 + (pp - vec2(fp) - 0.5) * vec2(pc.size.xy) / vec2(f.sizes.xy)) / vec2(pc.size.xy);
 			float was = texture(prev_depth_tex, uv).r;
 			vec4 was_light = texture(prev_accum, uv);
 			if (abs(was - expected) < 0.05 * expected && !any(isnan(was_light))) {
@@ -2539,7 +2563,7 @@ void main() {
 	if (debug == 1) {
 		float pd;
 		vec2 pp = prev_pixel(p, pd);
-		imageStore(ambient_buffer, px, vec4(texture(color_tex, (pp + 0.5) / vec2(f.sizes.xy)).rgb, 1.0));
+		imageStore(ambient_buffer, px, vec4(texture(color_tex, pp / vec2(f.sizes.xy)).rgb, 1.0));
 		return;
 	}
 	if (debug == 5) {
@@ -2549,7 +2573,7 @@ void main() {
 		return;
 	}
 	if (debug == 2) {
-		float err = length(pixel_from_view(p, f.proj_info) - vec2(fp));
+		float err = length(pixel_from_view(p, f.proj_info) - vec2(fp) - 0.5);
 		imageStore(ambient_buffer, px, vec4(clamp(err, 0.0, 1.0), clamp(1.0 - err, 0.0, 1.0), 0.0, 1.0));
 		return;
 	}
@@ -2698,9 +2722,6 @@ layout(set = 0, binding = 8) uniform sampler2D in_res_a;
 layout(set = 0, binding = 12) uniform sampler2D in_res_b;
 layout(set = 0, binding = 14) uniform sampler2D in_res_c;
 layout(set = 0, binding = 15) uniform sampler2D rays_tex;
-layout(rgba32f, set = 0, binding = 17) uniform restrict writeonly image2D res_a;
-layout(rgba32f, set = 0, binding = 18) uniform restrict writeonly image2D res_b;
-layout(rgba32f, set = 0, binding = 19) uniform restrict writeonly image2D res_c;
 @RESTIR@
 
 void main() {
@@ -2708,9 +2729,6 @@ void main() {
 	if (any(greaterThanEqual(px, f.sizes.zw))) {
 		return;
 	}
-	imageStore(res_a, px, vec4(0.0));
-	imageStore(res_b, px, vec4(0.0));
-	imageStore(res_c, px, vec4(0.0));
 	ivec2 fp = frame_pixel(px, f.sizes.zw);
 	float depth = texelFetch(depth_tex, fp, 0).r;
 	if (depth <= 0.0) {
@@ -2726,7 +2744,7 @@ void main() {
 	}
 	vec3 p = view_from_pixel(vec2(fp), depth, f.proj_info, f.clip.x, f.clip.y);
 	vec3 n = normalize(texelFetch(normal_tex, fp, 0).xyz * 2.0 - 1.0);
-	vec3 x = (f.view_to_world * vec4(p + n * (0.02 + 0.002 * -p.z), 1.0)).xyz;
+	vec3 x = (f.view_to_world * vec4(ray_start(p, n), 1.0)).xyz;
 	vec3 xn = normalize(mat3(f.view_to_world) * n);
 	rng_state = hash_u(uint(px.x) | (uint(px.y) << 16u)) ^ hash_u(uint(f.misc.x) + 0x9e3779b9u);
 
@@ -2738,7 +2756,7 @@ void main() {
 		own_kept = res.target > 0.0;
 	}
 	// Just come into view: twice the neighbors, from further, to start close to right.
-	bool new_texel = texelFetch(in_res_c, px, 0).w > 0.5;
+	bool new_texel = texelFetch(in_res_c, px, 0).w < 0.0;
 	int taps = new_texel ? 8 : 4;
 	float reach = new_texel ? 12.0 : 8.0;
 	for (int k = 0; k < taps; k++) {
@@ -2768,7 +2786,7 @@ void main() {
 		if (dot(hit_n, x - a4.xyz) <= 0.0) {
 			continue;
 		}
-		vec3 q_w = (f.view_to_world * vec4(q_v + q_n * (0.02 + 0.002 * -q_v.z), 1.0)).xyz;
+		vec3 q_w = (f.view_to_world * vec4(ray_start(q_v, q_n), 1.0)).xyz;
 		// Its light spread too differently here: weighed up, one such hit is a texel popping bright for a frame.
 		float jac = reconnect_jacobian(a4.xyz, hit_n, q_w, x);
 		if (jac < 0.5 || jac > 2.0) {
@@ -2776,6 +2794,11 @@ void main() {
 		}
 		// Its weight was per solid angle at q: here the hit covers jac times as much.
 		float target = hit_target(x, xn, a4.xyz, b4.rgb);
+		// Nor one that faces this texel far more squarely than it did q: picked there against little, it's worth a lot
+		// here (a bright spot).
+		if (target > 3.0 * hit_target(q_w, normalize(mat3(f.view_to_world) * q_n), a4.xyz, b4.rgb)) {
+			continue;
+		}
 		float before = res.target;
 		vec3 before_pos = res.pos;
 		res_add(res, a4.xyz, hit_n, b4.rgb, target, target * a4.w * jac * b4.a, b4.a);
@@ -2801,16 +2824,200 @@ void main() {
 		vec3 tint = rays + 0.1 * estimate;
 		float tint_lum = dot(tint, vec3(0.2126, 0.7152, 0.0722));
 		bounce = tint_lum > 1e-6 ? tint * (dot(estimate, vec3(0.2126, 0.7152, 0.0722)) / tint_lum) : vec3(0.0);
-		imageStore(res_a, px, vec4(res.pos, weight));
-		imageStore(res_b, px, vec4(res.light, min(res.m, 4.0 * float(max(int(f.cache.w), 1)))));
-		imageStore(res_c, px, vec4(res.nrm, pack_normal(xn))); // w: this texel's normal, for next frame's reuse
 	}
+#ifdef PART_NEE // TEMP DIAG
+	bounce = vec3(0.0);
+#endif
 	imageStore(trace_img, px, imageLoad(trace_img, px) + vec4(bounce, 0.0));
+}
+)",
+	// PASS_REFERENCE (PXTGI3D path_traced_reference): the GI buffer path traced against the collision shapes alone (no
+	// screen rays, cache, reuse or filter), summed over frames while nothing changes. A ground truth to hold the rest
+	// against, true where the shapes are the scene.
+	R"(
+#[compute]
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+@COMMON@
+layout(set = 0, binding = 0) uniform sampler2D depth_tex;
+layout(set = 0, binding = 1) uniform sampler2D normal_tex;
+layout(rgba16f, set = 0, binding = 3) uniform restrict writeonly image2D ambient_buffer;
+layout(rgba32f, set = 0, binding = 8) uniform restrict image2D sum_img; // rgb: light (premultiplied, as the trace's), a: first rays that hit
+layout(push_constant, std430) uniform Params {
+	ivec4 ref; // x: paths summed so far (0: start over), y: paths to add, zw: the GI buffer's size
+}
+pc;
+@WORLD@
+
+uint rng_state;
+float rng() {
+	rng_state = rng_state * 747796405u + 2891336453u;
+	uint w = ((rng_state >> ((rng_state >> 28u) + 4u)) ^ rng_state) * 277803737u;
+	return float(((w >> 22u) ^ w) >> 8u) / 16777216.0;
+}
+
+vec3 cosine_dir(vec3 n) {
+	vec3 t = normalize(cross(n, abs(n.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
+	vec3 b = cross(n, t);
+	float u = rng();
+	float phi = 6.2831853 * rng();
+	return normalize(t * (sqrt(u) * cos(phi)) + b * (sqrt(u) * sin(phi)) + n * sqrt(max(0.0, 1.0 - u)));
+}
+
+// Whether the light from p_from reaches x. Traced from the light's side: where bodies meet (a character standing in the
+// floor), a point just off the floor lies inside the body, and a ray leaving it doesn't see the body.
+bool lit_from(vec3 p_from, vec3 x) {
+	vec3 d = x - p_from;
+	float len = length(d);
+	return len < 0.003 || !blocked(p_from, d / len, len - 0.002);
+}
+
+// Where a ray from x along d leaves the box around every shape.
+float scene_exit(vec3 x, vec3 d) {
+	vec3 inv = 1.0 / d;
+	vec3 far_t = max((bvh.n[0].lo.xyz - x) * inv, (bvh.n[0].hi.xyz - x) * inv);
+	return max(min(min(far_t.x, far_t.y), far_t.z), 0.0) + 1.0;
+}
+
+// The direct light on x, as direct_light() gives it, its shadow rays traced from the lights.
+vec3 lights_on(vec3 x, vec3 n) {
+	vec3 light = f.ambient.rgb;
+	float lit = dot(n, f.sun_direction.xyz);
+	if (lit > 0.0 && f.sun_direction.w > 0.5 && lit_from(x + f.sun_direction.xyz * scene_exit(x, f.sun_direction.xyz), x)) {
+		light += f.sun_color.rgb * lit;
+	}
+	for (int i = 0; i < f.counts.z; i++) {
+		vec3 to = f.omni_position[i].xyz - x;
+		float dist = length(to);
+		float nl = dot(n, to / max(dist, 1e-4));
+		float nd = dist * f.omni_position[i].w;
+		nd *= nd;
+		nd *= nd;
+		nd = max(1.0 - nd, 0.0);
+		float falloff = nd * nd * pow(max(dist, 1e-4), -f.omni_color[i].w);
+		if (nl > 0.0 && falloff > 0.0 && lit_from(f.omni_position[i].xyz, x)) {
+			light += f.omni_color[i].rgb * nl * falloff;
+		}
+	}
+	for (int i = 0; i < f.counts.w; i++) {
+		vec3 to = f.spot_position[i].xyz - x;
+		float dist = length(to);
+		vec3 l = to / max(dist, 1e-4);
+		float nl = dot(n, l);
+		float cos_cone = f.spot_direction[i].w;
+		float scos = max(dot(-l, f.spot_direction[i].xyz), cos_cone);
+		float rim = max(1e-4, (1.0 - scos) / (1.0 - cos_cone));
+		float nd = dist * f.spot_position[i].w;
+		nd *= nd;
+		nd *= nd;
+		nd = max(1.0 - nd, 0.0);
+		float falloff = nd * nd * pow(max(dist, 1e-4), -f.spot_color[i].w) * (1.0 - pow(rim, f.spot_cone[i].x));
+		if (nl > 0.0 && falloff > 0.0 && lit_from(f.spot_position[i].xyz, x)) {
+			light += f.spot_color[i].rgb * nl * falloff;
+		}
+	}
+	return light;
+}
+
+// The emissives straight onto x: a point on one of them and a shadow ray, unclamped.
+vec3 emissive_light(vec3 x, vec3 n) {
+	int count = int(f.reflect.z);
+	if (count == 0) {
+		return vec3(0.0);
+	}
+	int i;
+	vec3 l;
+	float dist;
+	vec2 xi = vec2(rng(), rng());
+	vec3 e = emissive_candidate(x, n, xi, rng(), count, i, l, dist);
+	return dist <= 0.0 || emissive_blocked(x, n, l, dist, i) ? vec3(0.0) : e;
+}
+
+// One path from x: the light it brings back (nothing when the first ray misses: Godot's ambient light takes those) and
+// whether that first ray hit.
+vec4 path(vec3 x, vec3 n) {
+#ifdef PART_BOUNCE // TEMP DIAG
+	vec3 light = vec3(0.0);
+#else
+	vec3 light = emissive_light(x, n);
+#endif
+	vec3 weight = vec3(1.0);
+	float first_hit = 0.0;
+	for (int bounce = 0; bounce < 16; bounce++) {
+		vec3 dir = cosine_dir(n);
+		float t = 1e4;
+		vec3 hn;
+		int hit = trace_world(x, dir, t, hn);
+		if (hit < 0) {
+			if (bounce > 0 && escapes(x, dir, 1e4)) {
+				light += weight * background_light(dir);
+			}
+			break;
+		}
+		first_hit = 1.0;
+#ifdef PART_NEE // TEMP DIAG
+		break;
+#endif
+		// The inside of a shape (the start was in one): no light there.
+		if (dot(hn, dir) > 0.0) {
+			break;
+		}
+		vec3 y = x + dir * t;
+		vec3 triangle = traced_albedo;
+		vec3 albedo = triangle.x > 0.5 ? triangle - 1.0 : prims.p[hit].albedo.rgb;
+		if (prims.p[hit].emission.rgb != vec3(0.0) && in_glow(hit, y) && !sampled_emissive(hit)) {
+			light += weight * prims.p[hit].emission.rgb * f.sun_color.w;
+		}
+		x = y + hn * 0.002;
+		n = hn;
+		light += weight * albedo * (lights_on(x, n) + emissive_light(x, n));
+		weight *= albedo;
+		// Past a few bounces, Russian roulette: a white room's long tail ends without cutting it short.
+		if (bounce >= 2) {
+			float keep = min(max(weight.r, max(weight.g, weight.b)), 0.95);
+			if (rng() >= keep) {
+				break;
+			}
+			weight /= keep;
+		}
+	}
+	return vec4(light, first_hit);
+}
+
+void main() {
+	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(px, pc.ref.zw))) {
+		return;
+	}
+	ivec2 fp = frame_pixel(px, pc.ref.zw);
+	float depth = texelFetch(depth_tex, fp, 0).r;
+	if (depth <= 0.0) {
+		imageStore(sum_img, px, vec4(0.0));
+		imageStore(ambient_buffer, px, vec4(0.0));
+		return;
+	}
+	vec3 p = view_from_pixel(vec2(fp), depth, f.proj_info, f.clip.x, f.clip.y);
+	vec3 n = normalize(texelFetch(normal_tex, fp, 0).xyz * 2.0 - 1.0);
+	vec3 x = (f.view_to_world * vec4(ray_start(p, n), 1.0)).xyz;
+	vec3 xn = normalize(mat3(f.view_to_world) * n);
+	rng_state = hash_u(uint(px.x) | (uint(px.y) << 16u)) ^ hash_u(uint(pc.ref.x) * 0x9e3779b9u + 1u);
+	vec4 sum = pc.ref.x > 0 ? imageLoad(sum_img, px) : vec4(0.0);
+	for (int i = 0; i < pc.ref.y; i++) {
+		sum += path(x, xn);
+	}
+	imageStore(sum_img, px, sum);
+	// As the resolve writes it: the light per ray that hit, and the share that hit.
+	vec4 gi = sum / float(max(pc.ref.x + pc.ref.y, 1));
+	float alpha = gi.a;
+	if (alpha < 1e-3 && max(gi.r, max(gi.g, gi.b)) > 0.0) {
+		alpha = 1e-3;
+	}
+	imageStore(ambient_buffer, px, vec4(alpha > 0.0 ? gi.rgb / alpha * f.misc.z : vec3(0.0), alpha));
 }
 )",
 };
 
-const char *PASS_NAMES[9] = { "trace", "temporal", "atrous", "reflect", "reflect temporal", "cache", "resolve", "reflect filter", "restir spatial" };
+const char *PASS_NAMES[10] = { "trace", "temporal", "atrous", "reflect", "reflect temporal", "cache", "resolve", "reflect filter", "restir spatial", "reference" };
 
 struct FrameData {
 	float view_to_world[16];
@@ -3023,7 +3230,7 @@ bool PhysXGIEffect::_ensure(RenderingDevice *p_rd) {
 	failed = true;
 	for (int i = 0; i < PASS_COUNT; i++) {
 		// The tracing passes twice: walking the shapes alone, and the shapes and the meshes in one loop.
-		const bool traces = i == PASS_TRACE || i == PASS_REFLECT || i == PASS_CACHE || i == PASS_RESTIR_SPATIAL;
+		const bool traces = i == PASS_TRACE || i == PASS_REFLECT || i == PASS_CACHE || i == PASS_RESTIR_SPATIAL || i == PASS_REFERENCE;
 		for (int variant = 0; variant < (traces ? 2 : 1); variant++) {
 			Ref<RDShaderFile> file;
 			file.instantiate();
@@ -3032,6 +3239,9 @@ bool PhysXGIEffect::_ensure(RenderingDevice *p_rd) {
 			String defines = RendererSceneRenderRD::get_singleton()->is_using_radiance_octmap_array() ? "#define SKY_OCTMAP_ARRAY\n" : "";
 			if (variant == 1) {
 				defines += "#define MESH_WALK\n";
+			}
+			if (OS::get_singleton()->has_environment("PXTGI_PART")) { // TEMP DIAG
+				defines += "#define PART_" + OS::get_singleton()->get_environment("PXTGI_PART") + "\n";
 			}
 			const String source = String(SHADERS[i]).replace("@WORLD@", WORLD).replace("@COMMON@", defines + COMMON).replace("@RESTIR@", RESTIR);
 			ERR_FAIL_COND_V_MSG(file->parse_versions_from_text(source) != OK, false, vformat("PhysXGI: %s shader failed to parse.", PASS_NAMES[i]));
@@ -3088,7 +3298,7 @@ void PhysXGIView::free_data() {
 	if (rd == nullptr) {
 		return;
 	}
-	for (RID *r : { &trace, &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &reservoir[0][0], &reservoir[0][1], &reservoir[1][0], &reservoir[1][1], &reservoir[2][0], &reservoir[2][1], &reservoir_mid[0], &reservoir_mid[1], &reservoir_mid[2], &trace_rays, &moments[0], &moments[1], &variance, &filtered[0], &filtered[1], &filtered_variance[0], &filtered_variance[1], &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1] }) {
+	for (RID *r : { &trace, &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &reservoir[0][0], &reservoir[0][1], &reservoir[1][0], &reservoir[1][1], &reservoir[2][0], &reservoir[2][1], &trace_rays, &accum_info[0], &accum_info[1], &filtered[0], &filtered[1], &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &reference_sum }) {
 		if (r->is_valid()) {
 			rd->free_rid(*r);
 			*r = RID();
@@ -3096,6 +3306,7 @@ void PhysXGIView::free_data() {
 	}
 	targets_for = Size2i();
 	have_history = false;
+	reference_samples = 0;
 }
 
 void PhysXGIView::ensure(RenderingDevice *p_rd, const Size2i &p_frame) {
@@ -3124,24 +3335,16 @@ void PhysXGIView::ensure(RenderingDevice *p_rd, const Size2i &p_frame) {
 	tf.format = RD::DATA_FORMAT_R32G32B32A32_SFLOAT;
 	for (int i = 0; i < 2; i++) {
 		accum[i] = p_rd->texture_create(tf, RD::TextureView());
-		moments[i] = p_rd->texture_create(tf, RD::TextureView());
 		for (int j = 0; j < 3; j++) {
 			reservoir[j][i] = p_rd->texture_create(tf, RD::TextureView());
 		}
-	}
-	for (int j = 0; j < 3; j++) {
-		reservoir_mid[j] = p_rd->texture_create(tf, RD::TextureView());
 	}
 	// The history's depth, and its normal (packed): what a texel reads back must be the same surface.
 	tf.format = RD::DATA_FORMAT_R32G32_SFLOAT;
 	for (int i = 0; i < 2; i++) {
 		accum_depth[i] = p_rd->texture_create(tf, RD::TextureView());
+		accum_info[i] = p_rd->texture_create(tf, RD::TextureView());
 	}
-	tf.format = RD::DATA_FORMAT_R32_SFLOAT;
-	for (int i = 0; i < 2; i++) {
-		filtered_variance[i] = p_rd->texture_create(tf, RD::TextureView());
-	}
-	variance = p_rd->texture_create(tf, RD::TextureView());
 
 	reflect_size = Size2i(MAX(p_frame.x / 2, 1), MAX(p_frame.y / 2, 1));
 	tf.width = reflect_size.x;
@@ -3160,7 +3363,7 @@ void PhysXGIView::ensure(RenderingDevice *p_rd, const Size2i &p_frame) {
 	}
 	// A new texture's memory isn't cleared on every driver (Vulkan hands back what was there, D3D12 mostly zeros): start
 	// them all black, so nothing a pass reads before it's been written (a neighbor, the other history) is garbage.
-	for (const RID &r : { trace, accum[0], accum[1], accum_depth[0], accum_depth[1], reservoir[0][0], reservoir[0][1], reservoir[1][0], reservoir[1][1], reservoir[2][0], reservoir[2][1], reservoir_mid[0], reservoir_mid[1], reservoir_mid[2], trace_rays, moments[0], moments[1], variance, filtered[0], filtered[1], filtered_variance[0], filtered_variance[1], reflect_trace, reflect_accum[0], reflect_accum[1], reflect_depth[0], reflect_depth[1], reflect_filtered[0], reflect_filtered[1] }) {
+	for (const RID &r : { trace, accum[0], accum[1], accum_depth[0], accum_depth[1], reservoir[0][0], reservoir[0][1], reservoir[1][0], reservoir[1][1], reservoir[2][0], reservoir[2][1], trace_rays, accum_info[0], accum_info[1], filtered[0], filtered[1], reflect_trace, reflect_accum[0], reflect_accum[1], reflect_depth[0], reflect_depth[1], reflect_filtered[0], reflect_filtered[1] }) {
 		p_rd->texture_clear(r, Color(0, 0, 0, 0), 0, 1, 0, 1);
 	}
 }
@@ -3566,9 +3769,9 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	if (s.multi_bounce && s.primitive_count > 0) {
 		_dispatch(rd, PASS_CACHE, { sampled(0, nearest_sampler, depth), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map) }, Size2i(CACHE_ROW, CACHE_SLOTS / CACHE_ROW / 4), nullptr, 0);
 	}
-	const int32_t reuse[4] = { v.have_history ? 1 : 0, s.history_length, 0, 0 };
-	_dispatch(rd, PASS_TRACE, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.trace), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 13, debug_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer), sampled(8, nearest_sampler, v.reservoir[0][prev]), sampled(12, nearest_sampler, v.reservoir[1][prev]), sampled(14, nearest_sampler, v.reservoir[2][prev]), sampled(15, nearest_sampler, v.accum_depth[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 17, v.reservoir_mid[0]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 18, v.reservoir_mid[1]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 19, v.reservoir_mid[2]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 20, v.trace_rays) }, v.trace_size, reuse, sizeof(reuse));
-	_dispatch(rd, PASS_RESTIR_SPATIAL, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.trace), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(8, nearest_sampler, v.reservoir_mid[0]), sampled(12, nearest_sampler, v.reservoir_mid[1]), sampled(14, nearest_sampler, v.reservoir_mid[2]), sampled(15, nearest_sampler, v.trace_rays), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 17, v.reservoir[0][v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 18, v.reservoir[1][v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 19, v.reservoir[2][v.current]) }, v.trace_size, nullptr, 0);
+	const int32_t reuse[4] = { v.have_history ? 1 : 0, s.history_length, velocity.is_valid() ? 1 : 0, 0 };
+	_dispatch(rd, PASS_TRACE, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.trace), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 13, debug_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer), sampled(8, nearest_sampler, v.reservoir[0][prev]), sampled(12, nearest_sampler, v.reservoir[1][prev]), sampled(14, nearest_sampler, v.reservoir[2][prev]), sampled(15, nearest_sampler, v.accum_depth[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 17, v.reservoir[0][v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 18, v.reservoir[1][v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 19, v.reservoir[2][v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 20, v.trace_rays), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth) }, v.trace_size, reuse, sizeof(reuse));
+	_dispatch(rd, PASS_RESTIR_SPATIAL, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.trace), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(8, nearest_sampler, v.reservoir[0][v.current]), sampled(12, nearest_sampler, v.reservoir[1][v.current]), sampled(14, nearest_sampler, v.reservoir[2][v.current]), sampled(15, nearest_sampler, v.trace_rays) }, v.trace_size, nullptr, 0);
 	// The debug views: read back here (stalling for the GPU: only while one is on). The cache's cells only now and then.
 	if (s.debug_view == 1) {
 		_read_debug_rays(rd, cam_transform);
@@ -3577,28 +3780,18 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		_read_debug_cells(rd, cam_transform.origin);
 	}
 
-	// The history settles to about 20 frames with the camera still, 6 once it moves at 1 m/s or turns at 45 degrees a
-	// second (by time, not frames, so the frame rate doesn't change it).
-	const uint64_t now_usec = OS::get_singleton()->get_ticks_usec();
-	float motion = 0.0f;
-	if (v.have_history && v.prev_time_usec > 0 && now_usec > v.prev_time_usec) {
-		const float dt = MAX((now_usec - v.prev_time_usec) / 1000000.0f, 1.0f / 1000.0f);
-		const float speed = cam_transform.origin.distance_to(v.prev_cam_transform.origin) / dt;
-		const float turn = cam_transform.basis.get_rotation_quaternion().angle_to(v.prev_cam_transform.basis.get_rotation_quaternion()) / dt;
-		motion = CLAMP(MAX(speed / 1.0f, turn / Math::deg_to_rad(45.0f)), 0.0f, 1.0f);
-	}
-	v.prev_time_usec = now_usec;
-	int32_t history[4] = { v.have_history ? 1 : 0, (int32_t)Math::round(Math::lerp(float(s.history_length), float(MIN(s.history_length, 6)), motion)), velocity.is_valid() ? 1 : 0, 0 };
-	_dispatch(rd, PASS_TEMPORAL, { sampled(0, nearest_sampler, v.trace), sampled(1, linear_sampler, v.accum[prev]), sampled(2, nearest_sampler, v.accum_depth[prev]), sampled(3, nearest_sampler, depth), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.accum_depth[v.current]), sampled(6, linear_sampler, v.moments[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, v.moments[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, v.variance), sampled(14, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(10, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer) }, v.trace_size, history, sizeof(history));
+	const int32_t history[4] = { v.have_history ? 1 : 0, s.history_length, velocity.is_valid() ? 1 : 0, 0 };
+	_dispatch(rd, PASS_TEMPORAL, { sampled(0, nearest_sampler, v.trace), sampled(1, linear_sampler, v.accum[prev]), sampled(2, nearest_sampler, v.accum_depth[prev]), sampled(3, nearest_sampler, depth), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.accum_depth[v.current]), sampled(6, nearest_sampler, v.accum_info[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, v.accum_info[v.current]), sampled(14, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(10, nearest_sampler, normal), sampled(11, nearest_sampler, v.trace_rays), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer) }, v.trace_size, history, sizeof(history));
 
-	// Three filter passes, the taps 1, 2 and 4 texels apart.
+	// The filter passes, the taps 1 to 16 texels apart; each texel stops widening at its reach.
+	static const float reach_factor = OS::get_singleton()->has_environment("PXTGI_REACH") ? OS::get_singleton()->get_environment("PXTGI_REACH").to_float() : 0.25f;
+	static const int filter_passes = OS::get_singleton()->has_environment("PXTGI_NO_FILTER") ? 0 : 5;
 	RID light_in = v.accum[v.current];
-	RID variance_in = v.variance;
-	for (int i = 0; i < 3; i++) {
+	for (int i = 0; i < filter_passes; i++) {
 		int32_t step[4] = { 1 << i, 0, 0, 0 };
-		_dispatch(rd, PASS_ATROUS, { sampled(0, nearest_sampler, light_in), sampled(1, nearest_sampler, variance_in), sampled(2, nearest_sampler, v.accum_depth[v.current]), sampled(3, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.filtered[i & 1]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.filtered_variance[i & 1]) }, v.trace_size, step, sizeof(step));
+		memcpy(&step[1], &reach_factor, sizeof(float));
+		_dispatch(rd, PASS_ATROUS, { sampled(0, nearest_sampler, light_in), sampled(2, nearest_sampler, v.accum_depth[v.current]), sampled(6, nearest_sampler, v.accum_info[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.filtered[i & 1]) }, v.trace_size, step, sizeof(step));
 		light_in = v.filtered[i & 1];
-		variance_in = v.filtered_variance[i & 1];
 	}
 
 	RID reflections = v.reflect_accum[v.current]; // what the resolve reads: the accumulated reflections, filtered
@@ -3618,6 +3811,52 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 
 	int32_t out[4] = { out_size.x, out_size.y, v.reflect_size.x, v.reflect_size.y };
 	_dispatch(rd, PASS_RESOLVE, { sampled(0, nearest_sampler, light_in), sampled(1, nearest_sampler, v.accum_depth[v.current]), sampled(2, nearest_sampler, depth), sampled(3, nearest_sampler, normal), sampled(6, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, ambient), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, reflection), sampled(7, nearest_sampler, reflections), sampled(8, nearest_sampler, v.reflect_depth[v.current]), sampled(12, mip_sampler, probe_atlas), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer) }, out_size, out, sizeof(out));
+	if (s.reference) {
+		// Summed while the view, the shapes and the lights stay as they are; started over when any changes.
+		uint32_t key = hash_murmur3_one_64(s.primitives_version);
+		key = hash_murmur3_one_64(s.dynamic_version, key);
+		key = hash_murmur3_one_32(out_size.x | (out_size.y << 16), key);
+		for (int i = 0; i < 12; i++) {
+			key = hash_murmur3_one_float(i < 9 ? cam_transform.basis.rows[i / 3][i % 3] : cam_transform.origin[i - 9], key);
+		}
+		for (int i = 0; i < 16; i++) {
+			key = hash_murmur3_one_float(projection.columns[i / 4][i % 4], key);
+		}
+		key = hash_murmur3_one_float(s.sun_color.get_luminance() + s.sun_direction.x + s.sun_direction.y * 3.1f, key);
+		for (int i = 0; i < s.omni_count; i++) {
+			key = hash_murmur3_one_float(s.omni_color[i].get_luminance() + s.omni_position[i].x + s.omni_position[i].y * 3.1f + s.omni_position[i].z * 7.3f, key);
+		}
+		for (int i = 0; i < s.spot_count; i++) {
+			key = hash_murmur3_one_float(s.spot_color[i].get_luminance() + s.spot_position[i].x + s.spot_direction[i].y * 3.1f + s.spot_direction[i].z * 7.3f, key);
+		}
+		for (int i = 0; i < s.emissive_count; i++) {
+			key = hash_murmur3_one_float(s.emissive_color[i].get_luminance() + s.emissive_center[i].x + s.emissive_center[i].y * 3.1f, key);
+		}
+		if (v.reference_sum.is_null() || v.reference_size != out_size) {
+			if (v.reference_sum.is_valid()) {
+				rd->free_rid(v.reference_sum);
+			}
+			RD::TextureFormat tf;
+			tf.format = RD::DATA_FORMAT_R32G32B32A32_SFLOAT;
+			tf.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+			tf.width = out_size.x;
+			tf.height = out_size.y;
+			v.reference_sum = rd->texture_create(tf, RD::TextureView());
+			v.reference_size = out_size;
+			v.reference_samples = 0;
+		}
+		if (key != v.reference_key) {
+			v.reference_key = key;
+			v.reference_samples = 0;
+		}
+		const int32_t add = v.reference_samples < REFERENCE_PATHS ? 8 : 0;
+		const int32_t ref[4] = { (int32_t)v.reference_samples, add, out_size.x, out_size.y };
+		_dispatch(rd, PASS_REFERENCE, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, ambient), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, v.reference_sum), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map) }, out_size, ref, sizeof(ref));
+		v.reference_samples += add;
+		if (add > 0) {
+			unsettle(2); // the editor keeps drawing until the sum is done
+		}
+	}
 	if (s.debug_view == 3) {
 		const Vector<uint8_t> bytes = rd->buffer_get_data(stats_buffer);
 		if (bytes.size() >= STAT_COUNT * (int)sizeof(uint32_t)) {
