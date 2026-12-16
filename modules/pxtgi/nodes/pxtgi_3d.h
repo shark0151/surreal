@@ -78,6 +78,9 @@ class PXTGI3D : public Node3D {
 	bool multi_bounce = true;
 	bool path_traced_reference = false;
 	bool traced_shadows = true;
+	// The traced shadows also from the depth buffer, near where things touch: what has no collision shape (a hand, a
+	// prop without a body).
+	bool contact_shadows = false;
 	// The lights whose shadows this node has the renderer trace instead of mapping (their RenderingServer lights).
 	HashSet<RID> traced_shadow_lights;
 	int rays_per_texel = 4;
@@ -273,6 +276,8 @@ public:
 	bool get_multi_bounce() const { return multi_bounce; }
 	void set_path_traced_reference(bool p_value) { path_traced_reference = p_value; }
 	bool get_path_traced_reference() const { return path_traced_reference; }
+	void set_contact_shadows(bool p_value) { contact_shadows = p_value; }
+	bool get_contact_shadows() const { return contact_shadows; }
 	void set_traced_shadows(bool p_value) { traced_shadows = p_value; }
 	bool get_traced_shadows() const { return traced_shadows; }
 	void set_reflection_mode(int p_value) {

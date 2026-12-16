@@ -135,7 +135,10 @@ layout(set = 0, binding = 9, std140) uniform Frame {
 	// (w: the cosine of its cone's half angle; -2 for an omni).
 	vec4 shadow_light_pos[8];
 	vec4 shadow_light_dir[8];
-	ivec4 shadow_lights; // x: count
+	vec4 shadow_light_size[2]; // a light each: its radius, or a sun's tangent of half its angular size (0: a point)
+	// x: count, y: how many of them (the first) have a size, filtered by PASS_SHADOW_FILTER, z: contact shadows from the
+	// depth buffer
+	ivec4 shadow_lights;
 }
 f;
 
@@ -241,6 +244,17 @@ float refine_hit(sampler2D depth_tex, vec3 origin, vec3 dir, float in_front, flo
 vec3 clamp_firefly(vec3 c) {
 	float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
 	return c * min(1.0, 4.0 / max(l, 1e-4));
+}
+
+// Interleaved gradient noise: a value in [0, 1) per pixel, unlike its neighbors'.
+float ign(vec2 p) {
+	return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+// Two directions across unit direction d (a disk facing along it).
+mat2x3 across(vec3 d) {
+	vec3 t = normalize(cross(abs(d.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), d));
+	return mat2x3(t, cross(d, t));
 }
 
 // Where a current view-space point was on last frame's screen.
@@ -1538,7 +1552,7 @@ bool visible(vec3 x, vec3 pos) {
 
 )";
 
-const char *SHADERS[11] = {
+const char *SHADERS[12] = {
 	// PASS_TRACE: a few rays per texel from the surface, cosine-weighted about its normal, marched against the depth
 	// buffer; a hit takes the light that point had on last frame's image. Stores the hits' light / rays (so,
 	// premultiplied) and the fraction of rays that hit: misses are left to Godot's own ambient light.
@@ -2211,10 +2225,6 @@ bool probe_source(vec3 x, vec3 n, int hit, out vec3 seen) {
 		return true;
 	}
 	return false;
-}
-
-float ign(vec2 p) {
-	return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
 }
 
 void main() {
@@ -3056,8 +3066,9 @@ void main() {
 	imageStore(ambient_buffer, px, vec4(alpha > 0.0 ? gi.rgb / alpha * f.misc.z : vec3(0.0), alpha));
 }
 )",
-	// Traced shadows: per pixel and light, whether the light reaches the surface (1) or not (0), as a shadow map would
-	// say; Godot's light shading reads it in place of one.
+	// PASS_SHADOW: per pixel and light, whether the light reaches the surface (1) or not (0), as a shadow map would
+	// say; Godot's light shading reads it in place of one. A light with a size gets one ray to a random point on it,
+	// which PASS_SHADOW_FILTER averages into its penumbra.
 	R"(
 #[compute]
 #version 450
@@ -3065,6 +3076,9 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 @COMMON@
 layout(set = 0, binding = 0) uniform sampler2D depth_tex;
 layout(set = 0, binding = 1) uniform sampler2D normal_tex;
+// The lights with a size: 0 lit, > 0 blocked that far away, < 0 no sample (the surface faces away from the point picked:
+// that light reaches it at no angle, shadow or not).
+layout(r16f, set = 0, binding = 2) uniform restrict writeonly image2DArray raw_img;
 layout(r8, set = 0, binding = 3) uniform restrict writeonly image2DArray mask_img;
 layout(rgba16f, set = 0, binding = 8) uniform restrict writeonly image2D ambient_buffer; // the Shadow Mask debug view's
 layout(push_constant, std430) uniform Params {
@@ -3073,14 +3087,14 @@ layout(push_constant, std430) uniform Params {
 pc;
 @WORLD@
 
-// Whether the depth buffer shows something between view point o and the light (view direction l) within reach: what
-// the shapes don't have (a hand, a prop without a body), where it touches or nearly touches. Steps closer together
-// near o.
-bool screen_blocked(vec3 o, vec3 l, float reach) {
+// How far along view direction l from view point o the depth buffer shows something in the way, within reach (-1:
+// nothing): what the shapes don't have (a hand, a prop without a body), where it touches or nearly touches. Steps
+// closer together near o. q: the point found behind what's seen, sp: what's seen there.
+float screen_hit(vec3 o, vec3 l, float reach, out vec3 q, out vec3 sp) {
 	vec2 start = pixel_from_view(o, f.proj_info);
 	for (int i = 1; i <= 16; i++) {
 		float s = float(i) / 16.0;
-		vec3 q = o + l * (reach * s * s);
+		q = o + l * (reach * s * s);
 		if (-q.z < f.clip.x) {
 			break;
 		}
@@ -3099,14 +3113,14 @@ bool screen_blocked(vec3 o, vec3 l, float reach) {
 		float behind = -q.z - surface;
 		if (behind > 0.01 + 0.003 * surface && behind < 0.15 + 0.01 * surface) {
 			// Taken as thick where it faces the camera, thin toward its outline, as a rounded body is.
-			vec3 sp = view_from_pixel(floor(qp), sd, f.proj_info, f.clip.x, f.clip.y);
+			sp = view_from_pixel(floor(qp), sd, f.proj_info, f.clip.x, f.clip.y);
 			vec3 sn = normalize(texelFetch(normal_tex, ivec2(qp), 0).xyz * 2.0 - 1.0);
 			if (behind < (0.15 + 0.01 * surface) * max(dot(sn, -normalize(sp)), 0.0)) {
-				return true;
+				return reach * s * s;
 			}
 		}
 	}
-	return false;
+	return -1.0;
 }
 
 void main() {
@@ -3115,14 +3129,19 @@ void main() {
 		return;
 	}
 	int count = f.shadow_lights.x;
+	int soft = f.shadow_lights.y;
 	float depth = texelFetch(depth_tex, px, 0).r;
 	vec4 nr = texelFetch(normal_tex, px, 0);
-	bool show = int(f.misc.w) == 7;
+	bool show = int(f.misc.w) == 7 && soft == 0; // with soft lights, the filter shows the mask
 	ivec2 shown = ivec2(vec2(px) * vec2(pc.out_size.xy) / vec2(f.sizes.xy));
 	// The sky, and unlit materials: no light shading reads it.
 	if (depth <= 0.0 || unlit_pixel(nr.w)) {
 		for (int i = 0; i < count; i++) {
-			imageStore(mask_img, ivec3(px, i), vec4(1.0));
+			if (i < soft) {
+				imageStore(raw_img, ivec3(px, i), vec4(0.0));
+			} else {
+				imageStore(mask_img, ivec3(px, i), vec4(1.0));
+			}
 		}
 		if (show) {
 			imageStore(ambient_buffer, shown, vec4(0.0, 0.0, 0.3, 1.0));
@@ -3142,29 +3161,76 @@ void main() {
 	for (int i = 0; i < count; i++) {
 		vec4 lp = f.shadow_light_pos[i];
 		vec4 ld = f.shadow_light_dir[i];
-		vec3 l;
-		float reach;
-		bool reached = true;
-		if (lp.w <= 0.0) {
-			l = lp.xyz;
-			reach = scene_exit(x, l);
-		} else {
-			vec3 to = lp.xyz - x;
-			float dist = length(to);
-			l = to / max(dist, 1e-4);
-			reach = dist - 0.01;
-			// Out of its range or cone the light gives nothing there: lit or not makes no difference.
-			reached = dist < lp.w && (ld.w < -1.5 || dot(-l, ld.xyz) > ld.w - 0.01);
+		vec3 to = lp.w <= 0.0 ? lp.xyz : lp.xyz - x;
+		float dist = length(to);
+		// Out of its range or cone the light gives nothing there: lit or not makes no difference.
+		bool reached = lp.w <= 0.0 || (dist < lp.w && (ld.w < -1.5 || dot(-to / max(dist, 1e-4), ld.xyz) > ld.w - 0.01));
+		vec3 l = to / max(dist, 1e-4);
+		if (i < soft) {
+			// A point on the light: a different one each frame, and from the pixels around; picked again (a few times)
+			// where it's below the surface's horizon, as that part of the light doesn't reach it.
+			mat2x3 disk = across(l) * f.shadow_light_size[i >> 2][i & 3]; // a sun's 1 m away, along to
+			// The second number from the noise across the other way: shifted along, it'd be a function of the first,
+			// all the pixels around picking points on one line across the light.
+			vec2 xi = vec2(fract(ign(vec2(px) + vec2(31.0, 7.0) * float(i)) + f.misc.x * 0.7548776662), fract(ign(vec2(px.yx) + vec2(17.0, 47.0) + vec2(29.0, 13.0) * float(i)) + f.misc.x * 0.5698402910));
+			vec3 picked = to;
+			for (int k = 0; k < 4; k++) {
+				picked = to + disk * (sqrt(xi.x) * vec2(cos(6.2831853 * xi.y), sin(6.2831853 * xi.y)));
+				if (dot(xn, picked) > 0.0) {
+					break;
+				}
+				xi = fract(xi + vec2(0.7548776662, 0.5698402910));
+			}
+			dist = length(picked);
+			l = picked / max(dist, 1e-4);
 		}
+		float reach = lp.w <= 0.0 ? scene_exit(x, l) : dist - 0.01;
 		float lit = 1.0;
-		if (reached) {
-			if (dot(xn, l) <= 0.0) {
-				lit = 0.0;
-			} else if (blocked(x, l, reach) || screen_blocked(o, mat3(f.world_to_view) * l, min(reach, 0.5))) {
-				lit = 0.0;
+		float blocker = 0.0;
+		if (reached && dot(xn, l) <= 0.0) {
+			lit = 0.0;
+			blocker = -1.0;
+		} else if (reached) {
+			// The walk to the light, then, where the depth buffer shows something in the way, one from there to what it
+			// shows (on the pixel's centre: the outline of a shape partly covering it): a shape on the way is what's seen,
+			// thinner there than taken, the ray passing behind it. One call in a loop: a second would make the shader
+			// heavier everywhere.
+			vec3 wo = x;
+			vec3 wd = l;
+			float wt = reach;
+			float seen = -1.0;
+			while (true) {
+				float t = wt;
+				vec3 hn;
+				bool hit = walk_world(wo, wd, t, hn, true) >= 0;
+				if (seen >= 0.0) {
+					if (!hit) {
+						lit = 0.0;
+						blocker = max(seen, 1e-3);
+					}
+					break;
+				}
+				if (hit) {
+					lit = 0.0;
+					blocker = t;
+					break;
+				}
+				vec3 q;
+				vec3 sp;
+				seen = f.shadow_lights.z != 0 ? screen_hit(o, mat3(f.world_to_view) * l, min(reach, 0.5), q, sp) : -1.0;
+				if (seen < 0.0) {
+					break;
+				}
+				wo = (f.view_to_world * vec4(q, 1.0)).xyz;
+				wt = length(sp - q);
+				wd = mat3(f.view_to_world) * ((sp - q) / max(wt, 1e-5));
 			}
 		}
-		imageStore(mask_img, ivec3(px, i), vec4(lit));
+		if (i < soft) {
+			imageStore(raw_img, ivec3(px, i), vec4(blocker));
+		} else {
+			imageStore(mask_img, ivec3(px, i), vec4(lit));
+		}
 		all_lit *= lit;
 	}
 	if (show) {
@@ -3172,9 +3238,234 @@ void main() {
 	}
 }
 )",
+	// PASS_SHADOW_FILTER: the lights with a size, their random samples averaged into penumbras: over the surface around,
+	// as far as the blockers nearby make the penumbra wide (a blocker near the surface casts a sharp edge), then blended
+	// with last frame's, kept within what this frame's samples allow.
+	R"(
+#[compute]
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+@COMMON@
+layout(set = 0, binding = 0) uniform sampler2D depth_tex;
+layout(set = 0, binding = 1) uniform sampler2D normal_tex;
+layout(set = 0, binding = 2) uniform sampler2DArray raw_tex; // PASS_SHADOW's samples
+layout(r8, set = 0, binding = 3) uniform restrict image2DArray mask_img;
+// Last frame's shadow and the linear depth it was for; the reference's: its lit samples and its samples.
+layout(set = 0, binding = 4) uniform sampler2DArray prev_history;
+layout(rg16f, set = 0, binding = 5) uniform restrict writeonly image2DArray history_img;
+layout(set = 0, binding = 6) uniform sampler2D velocity_tex;
+layout(rgba16f, set = 0, binding = 8) uniform restrict writeonly image2D ambient_buffer; // the Shadow Mask debug view's
+layout(push_constant, std430) uniform Params {
+	// x: the layers whose history is their light's (a bit each), y: velocity_tex is valid, z: the frames the reference
+	// summed so far (-1: off), w: history_length
+	ivec4 history;
+	ivec4 out_size; // xy: the GI buffer's size, z: the reference adds this frame's samples
+}
+pc;
+
+const int SEARCH = 8;
+const int TAPS = 32;
+
+float lit_sample(float raw) {
+	return raw == 0.0 ? 1.0 : 0.0;
+}
+
+// How much a sample counts: none where it isn't one (raw < 0).
+float sample_weight(float raw) {
+	return raw < 0.0 ? 0.0 : 1.0;
+}
+
+// The width of the penumbra a blocker t away casts across the light: a sun's (size: the tangent of its half angle), or
+// a light's of radius size, to_light away.
+float penumbra_width(float t, float size, bool sun, float to_light) {
+	return sun ? 2.0 * size * t : 2.0 * size * t / max(to_light - t, 0.05 * to_light);
+}
+
+void main() {
+	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(px, f.sizes.xy))) {
+		return;
+	}
+	int count = f.shadow_lights.x;
+	int soft = f.shadow_lights.y;
+	float depth = texelFetch(depth_tex, px, 0).r;
+	vec4 nr = texelFetch(normal_tex, px, 0);
+	bool show = int(f.misc.w) == 7;
+	ivec2 shown = ivec2(vec2(px) * vec2(pc.out_size.xy) / vec2(f.sizes.xy));
+	if (depth <= 0.0 || unlit_pixel(nr.w)) {
+		for (int s = 0; s < soft; s++) {
+			imageStore(mask_img, ivec3(px, s), vec4(1.0));
+			imageStore(history_img, ivec3(px, s), vec4(1.0, 0.0, 0.0, 0.0));
+		}
+		if (show) {
+			imageStore(ambient_buffer, shown, vec4(0.0, 0.0, 0.3, 1.0));
+		}
+		return;
+	}
+	vec3 p = view_from_pixel(vec2(px), depth, f.proj_info, f.clip.x, f.clip.y);
+	vec3 n = normalize(nr.xyz * 2.0 - 1.0);
+	vec3 xw = (f.view_to_world * vec4(p, 1.0)).xyz;
+	vec3 nw = normalize(mat3(f.view_to_world) * n);
+	float pixel = abs(f.proj_info.x) * -p.z; // a pixel's width at p
+	float expected;
+	vec2 pp = prev_pixel(p, expected);
+	if (pc.history.y != 0) {
+		pp = vec2(px) + 0.5 + texelFetch(velocity_tex, px, 0).xy * vec2(f.sizes.xy); // moving objects too
+	}
+	float spin = 6.2831853 * fract(ign(vec2(px) + vec2(5.0, 61.0)) + f.misc.x * 0.6180339887);
+	float all_lit = 1.0;
+	for (int s = 0; s < soft; s++) {
+		vec4 lp = f.shadow_light_pos[s];
+		float size = f.shadow_light_size[s >> 2][s & 3];
+		float own = texelFetch(raw_tex, ivec3(px, s), 0).r;
+		bool kept = (pc.history.x & (1 << s)) != 0;
+		bool sun = lp.w <= 0.0;
+		vec3 lc = lp.xyz;
+		float to_light = 0.0;
+		if (!sun) {
+			to_light = length(lp.xyz - xw);
+			lc = (lp.xyz - xw) / max(to_light, 1e-4);
+		}
+		float nl = dot(nw, lc);
+		// How far past the surface's horizon the light's centre can be with some of it still above, or for a sun as far
+		// as Godot's light shading wraps around it (1 - the cosine of its angular size), further from 60 degrees on.
+		float below = sun ? max(size / sqrt(1.0 + size * size), 2.0 * size * size / (1.0 + size * size)) : min(size / max(to_light, 1e-4), 1.0);
+		float result = nl > -below ? 1.0 : 0.0;
+		vec2 stored = vec2(result, -p.z);
+		// Facing away from all of it, or out of its reach, a surface gets none of its light whatever the shadow.
+		bool reaches = nl > -below && (sun || to_light < lp.w);
+		if (reaches && pc.history.z >= 0) {
+			// The reference: this pixel's own samples summed over the frames, nothing borrowed from around.
+			vec2 sum = kept && pc.history.z > 0 ? texelFetch(prev_history, ivec3(px, s), 0).rg : vec2(0.0);
+			if (pc.out_size.z != 0 || pc.history.z == 0 || !kept) {
+				sum += vec2(lit_sample(own), 1.0) * sample_weight(own);
+			}
+			result = sum.y > 0.0 ? sum.x / sum.y : 1.0;
+			stored = sum;
+		} else if (reaches) {
+			// Last frame's at the same surface: its four texels around pp, each only if it held this surface.
+			float was = -1.0;
+			if (kept && on_screen(pp)) {
+				vec2 tc = pp - 0.5;
+				ivec2 base = ivec2(floor(tc));
+				vec2 fr = tc - vec2(base);
+				float held = 0.0;
+				float taken = 0.0;
+				for (int k = 0; k < 4; k++) {
+					ivec2 o = ivec2(k & 1, k >> 1);
+					ivec2 t = base + o;
+					if (any(lessThan(t, ivec2(0))) || any(greaterThanEqual(t, f.sizes.xy))) {
+						continue;
+					}
+					vec2 h = texelFetch(prev_history, ivec3(t, s), 0).rg;
+					if (abs(h.y - expected) >= 0.05 * expected) {
+						continue;
+					}
+					float w = (o.x == 1 ? fr.x : 1.0 - fr.x) * (o.y == 1 ? fr.y : 1.0 - fr.y);
+					held += h.x * w;
+					taken += w;
+				}
+				was = taken > 0.05 ? held / taken : -1.0;
+			}
+			// Around p on its surface: across the light's direction, and along it as much further as a penumbra
+			// stretches over a surface the light grazes.
+			vec3 along = lc - nw * nl;
+			along = dot(along, along) > 1e-6 ? normalize(along) : across(nw)[0];
+			float stretch = 1.0 / max(nl, 0.25);
+			vec3 along_v = mat3(f.world_to_view) * along;
+			vec3 side_v = mat3(f.world_to_view) * cross(nw, along);
+			// The blockers around: their mean distance makes the penumbra's width. Searched as far as one halfway to
+			// the light (a sun's: 10 m away) casts it, closer in denser.
+			float radius = clamp(0.5 * penumbra_width(sun ? 10.0 : 0.5 * to_light, size, sun, to_light), 2.0 * pixel, 24.0 * pixel);
+			float t_sum = max(own, 0.0);
+			float found = own > 0.0 ? 1.0 : 0.0;
+			float lit = own == 0.0 ? 1.0 : 0.0;
+			for (int k = 0; k < SEARCH; k++) {
+				float a = spin + float(k) * 2.3999632;
+				vec2 qp = pixel_from_view(p + (along_v * (stretch * cos(a)) + side_v * sin(a)) * radius * (float(k) + 0.5) / float(SEARCH), f.proj_info);
+				if (!on_screen(qp)) {
+					continue;
+				}
+				float r = texelFetch(raw_tex, ivec3(ivec2(qp), s), 0).r;
+				if (r > 0.0) {
+					t_sum += r;
+					found += 1.0;
+				}
+				lit += r == 0.0 ? 1.0 : 0.0;
+			}
+			float sum = lit_sample(own) * sample_weight(own);
+			float weight = sample_weight(own);
+			float weight2 = weight;
+			// Lit all around, or blocked all around, as it was last frame: no penumbra here to average.
+			bool settled = (found == 0.0 && lit > 0.0 && (was < 0.0 || was > 0.999)) || (lit == 0.0 && found > 0.0 && was < 0.001);
+			if (settled) {
+				sum = found == 0.0 ? 1.0 : 0.0;
+				weight = 1.0;
+				weight2 = 1.0 / (found + lit);
+			} else {
+				// Averaged over an eighth of the penumbra's width: wider rounds off its sharp inner edge, and with the
+				// taps on different pixels already, isn't less noisy. At least two pixels each way, stretched or not:
+				// closer, the taps share them.
+				radius = min(found > 0.0 ? 0.125 * penumbra_width(t_sum / found, size, sun, to_light) : 0.0, 32.0 * pixel);
+				vec3 reach_along = along_v * max(radius * stretch, 2.0 * pixel);
+				vec3 reach_side = side_v * max(radius, 2.0 * pixel);
+				for (int k = 0; k < TAPS; k++) {
+					float a = spin + float(k) * 2.3999632;
+					float u = sqrt((float(k) + 0.5) / float(TAPS));
+					vec2 qp = pixel_from_view(p + (reach_along * cos(a) + reach_side * sin(a)) * u, f.proj_info);
+					if (!on_screen(qp)) {
+						continue;
+					}
+					ivec2 qi = ivec2(qp);
+					float qd = texelFetch(depth_tex, qi, 0).r;
+					if (qd <= 0.0) {
+						continue;
+					}
+					vec3 qs = view_from_pixel(vec2(qi), qd, f.proj_info, f.clip.x, f.clip.y);
+					vec3 qn = normalize(texelFetch(normal_tex, qi, 0).xyz * 2.0 - 1.0);
+					// On this surface: near its plane (a curved one leaves it a little further out), facing the same way.
+					if (abs(dot(n, qs - p)) > 0.003 * -p.z + 0.05 * length(qs - p) || dot(qn, n) < 0.8) {
+						continue;
+					}
+					float r = texelFetch(raw_tex, ivec3(qi, s), 0).r;
+					float w = sample_weight(r);
+					sum += lit_sample(r) * w;
+					weight += w;
+					weight2 += w * w;
+				}
+			}
+			if (weight <= 0.0) {
+				// No sample here this frame (the light at a grazing angle): last frame's stands.
+				result = was >= 0.0 ? was : 1.0;
+			} else {
+				float now = sum / weight;
+				result = now;
+				if (was >= 0.0) {
+					// Within what this frame's samples allow (all but certainly: a tighter bound pulls the history toward
+					// their noise; all lit by chance still allows a little shadow): a shadow that moved off leaves no
+					// trail where they're all lit.
+					float samples = weight * weight / weight2;
+					float spread = 3.0 * sqrt((now * (1.0 - now) + 1.0 / samples) / samples);
+					result = mix(clamp(was, now - spread, now + spread), now, 1.0 / float(max(pc.history.w, 1)));
+				}
+			}
+			stored = vec2(result, -p.z);
+		}
+		imageStore(mask_img, ivec3(px, s), vec4(result));
+		imageStore(history_img, ivec3(px, s), vec4(stored, 0.0, 0.0));
+		all_lit *= result;
+	}
+	if (show) {
+		for (int i = soft; i < count; i++) {
+			all_lit *= imageLoad(mask_img, ivec3(px, i)).r;
+		}
+		imageStore(ambient_buffer, shown, vec4(vec3(all_lit), 1.0));
+	}
+}
+)",
 };
 
-const char *PASS_NAMES[11] = { "trace", "temporal", "atrous", "reflect", "reflect temporal", "cache", "resolve", "reflect filter", "restir spatial", "reference", "shadow" };
+const char *PASS_NAMES[12] = { "trace", "temporal", "atrous", "reflect", "reflect temporal", "cache", "resolve", "reflect filter", "restir spatial", "reference", "shadow", "shadow filter" };
 
 struct FrameData {
 	float view_to_world[16];
@@ -3227,6 +3518,7 @@ struct FrameData {
 	int32_t debug_ray[4];
 	float shadow_light_pos[8][4];
 	float shadow_light_dir[8][4];
+	float shadow_light_size[2][4];
 	int32_t shadow_lights[4];
 };
 
@@ -3458,7 +3750,7 @@ void PhysXGIView::free_data() {
 	if (rd == nullptr) {
 		return;
 	}
-	for (RID *r : { &trace, &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &reservoir[0][0], &reservoir[0][1], &reservoir[1][0], &reservoir[1][1], &reservoir[2][0], &reservoir[2][1], &trace_rays, &accum_info[0], &accum_info[1], &filtered[0], &filtered[1], &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum }) {
+	for (RID *r : { &trace, &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &reservoir[0][0], &reservoir[0][1], &reservoir[1][0], &reservoir[1][1], &reservoir[2][0], &reservoir[2][1], &trace_rays, &accum_info[0], &accum_info[1], &filtered[0], &filtered[1], &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &shadow_raw, &shadow_history[0], &shadow_history[1] }) {
 		if (r->is_valid()) {
 			rd->free_rid(*r);
 			*r = RID();
@@ -3467,6 +3759,8 @@ void PhysXGIView::free_data() {
 	targets_for = Size2i();
 	have_history = false;
 	reference_samples = 0;
+	shadow_layers = 0;
+	shadow_layer_lights.clear();
 }
 
 void PhysXGIView::ensure(RenderingDevice *p_rd, const Size2i &p_frame) {
@@ -3874,6 +4168,8 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	// Traced shadows: the lights this view draws whose shadows PXTGI traces, the suns first, then the nearest. Each gets a
 	// layer of the mask here, before Godot fills its light buffers for the view (one left over is drawn unshadowed).
 	int shadow_count = 0;
+	int soft_count = 0;
+	LocalVector<RID> soft_lights; // the soft layers' lights, in order
 	{
 		RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
 		const RenderDataRD *render_data = Object::cast_to<RenderDataRD>(p_render_data);
@@ -3894,17 +4190,33 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			}
 		}
 		lights.sort_custom<PairSort<float, RID>>();
+		// The lights with a size first: their layers are the filtered ones.
+		auto light_size = [&](RID p_instance) {
+			const RID base = light_storage->light_instance_get_base_light(p_instance);
+			const float size = MAX(light_storage->light_get_param(base, RSE::LIGHT_PARAM_SIZE), 0.0f);
+			return light_storage->light_get_type(base) == RSE::LIGHT_DIRECTIONAL ? Math::tan(Math::deg_to_rad(MIN(size, 90.0f)) * 0.5f) : size;
+		};
+		LocalVector<RID> traced;
 		for (const Pair<float, RID> &l : lights) {
-			const RID base = light_storage->light_instance_get_base_light(l.second);
-			if (shadow_count == MAX_TRACED_SHADOWS) {
-				light_storage->light_set_traced_shadow_layer(base, -1);
-				continue;
+			if (traced.size() == MAX_TRACED_SHADOWS) {
+				light_storage->light_set_traced_shadow_layer(light_storage->light_instance_get_base_light(l.second), -1);
+			} else if (light_size(l.second) > 0.0f) {
+				traced.insert(soft_count++, l.second);
+			} else {
+				traced.push_back(l.second);
 			}
-			const Transform3D xf = light_storage->light_instance_get_base_transform(l.second);
+		}
+		for (const RID &instance : traced) {
+			const RID base = light_storage->light_instance_get_base_light(instance);
+			const Transform3D xf = light_storage->light_instance_get_base_transform(instance);
 			const RSE::LightType type = light_storage->light_get_type(base);
 			const Vector3 back = xf.basis.get_column(2).normalized();
 			float *pos = data.shadow_light_pos[shadow_count];
 			float *dir = data.shadow_light_dir[shadow_count];
+			data.shadow_light_size[shadow_count / 4][shadow_count % 4] = light_size(instance);
+			if (shadow_count < soft_count) {
+				soft_lights.push_back(base);
+			}
 			if (type == RSE::LIGHT_DIRECTIONAL) {
 				pos[0] = back.x;
 				pos[1] = back.y;
@@ -3924,6 +4236,8 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			shadow_count++;
 		}
 		data.shadow_lights[0] = shadow_count;
+		data.shadow_lights[1] = soft_count;
+		data.shadow_lights[2] = s.contact_shadows ? 1 : 0;
 	}
 	rd->buffer_update(data_buffer, 0, sizeof(data), &data);
 
@@ -4031,6 +4345,8 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 
 	int32_t out[4] = { out_size.x, out_size.y, v.reflect_size.x, v.reflect_size.y };
 	_dispatch(rd, PASS_RESOLVE, { sampled(0, nearest_sampler, light_in), sampled(1, nearest_sampler, v.accum_depth[v.current]), sampled(2, nearest_sampler, depth), sampled(3, nearest_sampler, normal), sampled(6, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, ambient), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, reflection), sampled(7, nearest_sampler, reflections), sampled(8, nearest_sampler, v.reflect_depth[v.current]), sampled(12, mip_sampler, probe_atlas), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, v.unlit[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer) }, out_size, out, sizeof(out));
+	int32_t shadow_reference_frames = -1; // the frames the reference summed before this one (-1: off)
+	bool shadow_reference_adds = false;
 	if (s.reference) {
 		// Summed while the view, the shapes and the lights stay as they are; started over when any changes.
 		uint32_t key = hash_murmur3_one_64(s.primitives_version);
@@ -4052,6 +4368,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		for (int i = 0; i < s.emissive_count; i++) {
 			key = hash_murmur3_one_float(s.emissive_color[i].get_luminance() + s.emissive_center[i].x + s.emissive_center[i].y * 3.1f, key);
 		}
+		key = hash_murmur3_one_32(s.contact_shadows ? 1 : 0, key); // the traced shadows' sums
 		if (v.reference_sum.is_null() || v.reference_size != out_size) {
 			if (v.reference_sum.is_valid()) {
 				rd->free_rid(v.reference_sum);
@@ -4070,6 +4387,8 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			v.reference_samples = 0;
 		}
 		const int32_t add = v.reference_samples < REFERENCE_PATHS ? 8 : 0;
+		shadow_reference_frames = v.reference_samples / 8;
+		shadow_reference_adds = add > 0;
 		const int32_t ref[4] = { (int32_t)v.reference_samples, add, out_size.x, out_size.y };
 		_dispatch(rd, PASS_REFERENCE, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, ambient), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, v.reference_sum), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map) }, out_size, ref, sizeof(ref));
 		v.reference_samples += add;
@@ -4107,8 +4426,47 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			buffers->create_texture_from_format(RB_SCOPE_TRACED_SHADOWS, RB_TRACED_SHADOW_MASK, tf);
 		}
 		const RID mask = buffers->get_texture(RB_SCOPE_TRACED_SHADOWS, RB_TRACED_SHADOW_MASK);
+		// The soft lights' samples and filtered history: a layer each (at least one, the trace pass binds it).
+		const int soft_layers = MAX(soft_count, 1);
+		if (v.shadow_raw.is_null() || v.shadow_size != size || v.shadow_layers != soft_layers) {
+			for (RID *r : { &v.shadow_raw, &v.shadow_history[0], &v.shadow_history[1] }) {
+				if (r->is_valid()) {
+					rd->free_rid(*r);
+				}
+			}
+			RD::TextureFormat tf;
+			tf.texture_type = RD::TEXTURE_TYPE_2D_ARRAY;
+			tf.width = size.x;
+			tf.height = size.y;
+			tf.array_layers = soft_layers;
+			tf.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+			tf.format = RD::DATA_FORMAT_R16_SFLOAT;
+			v.shadow_raw = rd->texture_create(tf, RD::TextureView());
+			tf.format = RD::DATA_FORMAT_R16G16_SFLOAT;
+			v.shadow_history[0] = rd->texture_create(tf, RD::TextureView());
+			v.shadow_history[1] = rd->texture_create(tf, RD::TextureView());
+			v.shadow_size = size;
+			v.shadow_layers = soft_layers;
+			v.shadow_layer_lights.clear();
+		}
 		const int32_t shown[4] = { out_size.x, out_size.y, 0, 0 };
-		_dispatch(rd, PASS_SHADOW, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, mask), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, ambient), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map) }, size, shown, sizeof(shown));
+		_dispatch(rd, PASS_SHADOW, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, v.shadow_raw), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, mask), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, ambient), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map) }, size, shown, sizeof(shown));
+		if (soft_count > 0) {
+			// A layer's history is its light's if it was last frame's layer for it, and summed the same way.
+			if (v.shadow_reference != s.reference) {
+				v.shadow_reference = s.reference;
+				v.shadow_layer_lights.clear();
+			}
+			int32_t kept = 0;
+			for (int i = 0; i < soft_count; i++) {
+				if (v.have_history && i < (int)v.shadow_layer_lights.size() && v.shadow_layer_lights[i] == soft_lights[i]) {
+					kept |= 1 << i;
+				}
+			}
+			const int32_t filter[8] = { kept, velocity.is_valid() ? 1 : 0, shadow_reference_frames, s.history_length, out_size.x, out_size.y, shadow_reference_adds ? 1 : 0, 0 };
+			_dispatch(rd, PASS_SHADOW_FILTER, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, nearest_sampler, v.shadow_raw), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, mask), sampled(4, nearest_sampler, v.shadow_history[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.shadow_history[v.current]), sampled(6, nearest_sampler, velocity.is_valid() ? velocity : depth), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, ambient) }, size, filter, sizeof(filter));
+		}
+		v.shadow_layer_lights = soft_lights;
 	}
 
 	rd->capture_timestamp("PXTGI end");

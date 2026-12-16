@@ -2077,6 +2077,7 @@ void PXTGI3D::_publish() {
 	s.rays_per_texel = rays_per_texel;
 	s.history_length = history_length;
 	s.reference = path_traced_reference;
+	s.contact_shadows = contact_shadows;
 	s.emissive_candidates = emissive_candidates;
 	s.reflection_mode = reflection_mode;
 	s.reflection_cutoff = reflection_cutoff;
@@ -2427,6 +2428,8 @@ void PXTGI3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_path_traced_reference"), &PXTGI3D::get_path_traced_reference);
 	ClassDB::bind_method(D_METHOD("set_traced_shadows", "enabled"), &PXTGI3D::set_traced_shadows);
 	ClassDB::bind_method(D_METHOD("get_traced_shadows"), &PXTGI3D::get_traced_shadows);
+	ClassDB::bind_method(D_METHOD("set_contact_shadows", "enabled"), &PXTGI3D::set_contact_shadows);
+	ClassDB::bind_method(D_METHOD("get_contact_shadows"), &PXTGI3D::get_contact_shadows);
 	ClassDB::bind_method(D_METHOD("set_reflection_mode", "mode"), &PXTGI3D::set_reflection_mode);
 	ClassDB::bind_method(D_METHOD("get_reflection_mode"), &PXTGI3D::get_reflection_mode);
 	ClassDB::bind_method(D_METHOD("set_reflection_roughness_cutoff", "roughness"), &PXTGI3D::set_reflection_roughness_cutoff);
@@ -2448,6 +2451,7 @@ void PXTGI3D::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "emissive_candidates", PROPERTY_HINT_RANGE, "1,16,1"), "set_emissive_candidates", "get_emissive_candidates");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "multi_bounce"), "set_multi_bounce", "get_multi_bounce");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "traced_shadows"), "set_traced_shadows", "get_traced_shadows");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "contact_shadows"), "set_contact_shadows", "get_contact_shadows");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "reflection_mode", PROPERTY_HINT_ENUM, "Godot,Screen Space,Traced,Traced + Probes"), "set_reflection_mode", "get_reflection_mode");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "reflection_roughness_cutoff", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_reflection_roughness_cutoff", "get_reflection_roughness_cutoff");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "path_traced_reference"), "set_path_traced_reference", "get_path_traced_reference");

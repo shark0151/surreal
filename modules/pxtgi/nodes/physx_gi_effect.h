@@ -64,6 +64,12 @@ public:
 	RID reflect_filtered[2]; // half size: the accumulated reflections after each filter pass (for the resolve only)
 	RID unlit[2]; // frame size: which pixels showed an unlit material (1), written by the resolve; ping-ponged
 	RID reference_sum; // the GI buffer's size: PXTGI3D path_traced_reference's paths summed (light, first rays that hit)
+	RID shadow_raw; // frame size, a layer per soft light: the shadow pass's samples
+	RID shadow_history[2]; // frame size, a layer per soft light: the filtered shadow (the reference's sum), its linear depth
+	Size2i shadow_size;
+	int shadow_layers = 0;
+	LocalVector<RID> shadow_layer_lights; // the light each soft layer's history is for
+	bool shadow_reference = false; // the history holds the reference's sums
 	Size2i reference_size;
 	uint32_t reference_samples = 0; // paths a pixel summed so far
 	uint32_t reference_key = 0; // the view, shapes and lights they were for
@@ -183,6 +189,7 @@ public:
 		uint32_t history_serial = 0;
 		bool cache_reset = false;
 		bool reference = false; // PXTGI3D path_traced_reference: the GI buffer path traced instead
+		bool contact_shadows = false; // PXTGI3D contact_shadows: traced shadows also from what the depth buffer shows
 	};
 
 	// What the debug views draw. A ray of the texel at the debug point: where it started and ended (world space), how it
@@ -237,6 +244,7 @@ private:
 		PASS_RESTIR_SPATIAL,
 		PASS_REFERENCE,
 		PASS_SHADOW,
+		PASS_SHADOW_FILTER,
 		PASS_COUNT,
 	};
 	static constexpr uint32_t REFERENCE_PATHS = 4096; // per pixel, then the reference stops tracing

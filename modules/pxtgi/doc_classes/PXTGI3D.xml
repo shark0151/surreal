@@ -39,6 +39,9 @@
 		</method>
 	</methods>
 	<members>
+		<member name="contact_shadows" type="bool" setter="set_contact_shadows" getter="get_contact_shadows" default="false">
+			If [code]true[/code], the traced shadows ([member traced_shadows]) also come from a short screen-space march where something nearly touches a surface: the shadows of what has no collision shape (a hand, a prop without a body). Where what the screen shows has a shape, the trace against the shapes decides.
+		</member>
 		<member name="debug" type="int" setter="set_debug" getter="get_debug" default="0">
 			Shows one stage of the work instead of the lit scene, to see what each adds. [code]0[/code] is off (the normal result). [code]6[/code] (GI Only) switches the viewport to its GI buffer view: only the light PXTGI gives, on white surfaces, without Godot's direct lighting (in a running game; in the editor, use the 3D view's Display Advanced > GI Buffer instead).
 		</member>
@@ -79,7 +82,7 @@
 			Surfaces below this roughness get traced reflections ([member reflection_mode]); rougher ones keep Godot's own reflection (reflection probes, sky). The traced reflection fades into Godot's over the last quarter of the cutoff (from [code]0.375[/code] to [code]0.5[/code] at the default), so materials on either side of it don't look abruptly different. Traced reflections cost per pixel, so a cutoff that includes many common materials costs a lot: at [code]0.5[/code], glossy and mirror-like surfaces are traced, while the broad, blurry reflections of rougher surfaces look the same from a probe.
 		</member>
 		<member name="traced_shadows" type="bool" setter="set_traced_shadows" getter="get_traced_shadows" default="true">
-			If [code]true[/code], the shadows of the lights with [member Light3D.shadow_enabled] on (directional, omni and spot lights) are ray traced against the collision shapes instead of drawn from shadow maps: exact and sharp at any distance, with a short screen-space march for what touches a surface and has no shape (a prop without a body casts only that contact shadow). Up to 8 lights a view, the directional ones first, then the nearest; others are drawn unshadowed. Reflection probes, volumetric fog and other viewports without PXTGI see these lights unshadowed.
+			If [code]true[/code], the shadows of the lights with [member Light3D.shadow_enabled] on (directional, omni and spot lights) are ray traced against the collision shapes instead of drawn from shadow maps, exact at any distance: sharp from a light without a size, soft from one with a [member Light3D.light_size] (a directional light's angular distance), as wide as the blockers' distance makes them. What has no shape casts no shadow, or only a contact shadow with [member contact_shadows] on. Up to 8 lights a view, the directional ones first, then the nearest; others are drawn unshadowed. Reflection probes, volumetric fog and other viewports without PXTGI see these lights unshadowed.
 		</member>
 		<member name="world_ray_distance" type="float" setter="set_world_ray_distance" getter="get_world_ray_distance" default="30.0">
 			How far, in meters, rays go against the collision shapes. Shorter is cheaper in large, cluttered scenes, but light from surfaces further than this is not bounced (it falls back to the environment's ambient light). Indoor scenes may look darker if this is shorter than the room.
