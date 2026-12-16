@@ -3119,7 +3119,13 @@ void fragment_shader(in SceneData scene_data) {
 
 	// We encode the dynamic static into roughness.
 	// Values over 0.5 are dynamic, under 0.5 are static.
-	normal_roughness_output_buffer.w = normal_roughness_output_buffer.w * (127.0 / 255.0);
+	// Unshaded materials write roughness 1 exactly and lit ones stay below it, so PXTGI can tell them apart (an unlit
+	// surface's color isn't light it bounces).
+#ifdef MODE_UNSHADED
+	normal_roughness_output_buffer.w = 127.0 / 255.0;
+#else
+	normal_roughness_output_buffer.w = min(normal_roughness_output_buffer.w, 126.0 / 127.0) * (127.0 / 255.0);
+#endif
 	if (bool(instances.data[instance_index].flags & INSTANCE_FLAGS_DYNAMIC)) {
 		normal_roughness_output_buffer.w = 1.0 - normal_roughness_output_buffer.w;
 	}

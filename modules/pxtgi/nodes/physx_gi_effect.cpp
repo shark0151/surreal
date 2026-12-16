@@ -160,6 +160,13 @@ bool probe_overrides(vec3 w, int what) {
 }
 
 // Godot packs roughness with a dynamic-object flag (above one half: mirrored) and a 127 / 255 scale.
+// Unshaded materials write roughness 1 exactly (byte 127, or 128 when dynamic); lit ones stay below it (the scene
+// shader's normal-roughness output).
+bool unlit_pixel(float w) {
+	float b = round(w * 255.0);
+	return b == 127.0 || b == 128.0;
+}
+
 float decode_roughness(float w) {
 	if (w > 0.5) {
 		w = 1.0 - w;
@@ -1068,8 +1075,12 @@ vec2 screen_prev(vec2 sp, vec3 v, out float r_depth) {
 	return prev_pixel(v, r_depth);
 }
 
-bool screen_glossy(vec2 sp) {
+bool screen_not_diffuse(vec2 sp) {
 	return false;
+}
+
+bool prev_lit(vec2 pp) {
+	return true;
 }
 #endif
 
@@ -1092,10 +1103,10 @@ vec3 world_light(vec3 x, vec3 n, int hit, sampler2D depth_tex, sampler2D color_t
 			// The pixel must show this surface, not an emissive close in front of it (a lamp just below the ceiling, at
 			// a distance where the depth can't tell them apart): its whole glow would be taken for this surface's light.
 			bool other_glow = !glowing_here && sd > 0.0 && emissive_at((f.view_to_world * vec4(view_from_pixel(floor(sp), sd, f.proj_info, f.clip.x, f.clip.y), 1.0)).xyz) >= 0;
-			if (!other_glow && abs(surface + v.z) < 0.1 + 0.02 * surface && !screen_glossy(sp)) {
+			if (!other_glow && abs(surface + v.z) < 0.1 + 0.02 * surface && !screen_not_diffuse(sp)) {
 				float pd;
 				vec2 pp = screen_prev(sp, v, pd);
-				if (on_screen(pp)) {
+				if (on_screen(pp) && prev_lit(pp)) {
 					vec3 seen = texture(color_tex, pp / vec2(f.sizes.xy)).rgb;
 					return glows || !glowing_here ? seen : max(seen - prims.p[hit].emission.rgb * f.sun_color.w, vec3(0.0));
 				}
@@ -1553,6 +1564,7 @@ stats;
 // Where the surface at pixel sp (view point v) was on last frame's image: by the motion vectors, so a moving body's
 // light is read where it was; by the camera alone without them. r_depth: its depth then, by the camera.
 #define SCREEN_HELPERS
+layout(set = 0, binding = 22) uniform sampler2D prev_unlit; // last frame's unlit pixels (the resolve writes them)
 vec2 screen_prev(vec2 sp, vec3 v, out float r_depth) {
 	vec2 pp = prev_pixel(v, r_depth);
 	if (pc.reuse.z != 0) {
@@ -1561,10 +1573,25 @@ vec2 screen_prev(vec2 sp, vec3 v, out float r_depth) {
 	return pp;
 }
 
-// A glossy pixel shows mostly what it reflects toward the camera (a highlight, a mirror's view), not light it would
-// scatter toward a texel: its color isn't a diffuse bounce's light.
-bool screen_glossy(vec2 sp) {
-	return decode_roughness(texelFetch(normal_tex, ivec2(sp), 0).w) < 0.35;
+// A pixel whose color isn't a diffuse bounce's light: a glossy one shows mostly what it reflects toward the camera (a
+// highlight, a mirror's view); an unlit one (unshaded material) shows its own color whatever lights it. Emissive
+// materials are what lights the scene.
+bool screen_not_diffuse(vec2 sp) {
+	float w = texelFetch(normal_tex, ivec2(sp), 0).w;
+	return unlit_pixel(w) || decode_roughness(w) < 0.35;
+}
+
+// Last frame's image at pp, as it's read (the four pixels around it, blended), showed no unlit pixel: something unlit
+// that moved away from where this frame's pixel is still shows there.
+bool prev_lit(vec2 pp) {
+	ivec2 base = ivec2(floor(pp - 0.5));
+	for (int k = 0; k < 4; k++) {
+		ivec2 q = clamp(base + ivec2(k & 1, k >> 1), ivec2(0), f.sizes.xy - 1);
+		if (texelFetch(prev_unlit, q, 0).r > 0.5) {
+			return false;
+		}
+	}
+	return true;
 }
 
 @WORLD@
@@ -1599,12 +1626,12 @@ vec3 refreshed(vec3 pos, vec3 nrm, vec3 light, int emissives, out bool valid) {
 		valid = false;
 		return light;
 	}
-	if (abs(linear_depth(d, f.clip.x, f.clip.y) + v.z) > tolerance || screen_glossy(q)) {
+	if (abs(linear_depth(d, f.clip.x, f.clip.y) + v.z) > tolerance || screen_not_diffuse(q)) {
 		return light;
 	}
 	float pd;
 	vec2 pp = screen_prev(q, v, pd);
-	if (!on_screen(pp) || !was_there(pp, pd)) {
+	if (!on_screen(pp) || !was_there(pp, pd) || !prev_lit(pp)) {
 		return light;
 	}
 	vec3 seen = texture(color_tex, pp / vec2(f.sizes.xy)).rgb;
@@ -1737,13 +1764,13 @@ void main() {
 				if (hit_along < 0.15 && f.counts.x > 0 && blocked(world_origin, world_dir, hit_along)) {
 					break;
 				}
-				if (screen_glossy(hp)) {
+				if (screen_not_diffuse(hp)) {
 					break;
 				}
 				float hd = texelFetch(depth_tex, ivec2(hp), 0).r;
 				float pd;
 				vec2 pp = screen_prev(hp, view_from_pixel(floor(hp), hd > 0.0 ? hd : sd, f.proj_info, f.clip.x, f.clip.y), pd);
-				if (on_screen(pp) && !was_there(pp, pd)) {
+				if (on_screen(pp) && (!was_there(pp, pd) || !prev_lit(pp))) {
 					break;
 				}
 				if (on_screen(pp)) {
@@ -2439,6 +2466,7 @@ layout(rgba16f, set = 0, binding = 4) uniform restrict writeonly image2D ambient
 layout(rgba16f, set = 0, binding = 5) uniform restrict writeonly image2D reflection_buffer;
 layout(set = 0, binding = 7) uniform sampler2D reflect_tex;
 layout(set = 0, binding = 8) uniform sampler2D reflect_depth_tex;
+layout(r8, set = 0, binding = 10) uniform restrict writeonly image2D unlit_out; // for next frame's trace
 // The stats view (PXTGI3D debug_view 3, f.debug_ray.w): counters summed over the frame, read back after the resolve.
 layout(std430, set = 0, binding = 16) restrict buffer Stats {
 	uint s[];
@@ -2495,6 +2523,7 @@ void main() {
 	}
 	ivec2 fp = frame_pixel(px, pc.out_size.xy);
 	float depth = texelFetch(depth_tex, fp, 0).r;
+	imageStore(unlit_out, fp, vec4(depth > 0.0 && unlit_pixel(texelFetch(normal_tex, fp, 0).w) ? 1.0 : 0.0));
 	if (depth <= 0.0) {
 		imageStore(ambient_buffer, px, vec4(0.0));
 		imageStore(reflection_buffer, px, vec4(0.0));
@@ -3298,7 +3327,7 @@ void PhysXGIView::free_data() {
 	if (rd == nullptr) {
 		return;
 	}
-	for (RID *r : { &trace, &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &reservoir[0][0], &reservoir[0][1], &reservoir[1][0], &reservoir[1][1], &reservoir[2][0], &reservoir[2][1], &trace_rays, &accum_info[0], &accum_info[1], &filtered[0], &filtered[1], &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &reference_sum }) {
+	for (RID *r : { &trace, &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &reservoir[0][0], &reservoir[0][1], &reservoir[1][0], &reservoir[1][1], &reservoir[2][0], &reservoir[2][1], &trace_rays, &accum_info[0], &accum_info[1], &filtered[0], &filtered[1], &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum }) {
 		if (r->is_valid()) {
 			rd->free_rid(*r);
 			*r = RID();
@@ -3361,9 +3390,15 @@ void PhysXGIView::ensure(RenderingDevice *p_rd, const Size2i &p_frame) {
 	for (int i = 0; i < 2; i++) {
 		reflect_accum[i] = p_rd->texture_create(tf, RD::TextureView());
 	}
+	tf.format = RD::DATA_FORMAT_R8_UNORM;
+	tf.width = p_frame.x;
+	tf.height = p_frame.y;
+	for (int i = 0; i < 2; i++) {
+		unlit[i] = p_rd->texture_create(tf, RD::TextureView());
+	}
 	// A new texture's memory isn't cleared on every driver (Vulkan hands back what was there, D3D12 mostly zeros): start
 	// them all black, so nothing a pass reads before it's been written (a neighbor, the other history) is garbage.
-	for (const RID &r : { trace, accum[0], accum[1], accum_depth[0], accum_depth[1], reservoir[0][0], reservoir[0][1], reservoir[1][0], reservoir[1][1], reservoir[2][0], reservoir[2][1], trace_rays, accum_info[0], accum_info[1], filtered[0], filtered[1], reflect_trace, reflect_accum[0], reflect_accum[1], reflect_depth[0], reflect_depth[1], reflect_filtered[0], reflect_filtered[1] }) {
+	for (const RID &r : { trace, accum[0], accum[1], accum_depth[0], accum_depth[1], reservoir[0][0], reservoir[0][1], reservoir[1][0], reservoir[1][1], reservoir[2][0], reservoir[2][1], trace_rays, accum_info[0], accum_info[1], filtered[0], filtered[1], reflect_trace, reflect_accum[0], reflect_accum[1], reflect_depth[0], reflect_depth[1], reflect_filtered[0], reflect_filtered[1], unlit[0], unlit[1] }) {
 		p_rd->texture_clear(r, Color(0, 0, 0, 0), 0, 1, 0, 1);
 	}
 }
@@ -3770,7 +3805,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		_dispatch(rd, PASS_CACHE, { sampled(0, nearest_sampler, depth), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map) }, Size2i(CACHE_ROW, CACHE_SLOTS / CACHE_ROW / 4), nullptr, 0);
 	}
 	const int32_t reuse[4] = { v.have_history ? 1 : 0, s.history_length, velocity.is_valid() ? 1 : 0, 0 };
-	_dispatch(rd, PASS_TRACE, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.trace), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 13, debug_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer), sampled(8, nearest_sampler, v.reservoir[0][prev]), sampled(12, nearest_sampler, v.reservoir[1][prev]), sampled(14, nearest_sampler, v.reservoir[2][prev]), sampled(15, nearest_sampler, v.accum_depth[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 17, v.reservoir[0][v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 18, v.reservoir[1][v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 19, v.reservoir[2][v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 20, v.trace_rays), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth) }, v.trace_size, reuse, sizeof(reuse));
+	_dispatch(rd, PASS_TRACE, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.trace), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 13, debug_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer), sampled(8, nearest_sampler, v.reservoir[0][prev]), sampled(12, nearest_sampler, v.reservoir[1][prev]), sampled(14, nearest_sampler, v.reservoir[2][prev]), sampled(15, nearest_sampler, v.accum_depth[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 17, v.reservoir[0][v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 18, v.reservoir[1][v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 19, v.reservoir[2][v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 20, v.trace_rays), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]) }, v.trace_size, reuse, sizeof(reuse));
 	_dispatch(rd, PASS_RESTIR_SPATIAL, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.trace), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(8, nearest_sampler, v.reservoir[0][v.current]), sampled(12, nearest_sampler, v.reservoir[1][v.current]), sampled(14, nearest_sampler, v.reservoir[2][v.current]), sampled(15, nearest_sampler, v.trace_rays) }, v.trace_size, nullptr, 0);
 	// The debug views: read back here (stalling for the GPU: only while one is on). The cache's cells only now and then.
 	if (s.debug_view == 1) {
@@ -3810,7 +3845,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	}
 
 	int32_t out[4] = { out_size.x, out_size.y, v.reflect_size.x, v.reflect_size.y };
-	_dispatch(rd, PASS_RESOLVE, { sampled(0, nearest_sampler, light_in), sampled(1, nearest_sampler, v.accum_depth[v.current]), sampled(2, nearest_sampler, depth), sampled(3, nearest_sampler, normal), sampled(6, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, ambient), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, reflection), sampled(7, nearest_sampler, reflections), sampled(8, nearest_sampler, v.reflect_depth[v.current]), sampled(12, mip_sampler, probe_atlas), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer) }, out_size, out, sizeof(out));
+	_dispatch(rd, PASS_RESOLVE, { sampled(0, nearest_sampler, light_in), sampled(1, nearest_sampler, v.accum_depth[v.current]), sampled(2, nearest_sampler, depth), sampled(3, nearest_sampler, normal), sampled(6, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, ambient), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, reflection), sampled(7, nearest_sampler, reflections), sampled(8, nearest_sampler, v.reflect_depth[v.current]), sampled(12, mip_sampler, probe_atlas), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, v.unlit[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer) }, out_size, out, sizeof(out));
 	if (s.reference) {
 		// Summed while the view, the shapes and the lights stay as they are; started over when any changes.
 		uint32_t key = hash_murmur3_one_64(s.primitives_version);
