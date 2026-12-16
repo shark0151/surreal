@@ -131,6 +131,11 @@ layout(set = 0, binding = 9, std140) uniform Frame {
 	vec4 traced_hi[8];
 	ivec4 traced; // x: count
 	ivec4 debug_ray; // xy: the texel whose rays the ray view draws, z: on
+	// Traced shadows, a mask layer each: where the light is (w: its range), or toward a sun (w: 0); a spot's direction
+	// (w: the cosine of its cone's half angle; -2 for an omni).
+	vec4 shadow_light_pos[8];
+	vec4 shadow_light_dir[8];
+	ivec4 shadow_lights; // x: count
 }
 f;
 
@@ -305,6 +310,10 @@ vec3 traced_albedo = vec3(0.0);
 // While set, traces see only static bodies' shapes (what a reflection probe's capture can be trusted to hold).
 bool trace_static_only = false;
 
+// Triangles nearer than this along a ray don't count: a triangle mesh is hit from either side, so a ray from a surface
+// a little behind its mesh shape (not quite where the mesh drawn is) would hit it at once.
+float mesh_min_t = 0.0;
+
 vec3 triangle_albedo(int tris, int k) {
 	return vec3(geo.v[tris + k * 3].w, geo.v[tris + k * 3 + 1].w, geo.v[tris + k * 3 + 2].w);
 }
@@ -378,7 +387,7 @@ bool hit_mesh(int nodes, int tris, vec3 o, vec3 d, inout float t, out vec3 n) {
 					continue;
 				}
 				float th = dot(e2, qv) * inv_det;
-				if (th > 0.0 && th < t) {
+				if (th > mesh_min_t && th < t) {
 					t = th;
 					n = cross(e1, e2);
 					found = true;
@@ -647,7 +656,7 @@ int walk_world(vec3 o, vec3 d, inout float t, out vec3 normal, bool any_hit) {
 					continue;
 				}
 				float th = dot(e2, qv) * inv_det;
-				if (th > 0.0 && th < t) {
+				if (th > mesh_min_t && th < t) {
 					t = th;
 					vec3 n = cross(e1, e2);
 					if (dot(n, ld) > 0.0) {
@@ -814,6 +823,16 @@ int trace_world(vec3 o, vec3 d, inout float t, out vec3 normal) {
 bool blocked(vec3 o, vec3 d, float reach) {
 	vec3 n;
 	return walk_world(o, d, reach, n, true) >= 0;
+}
+
+// Where a ray from x along d leaves the box around every shape.
+float scene_exit(vec3 x, vec3 d) {
+	if (f.counts.y == 0) {
+		return 1.0;
+	}
+	vec3 inv = 1.0 / d;
+	vec3 far_t = max((bvh.n[0].lo.xyz - x) * inv, (bvh.n[0].hi.xyz - x) * inv);
+	return max(min(min(far_t.x, far_t.y), far_t.z), 0.0) + 1.0;
 }
 
 // The radiance cache. A slot's key is a fingerprint of its cell (odd; 0: empty, CACHE_FREED: a cell was freed there,
@@ -1519,7 +1538,7 @@ bool visible(vec3 x, vec3 pos) {
 
 )";
 
-const char *SHADERS[10] = {
+const char *SHADERS[11] = {
 	// PASS_TRACE: a few rays per texel from the surface, cosine-weighted about its normal, marched against the depth
 	// buffer; a hit takes the light that point had on last frame's image. Stores the hits' light / rays (so,
 	// premultiplied) and the fraction of rays that hit: misses are left to Godot's own ambient light.
@@ -2901,13 +2920,6 @@ bool lit_from(vec3 p_from, vec3 x) {
 	return len < 0.003 || !blocked(p_from, d / len, len - 0.002);
 }
 
-// Where a ray from x along d leaves the box around every shape.
-float scene_exit(vec3 x, vec3 d) {
-	vec3 inv = 1.0 / d;
-	vec3 far_t = max((bvh.n[0].lo.xyz - x) * inv, (bvh.n[0].hi.xyz - x) * inv);
-	return max(min(min(far_t.x, far_t.y), far_t.z), 0.0) + 1.0;
-}
-
 // The direct light on x, as direct_light() gives it, its shadow rays traced from the lights.
 vec3 lights_on(vec3 x, vec3 n) {
 	vec3 light = f.ambient.rgb;
@@ -3044,9 +3056,125 @@ void main() {
 	imageStore(ambient_buffer, px, vec4(alpha > 0.0 ? gi.rgb / alpha * f.misc.z : vec3(0.0), alpha));
 }
 )",
+	// Traced shadows: per pixel and light, whether the light reaches the surface (1) or not (0), as a shadow map would
+	// say; Godot's light shading reads it in place of one.
+	R"(
+#[compute]
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+@COMMON@
+layout(set = 0, binding = 0) uniform sampler2D depth_tex;
+layout(set = 0, binding = 1) uniform sampler2D normal_tex;
+layout(r8, set = 0, binding = 3) uniform restrict writeonly image2DArray mask_img;
+layout(rgba16f, set = 0, binding = 8) uniform restrict writeonly image2D ambient_buffer; // the Shadow Mask debug view's
+layout(push_constant, std430) uniform Params {
+	ivec4 out_size; // xy: the GI buffer's size
+}
+pc;
+@WORLD@
+
+// Whether the depth buffer shows something between view point o and the light (view direction l) within reach: what
+// the shapes don't have (a hand, a prop without a body), where it touches or nearly touches. Steps closer together
+// near o.
+bool screen_blocked(vec3 o, vec3 l, float reach) {
+	vec2 start = pixel_from_view(o, f.proj_info);
+	for (int i = 1; i <= 16; i++) {
+		float s = float(i) / 16.0;
+		vec3 q = o + l * (reach * s * s);
+		if (-q.z < f.clip.x) {
+			break;
+		}
+		vec2 qp = pixel_from_view(q, f.proj_info);
+		if (!on_screen(qp)) {
+			break;
+		}
+		if (distance(qp, start) < 2.0) {
+			continue;
+		}
+		float sd = texelFetch(depth_tex, ivec2(qp), 0).r;
+		if (sd <= 0.0) {
+			continue;
+		}
+		float surface = linear_depth(sd, f.clip.x, f.clip.y);
+		float behind = -q.z - surface;
+		if (behind > 0.01 + 0.003 * surface && behind < 0.15 + 0.01 * surface) {
+			// Taken as thick where it faces the camera, thin toward its outline, as a rounded body is.
+			vec3 sp = view_from_pixel(floor(qp), sd, f.proj_info, f.clip.x, f.clip.y);
+			vec3 sn = normalize(texelFetch(normal_tex, ivec2(qp), 0).xyz * 2.0 - 1.0);
+			if (behind < (0.15 + 0.01 * surface) * max(dot(sn, -normalize(sp)), 0.0)) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+void main() {
+	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(px, f.sizes.xy))) {
+		return;
+	}
+	int count = f.shadow_lights.x;
+	float depth = texelFetch(depth_tex, px, 0).r;
+	vec4 nr = texelFetch(normal_tex, px, 0);
+	bool show = int(f.misc.w) == 7;
+	ivec2 shown = ivec2(vec2(px) * vec2(pc.out_size.xy) / vec2(f.sizes.xy));
+	// The sky, and unlit materials: no light shading reads it.
+	if (depth <= 0.0 || unlit_pixel(nr.w)) {
+		for (int i = 0; i < count; i++) {
+			imageStore(mask_img, ivec3(px, i), vec4(1.0));
+		}
+		if (show) {
+			imageStore(ambient_buffer, shown, vec4(0.0, 0.0, 0.3, 1.0));
+		}
+		return;
+	}
+	float all_lit = 1.0;
+	vec3 p = view_from_pixel(vec2(px), depth, f.proj_info, f.clip.x, f.clip.y);
+	vec3 n = normalize(nr.xyz * 2.0 - 1.0);
+	// The rays leave from just off the surface, toward the light: one starting inside a shape passes through it, so the
+	// shape of the surface itself doesn't count even where it's a little larger than the mesh drawn (a character in its
+	// capsule). Further off, a point next to where two bodies touch would be inside the other one.
+	vec3 o = p + n * (0.001 + 0.0003 * -p.z);
+	vec3 x = (f.view_to_world * vec4(o, 1.0)).xyz;
+	vec3 xn = normalize(mat3(f.view_to_world) * n);
+	mesh_min_t = 0.005 + 0.001 * -p.z;
+	for (int i = 0; i < count; i++) {
+		vec4 lp = f.shadow_light_pos[i];
+		vec4 ld = f.shadow_light_dir[i];
+		vec3 l;
+		float reach;
+		bool reached = true;
+		if (lp.w <= 0.0) {
+			l = lp.xyz;
+			reach = scene_exit(x, l);
+		} else {
+			vec3 to = lp.xyz - x;
+			float dist = length(to);
+			l = to / max(dist, 1e-4);
+			reach = dist - 0.01;
+			// Out of its range or cone the light gives nothing there: lit or not makes no difference.
+			reached = dist < lp.w && (ld.w < -1.5 || dot(-l, ld.xyz) > ld.w - 0.01);
+		}
+		float lit = 1.0;
+		if (reached) {
+			if (dot(xn, l) <= 0.0) {
+				lit = 0.0;
+			} else if (blocked(x, l, reach) || screen_blocked(o, mat3(f.world_to_view) * l, min(reach, 0.5))) {
+				lit = 0.0;
+			}
+		}
+		imageStore(mask_img, ivec3(px, i), vec4(lit));
+		all_lit *= lit;
+	}
+	if (show) {
+		imageStore(ambient_buffer, shown, vec4(vec3(all_lit), 1.0));
+	}
+}
+)",
 };
 
-const char *PASS_NAMES[10] = { "trace", "temporal", "atrous", "reflect", "reflect temporal", "cache", "resolve", "reflect filter", "restir spatial", "reference" };
+const char *PASS_NAMES[11] = { "trace", "temporal", "atrous", "reflect", "reflect temporal", "cache", "resolve", "reflect filter", "restir spatial", "reference", "shadow" };
 
 struct FrameData {
 	float view_to_world[16];
@@ -3097,6 +3225,9 @@ struct FrameData {
 	float traced_hi[8][4];
 	int32_t traced[4];
 	int32_t debug_ray[4];
+	float shadow_light_pos[8][4];
+	float shadow_light_dir[8][4];
+	int32_t shadow_lights[4];
 };
 
 void projection_info(const Projection &p_projection, const Size2i &p_size, float *r_info) {
@@ -3259,7 +3390,7 @@ bool PhysXGIEffect::_ensure(RenderingDevice *p_rd) {
 	failed = true;
 	for (int i = 0; i < PASS_COUNT; i++) {
 		// The tracing passes twice: walking the shapes alone, and the shapes and the meshes in one loop.
-		const bool traces = i == PASS_TRACE || i == PASS_REFLECT || i == PASS_CACHE || i == PASS_RESTIR_SPATIAL || i == PASS_REFERENCE;
+		const bool traces = i == PASS_TRACE || i == PASS_REFLECT || i == PASS_CACHE || i == PASS_RESTIR_SPATIAL || i == PASS_REFERENCE || i == PASS_SHADOW;
 		for (int variant = 0; variant < (traces ? 2 : 1); variant++) {
 			Ref<RDShaderFile> file;
 			file.instantiate();
@@ -3740,6 +3871,60 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		data.omni_color[i][2] = s.omni_color[i].b * exposure;
 		data.omni_color[i][3] = s.omni_attenuation[i];
 	}
+	// Traced shadows: the lights this view draws whose shadows PXTGI traces, the suns first, then the nearest. Each gets a
+	// layer of the mask here, before Godot fills its light buffers for the view (one left over is drawn unshadowed).
+	int shadow_count = 0;
+	{
+		RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
+		const RenderDataRD *render_data = Object::cast_to<RenderDataRD>(p_render_data);
+		LocalVector<Pair<float, RID>> lights;
+		if (render_data != nullptr && render_data->lights != nullptr) {
+			for (uint64_t i = 0; i < render_data->lights->size(); i++) {
+				const RID instance = (*render_data->lights)[i];
+				if (!light_storage->owns_light_instance(instance)) {
+					continue;
+				}
+				const RID base = light_storage->light_instance_get_base_light(instance);
+				const RSE::LightType type = light_storage->light_get_type(base);
+				if (!light_storage->light_is_traced_shadow(base) || type == RSE::LIGHT_AREA) {
+					continue;
+				}
+				const float order = type == RSE::LIGHT_DIRECTIONAL ? -1.0f : light_storage->light_instance_get_base_transform(instance).origin.distance_to(cam_transform.origin);
+				lights.push_back(Pair<float, RID>(order, instance));
+			}
+		}
+		lights.sort_custom<PairSort<float, RID>>();
+		for (const Pair<float, RID> &l : lights) {
+			const RID base = light_storage->light_instance_get_base_light(l.second);
+			if (shadow_count == MAX_TRACED_SHADOWS) {
+				light_storage->light_set_traced_shadow_layer(base, -1);
+				continue;
+			}
+			const Transform3D xf = light_storage->light_instance_get_base_transform(l.second);
+			const RSE::LightType type = light_storage->light_get_type(base);
+			const Vector3 back = xf.basis.get_column(2).normalized();
+			float *pos = data.shadow_light_pos[shadow_count];
+			float *dir = data.shadow_light_dir[shadow_count];
+			if (type == RSE::LIGHT_DIRECTIONAL) {
+				pos[0] = back.x;
+				pos[1] = back.y;
+				pos[2] = back.z;
+				pos[3] = 0.0f;
+			} else {
+				pos[0] = xf.origin.x;
+				pos[1] = xf.origin.y;
+				pos[2] = xf.origin.z;
+				pos[3] = MAX(light_storage->light_get_param(base, RSE::LIGHT_PARAM_RANGE), 0.001f);
+			}
+			dir[0] = -back.x;
+			dir[1] = -back.y;
+			dir[2] = -back.z;
+			dir[3] = type == RSE::LIGHT_SPOT ? Math::cos(Math::deg_to_rad(light_storage->light_get_param(base, RSE::LIGHT_PARAM_SPOT_ANGLE))) : -2.0f;
+			light_storage->light_set_traced_shadow_layer(base, shadow_count);
+			shadow_count++;
+		}
+		data.shadow_lights[0] = shadow_count;
+	}
 	rd->buffer_update(data_buffer, 0, sizeof(data), &data);
 
 	// The shapes, grown as needed (an empty buffer can't be bound: at least one); sent only when they changed.
@@ -3899,6 +4084,31 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			memcpy(debug_stats, bytes.ptr(), STAT_COUNT * sizeof(uint32_t));
 			debug_stat_serial++;
 		}
+	}
+
+	if (shadow_count > 0) {
+		// The mask: a layer per light, kept on the view's buffers for Godot's opaque pass (grown in fours as needed).
+		RD::TextureFormat mask_format;
+		const bool have_mask = buffers->has_texture(RB_SCOPE_TRACED_SHADOWS, RB_TRACED_SHADOW_MASK);
+		if (have_mask) {
+			mask_format = buffers->get_texture_format(RB_SCOPE_TRACED_SHADOWS, RB_TRACED_SHADOW_MASK);
+		}
+		if (!have_mask || mask_format.array_layers < (uint32_t)shadow_count || mask_format.width != (uint32_t)size.x || mask_format.height != (uint32_t)size.y) {
+			if (have_mask) {
+				buffers->clear_context(RB_SCOPE_TRACED_SHADOWS);
+			}
+			RD::TextureFormat tf;
+			tf.format = RD::DATA_FORMAT_R8_UNORM;
+			tf.texture_type = RD::TEXTURE_TYPE_2D_ARRAY;
+			tf.width = size.x;
+			tf.height = size.y;
+			tf.array_layers = (shadow_count + 3) & ~3;
+			tf.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+			buffers->create_texture_from_format(RB_SCOPE_TRACED_SHADOWS, RB_TRACED_SHADOW_MASK, tf);
+		}
+		const RID mask = buffers->get_texture(RB_SCOPE_TRACED_SHADOWS, RB_TRACED_SHADOW_MASK);
+		const int32_t shown[4] = { out_size.x, out_size.y, 0, 0 };
+		_dispatch(rd, PASS_SHADOW, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, mask), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, ambient), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map) }, size, shown, sizeof(shown));
 	}
 
 	rd->capture_timestamp("PXTGI end");

@@ -261,6 +261,27 @@ void LightStorage::light_set_shadow(RID p_light, bool p_enabled) {
 	light->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_LIGHT);
 }
 
+void LightStorage::light_set_traced_shadow(RID p_light, bool p_traced) {
+	Light *light = light_owner.get_or_null(p_light);
+	ERR_FAIL_NULL(light);
+	if (light->traced_shadow == p_traced) {
+		return;
+	}
+	light->traced_shadow = p_traced;
+	light->traced_shadow_layer = -1;
+
+	light->version++;
+	light->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_LIGHT);
+}
+
+// LightData::traced_shadow for a light: its traced shadow mask's layer + 1 and opacity, or 0 without one.
+static uint32_t _traced_shadow_bits(bool p_shadow, bool p_traced, int32_t p_layer, float p_opacity) {
+	if (!p_shadow || !p_traced || p_layer < 0 || p_layer > 254) {
+		return 0;
+	}
+	return uint32_t(p_layer + 1) | (uint32_t(CLAMP(p_opacity, 0.0f, 1.0f) * 255.0f + 0.5f) << 8);
+}
+
 void LightStorage::light_set_projector(RID p_light, RID p_texture) {
 	TextureStorage *texture_storage = TextureStorage::get_singleton();
 	Light *light = light_owner.get_or_null(p_light);
@@ -794,12 +815,13 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 
 				light_data.size = 1.0 - Math::cos(Math::deg_to_rad(size)); //angle to cosine offset
 
-				light_data.shadow_opacity = (p_using_shadows && light->shadow)
+				light_data.shadow_opacity = (p_using_shadows && light->shadow && !light->traced_shadow)
 						? light->param[RSE::LIGHT_PARAM_SHADOW_OPACITY]
 						: 0.0;
-				light_data.sscs_index = (light->shadow && light->allow_contact_shadows)
+				light_data.sscs_index = (light->shadow && !light->traced_shadow && light->allow_contact_shadows)
 						? directional_contact_shadows_count++
 						: 0xffffffff;
+				light_data.traced_shadow = _traced_shadow_bits(light->shadow, light->traced_shadow, light->traced_shadow_layer, light->param[RSE::LIGHT_PARAM_SHADOW_OPACITY]);
 
 				float angular_diameter = light->param[RSE::LIGHT_PARAM_SIZE];
 				if (angular_diameter > 0.0) {
@@ -1119,6 +1141,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 			}
 		}
 		light_data.mask = light->cull_mask;
+		light_data.traced_shadow = type == RSE::LIGHT_AREA ? 0 : _traced_shadow_bits(light->shadow, light->traced_shadow, light->traced_shadow_layer, light->param[RSE::LIGHT_PARAM_SHADOW_OPACITY]);
 
 		light_data.atlas_rect[0] = 0;
 		light_data.atlas_rect[1] = 0;
@@ -1163,7 +1186,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 				p_using_shadows &&
 				owns_shadow_atlas(p_shadow_atlas) &&
 				shadow_atlas_owns_light_instance(p_shadow_atlas, light_instance->self) &&
-				light->shadow;
+				light->shadow && !light->traced_shadow;
 
 		bool in_shadow_range = true;
 		if (needs_shadow && light->distance_fade) {

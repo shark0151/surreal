@@ -78,6 +78,9 @@
 		<member name="reflection_roughness_cutoff" type="float" setter="set_reflection_roughness_cutoff" getter="get_reflection_roughness_cutoff" default="0.5">
 			Surfaces below this roughness get traced reflections ([member reflection_mode]); rougher ones keep Godot's own reflection (reflection probes, sky). The traced reflection fades into Godot's over the last quarter of the cutoff (from [code]0.375[/code] to [code]0.5[/code] at the default), so materials on either side of it don't look abruptly different. Traced reflections cost per pixel, so a cutoff that includes many common materials costs a lot: at [code]0.5[/code], glossy and mirror-like surfaces are traced, while the broad, blurry reflections of rougher surfaces look the same from a probe.
 		</member>
+		<member name="traced_shadows" type="bool" setter="set_traced_shadows" getter="get_traced_shadows" default="true">
+			If [code]true[/code], the shadows of the lights with [member Light3D.shadow_enabled] on (directional, omni and spot lights) are ray traced against the collision shapes instead of drawn from shadow maps: exact and sharp at any distance, with a short screen-space march for what touches a surface and has no shape (a prop without a body casts only that contact shadow). Up to 8 lights a view, the directional ones first, then the nearest; others are drawn unshadowed. Reflection probes, volumetric fog and other viewports without PXTGI see these lights unshadowed.
+		</member>
 		<member name="world_ray_distance" type="float" setter="set_world_ray_distance" getter="get_world_ray_distance" default="30.0">
 			How far, in meters, rays go against the collision shapes. Shorter is cheaper in large, cluttered scenes, but light from surfaces further than this is not bounced (it falls back to the environment's ambient light). Indoor scenes may look darker if this is shorter than the room.
 		</member>

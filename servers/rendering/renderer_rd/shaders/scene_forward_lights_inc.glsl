@@ -498,6 +498,11 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 
 	half shadow = half(1.0);
 #ifndef SHADOWS_DISABLED
+#ifdef TRACED_SHADOWS
+	if (omni_lights.data[idx].traced_shadow != 0u) {
+		shadow = half(traced_shadow_sample(omni_lights.data[idx].traced_shadow, screen_uv));
+	} else
+#endif
 	// Omni light shadow.
 	if (omni_attenuation > HALF_FLT_MIN && omni_lights.data[idx].shadow_opacity > 0.001) {
 		// there is a shadowmap
@@ -808,6 +813,11 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 
 	half shadow = half(1.0);
 #ifndef SHADOWS_DISABLED
+#ifdef TRACED_SHADOWS
+	if (spot_lights.data[idx].traced_shadow != 0u) {
+		shadow = half(traced_shadow_sample(spot_lights.data[idx].traced_shadow, screen_uv));
+	} else
+#endif
 	// Spot light shadow.
 	if (spot_attenuation > HALF_FLT_MIN && spot_lights.data[idx].shadow_opacity > 0.001) {
 		vec3 normal_bias = vec3(normal) * light_length * spot_lights.data[idx].shadow_normal_bias * (1.0 - abs(dot(normal, light_rel_vec_norm)));

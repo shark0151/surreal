@@ -63,6 +63,7 @@ class PXTGI3D : public Node3D {
 	float world_ray_distance = 30.0f;
 	int debug = 0;
 	static constexpr int DEBUG_GI_ONLY = 6;
+	static constexpr int DEBUG_SHADOW_MASK = 7; // the traced shadows (every light's multiplied), drawn as GI Only is
 	bool gi_only_drawn = false; // the viewport shows its GI buffer for the GI Only debug mode
 	int debug_view = 0;
 	Vector2 debug_point = Vector2(0.5f, 0.5f);
@@ -76,6 +77,9 @@ class PXTGI3D : public Node3D {
 	bool cache_reset = false;
 	bool multi_bounce = true;
 	bool path_traced_reference = false;
+	bool traced_shadows = true;
+	// The lights whose shadows this node has the renderer trace instead of mapping (their RenderingServer lights).
+	HashSet<RID> traced_shadow_lights;
 	int rays_per_texel = 4;
 	int history_length = 4;
 	int emissive_candidates = 6;
@@ -230,6 +234,8 @@ class PXTGI3D : public Node3D {
 
 	static void _install();
 	static void _uninstall();
+	static void _set_traced_shadow(RID p_light, bool p_traced);
+	void _update_traced_shadows();
 
 public:
 	static void free_shared();
@@ -267,6 +273,8 @@ public:
 	bool get_multi_bounce() const { return multi_bounce; }
 	void set_path_traced_reference(bool p_value) { path_traced_reference = p_value; }
 	bool get_path_traced_reference() const { return path_traced_reference; }
+	void set_traced_shadows(bool p_value) { traced_shadows = p_value; }
+	bool get_traced_shadows() const { return traced_shadows; }
 	void set_reflection_mode(int p_value) {
 		reflection_mode = CLAMP(p_value, 0, 3);
 		update_configuration_warnings();

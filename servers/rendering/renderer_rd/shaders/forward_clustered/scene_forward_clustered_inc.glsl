@@ -492,6 +492,17 @@ layout(set = 1, binding = 36) uniform texture2D ssr_mip_level_buffer;
 layout(set = 1, binding = 37) uniform texture2DArray sscs_buffer;
 #endif // USE_MULTIVIEW
 
+// Ray-traced shadows (LightData::traced_shadow): a layer per light, at the frame's size.
+layout(set = 1, binding = 39) uniform texture2DArray traced_shadow_buffer;
+#ifndef USE_MULTIVIEW
+#define TRACED_SHADOWS
+// The traced shadow at screen_uv of a light whose traced_shadow is p_bits (non-zero), its opacity applied.
+float traced_shadow_sample(uint p_bits, vec2 p_screen_uv) {
+	float lit = textureLod(sampler2DArray(traced_shadow_buffer, SAMPLER_NEAREST_CLAMP), vec3(p_screen_uv, float((p_bits & 0xFFu) - 1u)), 0.0).r;
+	return mix(1.0, lit, float((p_bits >> 8u) & 0xFFu) / 255.0);
+}
+#endif
+
 #endif
 
 vec4 normal_roughness_compatibility(vec4 p_normal_roughness) {

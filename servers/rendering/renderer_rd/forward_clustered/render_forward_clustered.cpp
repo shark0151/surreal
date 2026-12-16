@@ -3914,6 +3914,18 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		u.append_id(texture);
 		uniforms.push_back(u);
 	}
+	{
+		RD::Uniform u;
+		u.binding = 39;
+		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+		// Lit everywhere without one (a view nothing traced the shadows for).
+		RID mask;
+		if (rb_data.is_valid() && !is_multiview && rb->has_texture(RB_SCOPE_TRACED_SHADOWS, RB_TRACED_SHADOW_MASK)) {
+			mask = rb->get_texture(RB_SCOPE_TRACED_SHADOWS, RB_TRACED_SHADOW_MASK);
+		}
+		u.append_id(mask.is_valid() ? mask : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_WHITE));
+		uniforms.push_back(u);
+	}
 #ifdef MODULE_TEXTURE_STREAMING_ENABLED
 	{
 		RD::Uniform u;

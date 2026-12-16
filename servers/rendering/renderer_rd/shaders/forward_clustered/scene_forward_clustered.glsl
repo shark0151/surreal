@@ -2427,6 +2427,11 @@ void fragment_shader(in SceneData scene_data) {
 
 				float shadow = 1.0;
 
+#ifdef TRACED_SHADOWS
+				if (directional_lights.data[i].traced_shadow != 0u) {
+					shadow = traced_shadow_sample(directional_lights.data[i].traced_shadow, screen_uv);
+				} else
+#endif
 				if (directional_lights.data[i].shadow_opacity > 0.001) {
 					float depth_z = -vertex.z;
 					vec3 light_dir = directional_lights.data[i].direction;
@@ -2738,7 +2743,10 @@ void fragment_shader(in SceneData scene_data) {
 				shadow = float(shadow1 >> ((i - 4u) * 8u) & 0xFFu) / 255.0;
 			}
 
-			shadow = mix(1.0, shadow, directional_lights.data[i].shadow_opacity);
+#ifdef TRACED_SHADOWS
+			if (directional_lights.data[i].traced_shadow == 0u) // its opacity is applied already
+#endif
+				shadow = mix(1.0, shadow, directional_lights.data[i].shadow_opacity);
 #endif
 
 			blur_shadow(shadow);

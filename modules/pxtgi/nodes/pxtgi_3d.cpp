@@ -70,6 +70,7 @@
 #endif
 #include "servers/rendering/renderer_rd/environment/gi.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
+#include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/rendering_device_binds.h"
 #include "servers/rendering/rendering_server.h"
 
@@ -333,6 +334,7 @@ void PXTGI3D::_deactivate() {
 		return;
 	}
 	active = false;
+	_update_traced_shadows();
 	_clear_debug();
 	set_process_internal(false);
 	set_physics_process_internal(false);
@@ -2057,10 +2059,11 @@ void PXTGI3D::_publish() {
 	s.world_distance = world_ray_distance;
 	// GI Only: the viewport shows its GI buffer (the light PXTGI gives, on white), the trace itself runs as normal.
 	if (Viewport *vp = Engine::get_singleton()->is_editor_hint() ? nullptr : get_viewport()) {
-		if (debug == DEBUG_GI_ONLY && vp->get_debug_draw() != Viewport::DEBUG_DRAW_GI_BUFFER) {
+		const bool shows_buffer = debug == DEBUG_GI_ONLY || debug == DEBUG_SHADOW_MASK;
+		if (shows_buffer && vp->get_debug_draw() != Viewport::DEBUG_DRAW_GI_BUFFER) {
 			vp->set_debug_draw(Viewport::DEBUG_DRAW_GI_BUFFER);
 			gi_only_drawn = true;
-		} else if (debug != DEBUG_GI_ONLY && gi_only_drawn) {
+		} else if (!shows_buffer && gi_only_drawn) {
 			vp->set_debug_draw(Viewport::DEBUG_DRAW_DISABLED);
 			gi_only_drawn = false;
 		}
@@ -2223,6 +2226,7 @@ void PXTGI3D::_publish() {
 	}
 	s.light_changed = fresh_frames > 0;
 	PhysXGIEffect::set_settings(get_instance_id(), s);
+	_update_traced_shadows();
 	// SDFGI is only the switch that makes surfaces read the GI buffer: on, at its cheapest (one cascade of 8 m cells,
 	// so a moving camera rarely makes it re-voxelize).
 	Ref<Environment> env = camera && camera->get_environment().is_valid() ? camera->get_environment() : get_world_3d()->get_environment();
@@ -2275,6 +2279,41 @@ void PXTGI3D::_publish() {
 	} else if (fresh_frames > 0) {
 		fresh_frames--;
 	}
+}
+
+// On the render thread, which draws with the lights' flags.
+void PXTGI3D::_set_traced_shadow(RID p_light, bool p_traced) {
+	RendererRD::LightStorage *storage = RendererRD::LightStorage::get_singleton();
+	if (storage != nullptr && storage->owns_light(p_light)) {
+		storage->light_set_traced_shadow(p_light, p_traced);
+	}
+}
+
+// Shadows traced instead of mapped: every light of the world with shadows on (and not an area light), while the node is
+// active; the rest put back.
+void PXTGI3D::_update_traced_shadows() {
+	HashSet<RID> wanted;
+	if (active && traced_shadows) {
+		for (const LocalVector<ObjectID> *list : { &suns, &omnis, &spots }) {
+			for (const ObjectID &id : *list) {
+				const Light3D *light = ObjectDB::get_instance<Light3D>(id);
+				if (light != nullptr && light->is_inside_tree() && light->has_shadow()) {
+					wanted.insert(light->get_light_rid());
+				}
+			}
+		}
+	}
+	for (const RID &light : traced_shadow_lights) {
+		if (!wanted.has(light)) {
+			RenderingServer::get_singleton()->call_on_render_thread(callable_mp_static(&PXTGI3D::_set_traced_shadow).bind(light, false));
+		}
+	}
+	for (const RID &light : wanted) {
+		if (!traced_shadow_lights.has(light)) {
+			RenderingServer::get_singleton()->call_on_render_thread(callable_mp_static(&PXTGI3D::_set_traced_shadow).bind(light, true));
+		}
+	}
+	traced_shadow_lights = wanted;
 }
 
 void PXTGI3D::_notification(int p_what) {
@@ -2386,6 +2425,8 @@ void PXTGI3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_multi_bounce"), &PXTGI3D::get_multi_bounce);
 	ClassDB::bind_method(D_METHOD("set_path_traced_reference", "enabled"), &PXTGI3D::set_path_traced_reference);
 	ClassDB::bind_method(D_METHOD("get_path_traced_reference"), &PXTGI3D::get_path_traced_reference);
+	ClassDB::bind_method(D_METHOD("set_traced_shadows", "enabled"), &PXTGI3D::set_traced_shadows);
+	ClassDB::bind_method(D_METHOD("get_traced_shadows"), &PXTGI3D::get_traced_shadows);
 	ClassDB::bind_method(D_METHOD("set_reflection_mode", "mode"), &PXTGI3D::set_reflection_mode);
 	ClassDB::bind_method(D_METHOD("get_reflection_mode"), &PXTGI3D::get_reflection_mode);
 	ClassDB::bind_method(D_METHOD("set_reflection_roughness_cutoff", "roughness"), &PXTGI3D::set_reflection_roughness_cutoff);
@@ -2406,10 +2447,11 @@ void PXTGI3D::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "history_length", PROPERTY_HINT_RANGE, "1,128,1"), "set_history_length", "get_history_length");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "emissive_candidates", PROPERTY_HINT_RANGE, "1,16,1"), "set_emissive_candidates", "get_emissive_candidates");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "multi_bounce"), "set_multi_bounce", "get_multi_bounce");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "traced_shadows"), "set_traced_shadows", "get_traced_shadows");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "reflection_mode", PROPERTY_HINT_ENUM, "Godot,Screen Space,Traced,Traced + Probes"), "set_reflection_mode", "get_reflection_mode");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "reflection_roughness_cutoff", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_reflection_roughness_cutoff", "get_reflection_roughness_cutoff");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "path_traced_reference"), "set_path_traced_reference", "get_path_traced_reference");
-	ADD_PROPERTY(PropertyInfo(Variant::INT, "debug", PROPERTY_HINT_ENUM, "Off,Last Frame,Round Trip,World Only,World Hits,World Position,GI Only"), "set_debug", "get_debug");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "debug", PROPERTY_HINT_ENUM, "Off,Last Frame,Round Trip,World Only,World Hits,World Position,GI Only,Shadow Mask"), "set_debug", "get_debug");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "debug_view", PROPERTY_HINT_ENUM, "Off,Rays,Cache,Stats"), "set_debug_view", "get_debug_view");
 	ADD_PROPERTY(PropertyInfo(Variant::VECTOR2, "debug_point"), "set_debug_point", "get_debug_point");
 }

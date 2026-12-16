@@ -83,6 +83,10 @@ private:
 		RID area_texture;
 		uint64_t version = 0;
 		bool allow_contact_shadows = true;
+		// Shadowed by a ray-traced mask (written before the opaque pass) instead of a shadow map; traced_shadow_layer is
+		// its layer in the mask for the view being drawn (-1: none, the light is unshadowed there).
+		bool traced_shadow = false;
+		int32_t traced_shadow_layer = -1;
 
 		Dependency dependency;
 	};
@@ -155,7 +159,8 @@ private:
 		float specular_amount;
 		float shadow_opacity;
 
-		float pad[2];
+		uint32_t traced_shadow; // a ray-traced shadow mask instead of the shadow map: bits 0-7 its layer + 1 (0: none), 8-15 the opacity
+		float pad;
 		float atlas_rect[4]; // in omni, used for atlas uv, in spot, used for projector uv
 		float shadow_matrix[16];
 		float shadow_bias;
@@ -210,7 +215,7 @@ private:
 		float fade_from;
 		float fade_to;
 		uint32_t sscs_index;
-		uint32_t pad;
+		uint32_t traced_shadow; // as LightData's
 		uint32_t bake_mode;
 		float volumetric_fog_energy;
 		float shadow_bias[4];
@@ -585,11 +590,27 @@ public:
 		return light->distance_fade_length;
 	}
 
+	// Whether the light has a shadow map (a traced shadow has none).
 	virtual bool light_has_shadow(RID p_light) const override {
 		const Light *light = light_owner.get_or_null(p_light);
 		ERR_FAIL_NULL_V(light, RSE::LIGHT_DIRECTIONAL);
 
-		return light->shadow;
+		return light->shadow && !light->traced_shadow;
+	}
+
+	// Traced shadows: a light with shadows on, whose shadow comes from a mask the renderer's caller writes (a compositor
+	// effect, before the opaque pass) instead of a shadow map. The layer is set per view drawn, before its light buffers
+	// are filled (-1: no layer, unshadowed).
+	void light_set_traced_shadow(RID p_light, bool p_traced);
+	bool light_is_traced_shadow(RID p_light) const {
+		const Light *light = light_owner.get_or_null(p_light);
+		return light != nullptr && light->shadow && light->traced_shadow;
+	}
+	void light_set_traced_shadow_layer(RID p_light, int32_t p_layer) {
+		Light *light = light_owner.get_or_null(p_light);
+		if (light != nullptr) {
+			light->traced_shadow_layer = p_layer;
+		}
 	}
 
 	virtual bool light_has_projector(RID p_light) const override {
@@ -644,7 +665,7 @@ public:
 		const Light *light = light_owner.get_or_null(light_instance->light);
 		ERR_FAIL_NULL_V(light, false);
 
-		if (!light->shadow) {
+		if (!light->shadow || light->traced_shadow) {
 			return false;
 		}
 

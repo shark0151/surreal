@@ -63,6 +63,11 @@
 #define RB_TEX_BACK_COLOR SNAME("back_color")
 #define RB_TEX_BACK_DEPTH SNAME("back_depth")
 
+// Ray-traced shadows (LightStorage::light_set_traced_shadow): an R8 array, a layer per light, written before the opaque
+// pass by whoever traces them (a compositor effect). 1: lit.
+#define RB_SCOPE_TRACED_SHADOWS SNAME("rb_traced_shadows")
+#define RB_TRACED_SHADOW_MASK SNAME("mask")
+
 class RenderSceneBuffersRD : public RenderSceneBuffers {
 	GDCLASS(RenderSceneBuffersRD, RenderSceneBuffers);
 

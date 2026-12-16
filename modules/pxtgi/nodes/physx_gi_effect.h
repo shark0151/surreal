@@ -236,9 +236,13 @@ private:
 		PASS_REFLECT_FILTER,
 		PASS_RESTIR_SPATIAL,
 		PASS_REFERENCE,
+		PASS_SHADOW,
 		PASS_COUNT,
 	};
 	static constexpr uint32_t REFERENCE_PATHS = 4096; // per pixel, then the reference stops tracing
+	// Traced shadows: the lights a view draws whose shadows are traced (PXTGI3D marks them), at most this many (the
+	// suns, then the nearest); a layer of the mask each.
+	static constexpr int MAX_TRACED_SHADOWS = 8;
 	RID shaders[PASS_COUNT];
 	RID pipelines[PASS_COUNT];
 	// The tracing passes again, built to walk the shapes and the meshes in one loop (Snapshot::mesh_walk).
