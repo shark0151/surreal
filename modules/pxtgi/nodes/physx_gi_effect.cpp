@@ -436,6 +436,26 @@ layout(std430, set = 0, binding = 5) restrict readonly buffer Nodes {
 }
 bvh;
 
+#ifdef INSIDE_SHAPE
+// Inside round shape q (a sphere, capsule or cylinder), the nearest way out of it from local point lo, not
+// normalized; outside, zero.
+vec3 outward(Primitive q, vec3 lo, int type) {
+	if (type == 1) {
+		return dot(lo, lo) < q.shape.y * q.shape.y ? lo : vec3(0.0);
+	} else if (type == 2) {
+		float half_len = max(q.shape.z - q.shape.y, 0.0);
+		vec3 v = lo - vec3(0.0, clamp(lo.y, -half_len, half_len), 0.0);
+		return dot(v, v) < q.shape.y * q.shape.y ? v : vec3(0.0);
+	}
+	float side = q.shape.y - length(lo.xz);
+	float cap = q.shape.z - abs(lo.y);
+	if (min(side, cap) <= 0.0) {
+		return vec3(0.0);
+	}
+	return side < cap ? vec3(lo.x, 0.0, lo.z) : vec3(0.0, sign(lo.y), 0.0);
+}
+#endif
+
 // The nearest of the collision shapes along a world-space ray, closer than best; its world normal.
 bool hit_primitive(Primitive q, vec3 o, vec3 d, inout float best, out vec3 normal) {
 	vec3 lo = vec3(dot(q.r0.xyz, o) + q.r0.w, dot(q.r1.xyz, o) + q.r1.w, dot(q.r2.xyz, o) + q.r2.w);
@@ -469,7 +489,7 @@ bool hit_primitive(Primitive q, vec3 o, vec3 d, inout float best, out vec3 norma
 				t_out = min(t_out, th);
 			}
 		}
-		if (t_in > t_out || t_in <= 0.0 || t_in >= best) {
+		if (t_in > t_out || t_in >= best) {
 			return false;
 		}
 		t = t_in;
@@ -520,7 +540,7 @@ bool hit_primitive(Primitive q, vec3 o, vec3 d, inout float best, out vec3 norma
 			}
 			n = vec3(0.0, y < 0.0 ? -1.0 : 1.0, 0.0);
 		}
-		if (t <= 0.0 || t >= best) {
+		if (t >= best) {
 			return false;
 		}
 	} else if (type == 0) {
@@ -531,7 +551,7 @@ bool hit_primitive(Primitive q, vec3 o, vec3 d, inout float best, out vec3 norma
 		vec3 hi_t = max(t0, t1);
 		t = max(max(lo_t.x, lo_t.y), lo_t.z);
 		float out_t = min(min(hi_t.x, hi_t.y), hi_t.z);
-		if (t > out_t || t <= 0.0 || t >= best) {
+		if (t > out_t || t >= best) {
 			return false;
 		}
 		n = t == lo_t.x ? vec3(-sign(ld.x), 0.0, 0.0) : (t == lo_t.y ? vec3(0.0, -sign(ld.y), 0.0) : vec3(0.0, 0.0, -sign(ld.z)));
@@ -544,10 +564,23 @@ bool hit_primitive(Primitive q, vec3 o, vec3 d, inout float best, out vec3 norma
 			return false;
 		}
 		t = (-b - sqrt(h)) / a;
-		if (t <= 0.0 || t >= best) {
+		if (t >= best) {
 			return false;
 		}
 		n = lo + ld * t;
+	}
+	if (t <= 0.0) {
+		// Behind the ray's start, or around it. A round shape's mesh is drawn a little inside it, so a ray can start
+		// inside one: passed through on its way out (from the shape's own surface), blocked on its way in, as by the
+		// mesh (the floor under a character). A box or a hull is drawn as it is: what's inside one is hidden.
+#ifdef INSIDE_SHAPE
+		if (type >= 1 && type <= 3 && dot(outward(q, lo, type), ld) < 0.0) {
+			best = min(best, 1e-3);
+			normal = d; // along the ray: its inside
+			return true;
+		}
+#endif
+		return false;
 	}
 	best = t;
 	if (type != 5) {
@@ -2905,6 +2938,7 @@ layout(push_constant, std430) uniform Params {
 	ivec4 ref; // x: paths summed so far (0: start over), y: paths to add, zw: the GI buffer's size
 }
 pc;
+#define INSIDE_SHAPE
 @WORLD@
 
 uint rng_state;
@@ -3085,6 +3119,7 @@ layout(push_constant, std430) uniform Params {
 	ivec4 out_size; // xy: the GI buffer's size
 }
 pc;
+#define INSIDE_SHAPE
 @WORLD@
 
 // How far along view direction l from view point o the depth buffer shows something in the way, within reach (-1:
@@ -3151,9 +3186,7 @@ void main() {
 	float all_lit = 1.0;
 	vec3 p = view_from_pixel(vec2(px), depth, f.proj_info, f.clip.x, f.clip.y);
 	vec3 n = normalize(nr.xyz * 2.0 - 1.0);
-	// The rays leave from just off the surface, toward the light: one starting inside a shape passes through it, so the
-	// shape of the surface itself doesn't count even where it's a little larger than the mesh drawn (a character in its
-	// capsule). Further off, a point next to where two bodies touch would be inside the other one.
+	// The rays leave from just off the surface (see hit_primitive for the shapes they start inside).
 	vec3 o = p + n * (0.001 + 0.0003 * -p.z);
 	vec3 x = (f.view_to_world * vec4(o, 1.0)).xyz;
 	vec3 xn = normalize(mat3(f.view_to_world) * n);
