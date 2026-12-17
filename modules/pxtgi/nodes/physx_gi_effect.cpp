@@ -1489,9 +1489,10 @@ vec3 sample_emissive(vec3 x, vec3 n, vec2 xi, float pick, int count) {
 // Several candidates, weighed by the light each would give x, and one shadow ray, for the one kept (resampled importance
 // sampling): a texel beside a strip nearly always keeps the strip, so what lights it comes from common, modest samples
 // rather than rare, heavily weighted ones, which the denoiser would smear into blobs that wander. p_choose: a third
-// random number, for which candidate to keep.
-vec3 sample_emissive_resampled(vec3 x, vec3 n, vec2 xi, float pick, float p_choose, int count) {
+// random number, for which candidate to keep. texel_px: a texel's size on screen.
+vec3 sample_emissive_resampled(vec3 x, vec3 n, vec2 xi, float pick, float p_choose, int count, float texel_px) {
 	int candidates = f.probes.y;
+	vec3 xv = (f.world_to_view * vec4(x, 1.0)).xyz;
 	float total = 0.0;
 	float kept_lum = 0.0;
 	vec3 kept = vec3(0.0);
@@ -1507,6 +1508,15 @@ vec3 sample_emissive_resampled(vec3 x, vec3 n, vec2 xi, float pick, float p_choo
 		vec3 l;
 		float dist;
 		vec3 e = emissive_candidate(x, n, fract(xi + float(k) * r2), fract(pick + float(k) / float(candidates)), count, i, l, dist);
+		// The light falls off over about its distance: nearer than two texels on the surface toward it, it changes too
+		// fast for the texels to show, and is taken as from that far (a strip's glow on the ceiling beside it, far off:
+		// thinner than a texel, it lit the texels the strip's edge happened to cross, blobs along it).
+		vec3 u = l - n * dot(l, n);
+		u = dot(u, u) > 1e-8 ? u : cross(n, abs(n.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0));
+		vec3 w = mat3(f.world_to_view) * normalize(u);
+		vec2 px_per_m = vec2((w.x * xv.z - xv.x * w.z) / f.proj_info.x, (w.y * xv.z - xv.y * w.z) / f.proj_info.y) / (xv.z * xv.z);
+		float reach = 2.0 * texel_px / max(length(px_per_m), 1e-6);
+		e *= min(1.0, dist * dist / (reach * reach));
 		float lum = dot(e, vec3(0.2126, 0.7152, 0.0722));
 		if (lum <= 0.0) {
 			continue;
@@ -1961,7 +1971,7 @@ void main() {
 		float pick = fract(float(hash_u(h ^ 0x165667b1u) & 0xffffu) / 65536.0 + index * 0.6180339887);
 		float choose = float(hash_u(h ^ 0x9e3779b9u) & 0xffffu) / 65536.0 + index * 0.3819660113;
 #ifndef PART_BOUNCE // TEMP DIAG
-		result.rgb += sample_emissive_resampled(xw, nw, xi, pick, fract(choose), emissives);
+		result.rgb += sample_emissive_resampled(xw, nw, xi, pick, fract(choose), emissives, float(f.sizes.x) / float(f.sizes.z));
 #endif
 	}
 	// One bad sample would otherwise live on in the accumulation forever.
