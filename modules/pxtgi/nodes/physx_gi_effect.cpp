@@ -4012,7 +4012,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	data.sun_color[2] = s.sun_color.b * exposure;
 	data.sun_color[3] = exposure;
 	// The ambient light every surface patch gets (the environment's ambient colour, when that's its source), and what a
-	// ray that leaves the scene sees: the sky, or the background colour (as Godot draws them, exposure included).
+	// ray that leaves the scene sees: the sky, or the background colour (as Godot draws them, exposure and nits included).
 	RID sky_map;
 	{
 		RendererSceneRenderRD *scene_render = RendererSceneRenderRD::get_singleton();
@@ -4025,7 +4025,9 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			const RSE::EnvironmentBG bg = scene_render->environment_get_background(env);
 			const float bg_energy = scene_render->environment_get_bg_energy_multiplier(env);
 			if (bg == RSE::ENV_BG_CLEAR_COLOR || bg == RSE::ENV_BG_COLOR) {
-				const Color c = (bg == RSE::ENV_BG_CLEAR_COLOR ? RSG::texture_storage->get_default_clear_color() : scene_render->environment_get_bg_color(env)).srgb_to_linear() * bg_energy * exposure;
+				// bg_intensity: the nits with physical light units, else 1.
+				const float nits = scene_render->environment_get_bg_intensity(env);
+				const Color c = (bg == RSE::ENV_BG_CLEAR_COLOR ? RSG::texture_storage->get_default_clear_color() : scene_render->environment_get_bg_color(env)).srgb_to_linear() * bg_energy * nits * exposure;
 				data.sky_flat[0] = c.r;
 				data.sky_flat[1] = c.g;
 				data.sky_flat[2] = c.b;
