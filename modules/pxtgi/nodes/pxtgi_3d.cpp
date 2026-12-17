@@ -1483,6 +1483,7 @@ void PXTGI3D::_rescan() {
 	surface_normals.clear();
 	emissive_surfaces.clear();
 	chosen_emissives.clear();
+	lit_emissives.clear();
 	shapes.clear();
 	suns.clear();
 	omnis.clear();
@@ -2080,6 +2081,7 @@ void PXTGI3D::_publish() {
 	s.contact_shadows = contact_shadows;
 	s.emissive_candidates = emissive_candidates;
 	s.emissive_rays = emissive_rays;
+	s.emissive_lights = emissive_lights;
 	s.texel_size = texel_size;
 	s.filter_width = filter_width;
 	s.reflection_mode = reflection_mode;
@@ -2123,6 +2125,9 @@ void PXTGI3D::_publish() {
 			if (chosen_emissives.has(i)) {
 				score *= 2.0f;
 			}
+			if (lit_emissives.has(i)) {
+				score *= 2.0f; // the brightest are lit as lights: they don't swap with one about as bright
+			}
 			if (score > 0.0f) {
 				scored.push_back(Pair<float, int>(-score, i));
 			}
@@ -2134,6 +2139,7 @@ void PXTGI3D::_publish() {
 			total += -scored[k].first;
 		}
 		chosen_emissives.clear();
+		lit_emissives.clear();
 		s.emissive_count = 0;
 		for (int k = 0; k < count; k++) {
 			const int e = scored[k].second;
@@ -2153,7 +2159,11 @@ void PXTGI3D::_publish() {
 			// Three quarters by the light it gives, a quarter evenly: none goes unpicked for long.
 			s.emissive_pick[k] = 0.75f * (-scored[k].first) / MAX(total, 1e-12f) + 0.25f / count;
 			s.emissive_slot[k] = e < (int)entry_slot.size() ? entry_slot[e] : -1;
+			s.emissive_id[k] = e;
 			chosen_emissives.insert(e);
+			if (k < emissive_lights) {
+				lit_emissives.insert(e);
+			}
 		}
 	}
 	s.geometry = geometry;
@@ -2249,7 +2259,7 @@ void PXTGI3D::_publish() {
 	h = hash_murmur3_one_float(s.world_distance, h);
 	h = hash_murmur3_one_float(s.filter_width, h);
 	h = hash_murmur3_one_32(s.debug | (s.reflection_mode << 4) | (s.multi_bounce ? 256 : 0) | (s.rays_per_texel << 10), h);
-	h = hash_murmur3_one_32(s.history_length | (s.reference ? 1 << 16 : 0) | (s.texel_size << 20) | (s.emissive_rays << 24), h);
+	h = hash_murmur3_one_32(s.history_length | (s.reference ? 1 << 16 : 0) | (s.texel_size << 20) | (s.emissive_rays << 24) | ((uint32_t)s.emissive_lights << 29), h);
 	h = hash_murmur3_one_float(s.sun_direction.x + s.sun_direction.y * 3.1f + s.sun_direction.z * 7.3f + s.sun_color.get_luminance(), h);
 	for (int i = 0; i < s.spot_count; i++) {
 		h = hash_murmur3_one_float(s.spot_position[i].x + s.spot_direction[i].y * 3.1f + s.spot_direction[i].z * 7.3f + s.spot_color[i].get_luminance(), h);
@@ -2428,6 +2438,8 @@ void PXTGI3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_emissive_candidates"), &PXTGI3D::get_emissive_candidates);
 	ClassDB::bind_method(D_METHOD("set_emissive_rays", "rays"), &PXTGI3D::set_emissive_rays);
 	ClassDB::bind_method(D_METHOD("get_emissive_rays"), &PXTGI3D::get_emissive_rays);
+	ClassDB::bind_method(D_METHOD("set_emissive_lights", "count"), &PXTGI3D::set_emissive_lights);
+	ClassDB::bind_method(D_METHOD("get_emissive_lights"), &PXTGI3D::get_emissive_lights);
 	ClassDB::bind_method(D_METHOD("set_texel_size", "pixels"), &PXTGI3D::set_texel_size);
 	ClassDB::bind_method(D_METHOD("get_texel_size"), &PXTGI3D::get_texel_size);
 	ClassDB::bind_method(D_METHOD("set_filter_width", "width"), &PXTGI3D::set_filter_width);
@@ -2460,6 +2472,7 @@ void PXTGI3D::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "history_length", PROPERTY_HINT_RANGE, "1,128,1"), "set_history_length", "get_history_length");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "emissive_candidates", PROPERTY_HINT_RANGE, "1,16,1"), "set_emissive_candidates", "get_emissive_candidates");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "emissive_rays", PROPERTY_HINT_RANGE, "1,16,1"), "set_emissive_rays", "get_emissive_rays");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "emissive_lights", PROPERTY_HINT_RANGE, "0,4,1"), "set_emissive_lights", "get_emissive_lights");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "texel_size", PROPERTY_HINT_ENUM, "1 px:1,2 px:2,4 px:4,8 px:8"), "set_texel_size", "get_texel_size");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "filter_width", PROPERTY_HINT_RANGE, "0,8,0.05"), "set_filter_width", "get_filter_width");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "multi_bounce"), "set_multi_bounce", "get_multi_bounce");

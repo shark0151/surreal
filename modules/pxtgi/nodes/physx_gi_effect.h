@@ -67,10 +67,12 @@ public:
 	RID unlit[2]; // frame size: which pixels showed an unlit material (1), written by the resolve; ping-ponged
 	RID reference_sum; // the GI buffer's size: PXTGI3D path_traced_reference's paths summed (light, first rays that hit)
 	RID shadow_raw; // frame size, a layer per soft light: the shadow pass's samples
+	RID shadow_sums; // frame size, a layer per soft light: the samples summed over the 7x7 pixels around
+	RID shadow_guide; // frame size: each pixel's depth and normal, packed for the shadow filter's taps
 	RID shadow_history[2]; // frame size, a layer per soft light: the filtered shadow (the reference's sum), its linear depth
 	Size2i shadow_size;
 	int shadow_layers = 0;
-	LocalVector<RID> shadow_layer_lights; // the light each soft layer's history is for
+	LocalVector<uint64_t> shadow_layer_lights; // what each soft layer's history is for (as the shadow selection keys it)
 	bool shadow_reference = false; // the history holds the reference's sums
 	Size2i reference_size;
 	uint32_t reference_samples = 0; // paths a pixel summed so far
@@ -165,6 +167,9 @@ public:
 		Vector3 emissive_facing[MAX_EMISSIVES]; // the way a one-sided glow faces; zero: it glows all round
 		float emissive_pick[MAX_EMISSIVES]; // how often each is picked (the shares add up to 1)
 		int emissive_slot[MAX_EMISSIVES]; // its shape's slot in the tree's records (-1: none)
+		uint32_t emissive_id[MAX_EMISSIVES]; // which shape it is, from frame to frame
+		static constexpr int MAX_EMISSIVE_LIGHTS = 4;
+		int emissive_lights = 0; // the first emissives (the brightest) lit as lights: exactly, with traced shadows
 		bool multi_bounce = true; // off-screen hits light from the radiance cache
 		bool light_changed = false; // the light sources just changed: the radiance cache follows quickly
 		int reflection_mode = 2; // 0: Godot's own, 1: screen space, 2: screen space then the collision shapes, 3: and the probes
@@ -252,6 +257,7 @@ private:
 		PASS_SHADOW,
 		PASS_SHADOW_FILTER,
 		PASS_HISTORY_CLAMP,
+		PASS_SHADOW_PREFILTER,
 		PASS_COUNT,
 	};
 	static constexpr uint32_t REFERENCE_PATHS = 4096; // per pixel, then the reference stops tracing

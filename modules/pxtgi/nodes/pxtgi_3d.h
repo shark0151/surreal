@@ -87,6 +87,7 @@ class PXTGI3D : public Node3D {
 	int history_length = 4;
 	int emissive_candidates = 6;
 	int emissive_rays = 2;
+	int emissive_lights = 0;
 	int texel_size = 4;
 	float filter_width = 1.0f;
 	int reflection_mode = 2;
@@ -212,6 +213,7 @@ class PXTGI3D : public Node3D {
 	// for which way a flat glow faces.
 	HashMap<ObjectID, Vector<Vector3>> surface_normals;
 	HashSet<int> chosen_emissives; // the emissives sampled directly last frame (shape indices): a head start this one
+	HashSet<int> lit_emissives; // those of them lit as lights last frame: a further head start
 	struct EmissiveSurface {
 		ObjectID mesh; // Unset: the shape's own box.
 		AABB bounds;
@@ -277,6 +279,8 @@ public:
 	int get_emissive_candidates() const { return emissive_candidates; }
 	void set_emissive_rays(int p_value) { emissive_rays = CLAMP(p_value, 1, 16); }
 	int get_emissive_rays() const { return emissive_rays; }
+	void set_emissive_lights(int p_value) { emissive_lights = CLAMP(p_value, 0, PhysXGIEffect::Snapshot::MAX_EMISSIVE_LIGHTS); }
+	int get_emissive_lights() const { return emissive_lights; }
 	void set_texel_size(int p_value) { texel_size = p_value <= 1 ? 1 : (p_value <= 2 ? 2 : (p_value <= 4 ? 4 : 8)); }
 	int get_texel_size() const { return texel_size; }
 	void set_filter_width(float p_value) { filter_width = CLAMP(p_value, 0.0f, 8.0f); }

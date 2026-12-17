@@ -137,7 +137,8 @@ layout(set = 0, binding = 9, std140) uniform Frame {
 	vec4 shadow_light_dir[8];
 	vec4 shadow_light_size[2]; // a light each: its radius, or a sun's tangent of half its angular size (0: a point)
 	// x: count, y: how many of them (the first) have a size, filtered by PASS_SHADOW_FILTER, z: contact shadows from the
-	// depth buffer
+	// depth buffer, w: how many of those first are emissives lit as lights (emissives 0 to w - 1, the resolve adds their
+	// light)
 	ivec4 shadow_lights;
 }
 f;
@@ -290,8 +291,148 @@ vec3 unpack_normal(float v) {
 	return oct_decode(vec2(float(u >> 10u), float(u & 1023u)) / 1023.0 * 2.0 - 1.0);
 }
 
+// A pixel's linear depth (half float; 0: no lit surface) and view-space normal (octahedral, 8 bits an axis) in one uint.
+uint pack_guide(float z, vec3 n) {
+	uvec2 q = uvec2(round(clamp(oct_encode(n) * 0.5 + 0.5, 0.0, 1.0) * 255.0));
+	return packHalf2x16(vec2(z, 0.0)) | (q.x << 16u) | (q.y << 24u);
+}
+
+vec3 guide_normal(uint g) {
+	return oct_decode(vec2(uvec2(g >> 16u, g >> 24u) & 255u) / 255.0 * 2.0 - 1.0);
+}
+
 ivec2 frame_pixel(ivec2 px, ivec2 size) {
 	return ivec2((vec2(px) + 0.5) * vec2(f.sizes.xy) / vec2(size));
+}
+
+// The faces of emissive i's box that glow toward x, one per axis at most (r_seen): each one's centre, half axes across
+// it and outward normal. A one-sided glow (a panel, a strip) has only the face whose axis lines up best with the way it
+// faces (for a flat box, its flat axis).
+void emissive_faces(vec3 x, int i, out bool r_seen[3], out vec3 r_c[3], out vec3 r_u[3], out vec3 r_v[3], out vec3 r_n[3]) {
+	vec3 c = f.emit_center[i].xyz;
+	vec3 axes[3] = vec3[3](f.emit_x[i].xyz, f.emit_y[i].xyz, f.emit_z[i].xyz);
+	vec3 lens = vec3(length(axes[0]), length(axes[1]), length(axes[2]));
+	vec3 facing = vec3(f.emit_x[i].w, f.emit_y[i].w, f.emit_z[i].w);
+	bool one_sided = dot(facing, facing) > 0.5;
+	int front = -1;
+	if (one_sided) {
+		vec3 al = abs(vec3(dot(facing, axes[0]) / max(lens.x, 1e-6), dot(facing, axes[1]) / max(lens.y, 1e-6), dot(facing, axes[2]) / max(lens.z, 1e-6)));
+		for (int a = 0; a < 3; a++) {
+			if (lens[a] < 1e-5) {
+				al[a] = 2.0;
+				break;
+			}
+		}
+		front = al.x >= al.y && al.x >= al.z ? 0 : (al.y >= al.z ? 1 : 2);
+	}
+	for (int a = 0; a < 3; a++) {
+		r_seen[a] = false;
+		r_c[a] = c;
+		r_u[a] = axes[(a + 1) % 3];
+		r_v[a] = axes[(a + 2) % 3];
+		r_n[a] = vec3(0.0, 1.0, 0.0);
+		if ((one_sided && a != front) || lens[(a + 1) % 3] < 1e-5 || lens[(a + 2) % 3] < 1e-5) {
+			continue;
+		}
+		vec3 fn = lens[a] > 1e-5 ? axes[a] / lens[a] : normalize(cross(r_u[a], r_v[a]));
+		float side = dot(x - c, fn);
+		if (one_sided ? dot(fn, facing) < 0.0 : side < 0.0) {
+			fn = -fn;
+			side = -side;
+		}
+		if (side - lens[a] <= 1e-4) {
+			continue;
+		}
+		r_seen[a] = true;
+		r_c[a] = c + fn * lens[a];
+		r_n[a] = fn;
+	}
+}
+
+// One edge of a polygon (from unit direction a to b, seen from x) in Lambert's formula: the angle between them, times the
+// cosine at x (normal n) of the plane through them, over 2 pi. The angle over its sine as fitted for area lights (Hill and
+// Heitz 2016, the 2 pi included), within 0.1%.
+vec3 lambert_edge_vector(vec3 a, vec3 b) {
+	float x = dot(a, b);
+	float y = abs(x);
+	float v = (0.8543985 + (0.4965155 + 0.0145206 * y) * y) / (3.4175940 + (4.1616724 + y) * y);
+	float theta_sin = x > 0.0 ? v : 0.5 * inversesqrt(max(1.0 - x * x, 1e-7)) - v;
+	return theta_sin * cross(a, b);
+}
+
+float lambert_edge(vec3 a, vec3 b, vec3 n) {
+	return dot(n, lambert_edge_vector(a, b));
+}
+
+// Edge a to b of a polygon (relative to x; da, db their heights over x's horizon) cut at the horizon: its part above,
+// and where it goes below (r_down) or comes back up (r_up).
+float horizon_edge(vec3 a, vec3 b, float da, float db, vec3 n, inout vec3 r_down, inout vec3 r_up) {
+	if (da < 0.0 && db < 0.0) {
+		return 0.0;
+	}
+	if (da >= 0.0 && db >= 0.0) {
+		return lambert_edge(normalize(a), normalize(b), n);
+	}
+	vec3 m = normalize(a + (b - a) * (da / (da - db)));
+	if (da >= 0.0) {
+		r_down = m;
+		return lambert_edge(normalize(a), m, n);
+	}
+	r_up = m;
+	return lambert_edge(m, normalize(b), n);
+}
+
+// The light emissive i gives x (normal n) if nothing is in the way, as the GI buffer holds light (irradiance / pi): its
+// glow times the share of x's cosine-weighted hemisphere its faces cover, each cut at x's horizon (Lambert's formula for
+// a polygon, exact for a diffuse surface).
+vec3 emissive_light_exact(vec3 x, vec3 n, int i) {
+	bool seen[3];
+	vec3 fc[3];
+	vec3 fu[3];
+	vec3 fv[3];
+	vec3 fn[3];
+	emissive_faces(x, i, seen, fc, fu, fv, fn);
+	float ff = 0.0;
+	for (int a = 0; a < 3; a++) {
+		if (!seen[a]) {
+			continue;
+		}
+		vec3 to = fc[a] - x;
+		vec3 u = fu[a];
+		vec3 v = fv[a];
+		float d2 = dot(to, to);
+		if (d2 > 1024.0 * dot(u + v, u + v)) {
+			// Far off, where the exact sum runs out of float precision: area times both cosines over pi d^2.
+			ff += 4.0 * length(u) * length(v) * max(dot(n, to), 0.0) * dot(-to, fn[a]) / (3.14159265 * d2 * d2);
+			continue;
+		}
+		vec3 p0 = to - u - v;
+		vec3 p1 = to + u - v;
+		vec3 p2 = to + u + v;
+		vec3 p3 = to - u + v;
+		float h0 = dot(n, p0);
+		float h1 = dot(n, p1);
+		float h2 = dot(n, p2);
+		float h3 = dot(n, p3);
+		float s;
+		if (min(min(h0, h1), min(h2, h3)) >= 0.0) {
+			// All of it above the horizon (most of the time): nothing to cut.
+			vec3 q0 = normalize(p0);
+			vec3 q1 = normalize(p1);
+			vec3 q2 = normalize(p2);
+			vec3 q3 = normalize(p3);
+			s = dot(n, lambert_edge_vector(q0, q1) + lambert_edge_vector(q1, q2) + lambert_edge_vector(q2, q3) + lambert_edge_vector(q3, q0));
+		} else {
+			vec3 down = vec3(0.0);
+			vec3 up = vec3(0.0);
+			s = horizon_edge(p0, p1, h0, h1, n, down, up) + horizon_edge(p1, p2, h1, h2, n, down, up) + horizon_edge(p2, p3, h2, h3, n, down, up) + horizon_edge(p3, p0, h3, h0, n, down, up);
+			if (dot(down, down) > 0.0 && dot(up, up) > 0.0) {
+				s += lambert_edge(down, up, n); // along the horizon, closing the part above it
+			}
+		}
+		ff += abs(s);
+	}
+	return f.emit_color[i].rgb * ff;
 }
 )";
 
@@ -1329,90 +1470,44 @@ float rect_sample(vec3 x, vec3 q, vec3 eu, float lu, vec3 ev, float lv, vec2 xi,
 	return s;
 }
 
-// One emissive (picked by its share), one point on the faces of its box that look toward x: a face picked by the
-// solid angle it covers from x, a point on it uniform over that solid angle (a texel beside a thin side face gets that
-// face as often as it lights it, and no one sample far brighter than the rest). Returns the light it would give x if
-// nothing is in the way, as the GI buffer holds light (irradiance / pi), and where a shadow ray must go to check that.
-vec3 emissive_candidate(vec3 x, vec3 n, vec2 xi, float pick, int count, out int r_index, out vec3 r_dir, out float r_dist) {
-	r_index = 0;
+// A point on the faces of emissive i's box that look toward x: a face picked by the solid angle it covers from x, a point
+// on it uniform over that solid angle (a texel beside a thin side face gets that face as often as it lights it, and no
+// one sample far brighter than the rest). Returns the light it would give x if nothing is in the way, as the GI buffer
+// holds light (irradiance / pi), over the chance of picking it, and where a shadow ray must go to check that (r_dist 0:
+// no point that lights x).
+vec3 emissive_point(vec3 x, vec3 n, vec2 xi, int i, out vec3 r_dir, out float r_dist) {
 	r_dir = vec3(0.0, 1.0, 0.0);
 	r_dist = 0.0;
-	// The emissive whose share of the running totals holds pick (a binary search), and its share.
-	int lo = 0;
-	int hi = count - 1;
-	while (lo < hi) {
-		int mid = (lo + hi) >> 1;
-		if (pick < f.emit_cdf[mid >> 2][mid & 3]) {
-			hi = mid;
-		} else {
-			lo = mid + 1;
-		}
-	}
-	int i = lo;
-	float share = f.emit_cdf[i >> 2][i & 3] - (i > 0 ? f.emit_cdf[(i - 1) >> 2][(i - 1) & 3] : 0.0);
-	if (share <= 0.0) {
-		return vec3(0.0);
-	}
-	vec3 c = f.emit_center[i].xyz;
-	vec3 axes[3] = vec3[3](f.emit_x[i].xyz, f.emit_y[i].xyz, f.emit_z[i].xyz);
-	vec3 lens = vec3(length(axes[0]), length(axes[1]), length(axes[2]));
-	vec3 facing = vec3(f.emit_x[i].w, f.emit_y[i].w, f.emit_z[i].w);
-	bool one_sided = dot(facing, facing) > 0.5;
-	int front = -1;
-	if (one_sided) {
-		// A panel, a strip: only the face whose axis lines up best with the way it faces glows (for a flat box, its
-		// flat axis).
-		vec3 al = abs(vec3(dot(facing, axes[0]) / max(lens.x, 1e-6), dot(facing, axes[1]) / max(lens.y, 1e-6), dot(facing, axes[2]) / max(lens.z, 1e-6)));
-		for (int a = 0; a < 3; a++) {
-			if (lens[a] < 1e-5) {
-				al[a] = 2.0;
-				break;
-			}
-		}
-		front = al.x >= al.y && al.x >= al.z ? 0 : (al.y >= al.z ? 1 : 2);
-	}
-	// The faces x sees (one per axis at most), each with its solid angle from x: exact up close, area over distance
-	// squared far off (where they agree, and the exact one runs out of float precision).
+	bool seen[3];
 	vec3 f_c[3];
 	vec3 f_u[3];
 	vec3 f_v[3];
 	vec3 f_n[3];
+	emissive_faces(x, i, seen, f_c, f_u, f_v, f_n);
+	// Each face's solid angle from x: exact up close, area over distance squared far off (where they agree, and the
+	// exact one runs out of float precision).
 	float f_w[3];
 	bool f_exact[3];
 	float w_total = 0.0;
+	bool alone = int(seen[0]) + int(seen[1]) + int(seen[2]) == 1; // one face: no need to weigh it
 	for (int a = 0; a < 3; a++) {
 		f_w[a] = 0.0;
 		f_exact[a] = false;
-		vec3 u = axes[(a + 1) % 3];
-		vec3 v = axes[(a + 2) % 3];
-		float lu = lens[(a + 1) % 3];
-		float lv = lens[(a + 2) % 3];
-		if ((one_sided && a != front) || lu < 1e-5 || lv < 1e-5) {
+		if (!seen[a]) {
 			continue;
 		}
-		vec3 fn = lens[a] > 1e-5 ? axes[a] / lens[a] : normalize(cross(u, v));
-		float side = dot(x - c, fn);
-		if (one_sided ? dot(fn, facing) < 0.0 : side < 0.0) {
-			fn = -fn;
-			side = -side;
-		}
-		float above = side - lens[a];
-		if (above <= 1e-4) {
-			continue;
-		}
-		vec3 fc = c + fn * lens[a];
-		vec3 to = fc - x;
+		float lu = length(f_u[a]);
+		float lv = length(f_v[a]);
+		vec3 to = f_c[a] - x;
 		float d2 = dot(to, to);
-		float area = 4.0 * lu * lv;
-		f_c[a] = fc;
-		f_u[a] = u;
-		f_v[a] = v;
-		f_n[a] = fn;
 		if (d2 > 64.0 * 4.0 * (lu * lu + lv * lv)) {
-			f_w[a] = area * above / (d2 * sqrt(d2));
+			f_w[a] = 4.0 * lu * lv * dot(x - f_c[a], f_n[a]) / (d2 * sqrt(d2));
+		} else if (alone) {
+			f_w[a] = 1.0;
+			f_exact[a] = true;
 		} else {
 			vec3 unused;
-			f_w[a] = max(rect_sample(x, fc - u - v, u / lu, 2.0 * lu, v / lv, 2.0 * lv, vec2(0.5), unused), 0.0);
+			f_w[a] = max(rect_sample(x, f_c[a] - f_u[a] - f_v[a], f_u[a] / lu, 2.0 * lu, f_v[a] / lv, 2.0 * lv, vec2(0.5), unused), 0.0);
 			f_exact[a] = true;
 		}
 		w_total += f_w[a];
@@ -1440,8 +1535,7 @@ vec3 emissive_candidate(vec3 x, vec3 n, vec2 xi, float pick, int count, out int 
 	// Light over the pdf of picking this point's direction (per solid angle), apart from the cosine at x.
 	float weight;
 	if (f_exact[a]) {
-		float s = rect_sample(x, f_c[a] - u - v, u / lu, 2.0 * lu, v / lv, 2.0 * lv, xi, point);
-		weight = s;
+		weight = rect_sample(x, f_c[a] - u - v, u / lu, 2.0 * lu, v / lv, 2.0 * lv, xi, point);
 	} else {
 		point = f_c[a] + u * (2.0 * xi.x - 1.0) + v * (2.0 * xi.y - 1.0);
 	}
@@ -1457,10 +1551,37 @@ vec3 emissive_candidate(vec3 x, vec3 n, vec2 xi, float pick, int count, out int 
 	if (!f_exact[a]) {
 		weight = 4.0 * lu * lv * cos_e / d2;
 	}
-	r_index = i;
 	r_dir = l;
 	r_dist = dist;
-	return f.emit_color[i].rgb * cos_x * weight / p_face / share / 3.14159265;
+	return f.emit_color[i].rgb * cos_x * weight / p_face / 3.14159265;
+}
+
+// One emissive from first on (picked by its share among those), one point on it (emissive_point), over the chance of
+// picking both.
+vec3 emissive_candidate(vec3 x, vec3 n, vec2 xi, float pick, int first, int count, out int r_index, out vec3 r_dir, out float r_dist) {
+	r_index = 0;
+	r_dir = vec3(0.0, 1.0, 0.0);
+	r_dist = 0.0;
+	// The emissive whose share of the running totals holds pick (a binary search), and its share.
+	float skipped = first > 0 ? f.emit_cdf[(first - 1) >> 2][(first - 1) & 3] : 0.0;
+	pick = skipped + pick * (1.0 - skipped);
+	int lo = first;
+	int hi = count - 1;
+	while (lo < hi) {
+		int mid = (lo + hi) >> 1;
+		if (pick < f.emit_cdf[mid >> 2][mid & 3]) {
+			hi = mid;
+		} else {
+			lo = mid + 1;
+		}
+	}
+	int i = lo;
+	float share = (f.emit_cdf[i >> 2][i & 3] - (i > 0 ? f.emit_cdf[(i - 1) >> 2][(i - 1) & 3] : 0.0)) / max(1.0 - skipped, 1e-6);
+	if (share <= 0.0) {
+		return vec3(0.0);
+	}
+	r_index = i;
+	return emissive_point(x, n, xi, i, r_dir, r_dist) / share;
 }
 
 // Whether something lies between x and the point on emissive p_index. The shadow ray stops where it enters the emissive's
@@ -1486,7 +1607,7 @@ vec3 sample_emissive(vec3 x, vec3 n, vec2 xi, float pick, int count) {
 	int i;
 	vec3 l;
 	float dist;
-	vec3 e = emissive_candidate(x, n, xi, pick, count, i, l, dist);
+	vec3 e = emissive_candidate(x, n, xi, pick, 0, count, i, l, dist);
 	if (dist <= 0.0 || emissive_blocked(x, n, l, dist, i)) {
 		return vec3(0.0);
 	}
@@ -1496,9 +1617,10 @@ vec3 sample_emissive(vec3 x, vec3 n, vec2 xi, float pick, int count) {
 // Several candidates, weighed by the light each would give x, and one shadow ray, for the one kept (resampled importance
 // sampling): a texel beside a strip nearly always keeps the strip, so what lights it comes from common, modest samples
 // rather than rare, heavily weighted ones, which the denoiser would smear into blobs that wander. p_choose: a third
-// random number, for which candidate to keep. texel_px: a texel's size on screen. p_index: the sample's place in the
-// texel's sequence (the frame, times the emissive rays, plus the ray).
-vec3 sample_emissive_resampled(vec3 x, vec3 n, vec2 xi, float pick, float p_choose, int count, float texel_px, float p_index) {
+// random number, for which candidate to keep. first: the first emissive taken (those before it are lit as lights).
+// texel_px: a texel's size on screen. p_index: the sample's place in the texel's sequence (the frame, times the emissive
+// rays, plus the ray).
+vec3 sample_emissive_resampled(vec3 x, vec3 n, vec2 xi, float pick, float p_choose, int first, int count, float texel_px, float p_index) {
 	int candidates = f.probes.y;
 	vec3 xv = (f.world_to_view * vec4(x, 1.0)).xyz;
 	float total = 0.0;
@@ -1515,7 +1637,7 @@ vec3 sample_emissive_resampled(vec3 x, vec3 n, vec2 xi, float pick, float p_choo
 		int i;
 		vec3 l;
 		float dist;
-		vec3 e = emissive_candidate(x, n, fract(xi + float(k) * r2), fract(pick + float(k) / float(candidates)), count, i, l, dist);
+		vec3 e = emissive_candidate(x, n, fract(xi + float(k) * r2), fract(pick + float(k) / float(candidates)), first, count, i, l, dist);
 		// The light falls off over about its distance: nearer than two texels on the surface toward it, it changes too
 		// fast for the texels to show, and is taken as from that far (a strip's glow on the ceiling beside it, far off:
 		// thinner than a texel, it lit the texels the strip's edge happened to cross, blobs along it).
@@ -1603,7 +1725,7 @@ bool visible(vec3 x, vec3 pos) {
 
 )";
 
-const char *SHADERS[13] = {
+const char *SHADERS[14] = {
 	// PASS_TRACE: a few rays per texel from the surface, cosine-weighted about its normal, marched against the depth
 	// buffer; a hit takes the light that point had on last frame's image. Stores the hits' light / rays (so,
 	// premultiplied) and the fraction of rays that hit: misses are left to Godot's own ambient light.
@@ -1951,8 +2073,9 @@ void main() {
 	}
 	// The emissives, sampled directly: one, a point on its surface, a shadow ray, per emissive ray (PXTGI3D
 	// emissive_rays). Their light is what the texel's rays would have gathered from them by chance (they no longer count
-	// their glow), in the GI buffer's units (the mean of the light arriving, cosine weighted: irradiance / pi).
-	if (emissives > 0) {
+	// their glow), in the GI buffer's units (the mean of the light arriving, cosine weighted: irradiance / pi). Not those
+	// lit as lights: the resolve adds theirs.
+	if (emissives > f.shadow_lights.w) {
 		const int EMISSIVE_RAYS = clamp(f.probes.z, 1, 16);
 		// Hashed by texel, as the rays are: with a regular pattern, neighboring texels stepped through the frame sequence
 		// together (a slow pulse on what the emissives light).
@@ -1982,7 +2105,7 @@ void main() {
 			float pick = fract(float(hash_u(h ^ 0x165667b1u) & 0xffffu) / 65536.0 + index * 0.6180339887);
 			float choose = float(hash_u(h ^ 0x9e3779b9u) & 0xffffu) / 65536.0 + index * 0.3819660113;
 #ifndef PART_BOUNCE // TEMP DIAG
-			sum += sample_emissive_resampled(xw, nw, xi, pick, fract(choose), emissives, float(f.sizes.x) / float(f.sizes.z), index);
+			sum += sample_emissive_resampled(xw, nw, xi, pick, fract(choose), f.shadow_lights.w, emissives, float(f.sizes.x) / float(f.sizes.z), index);
 #endif
 		}
 		result.rgb += sum / float(EMISSIVE_RAYS);
@@ -2558,6 +2681,7 @@ layout(std430, set = 0, binding = 16) restrict buffer Stats {
 }
 stats;
 layout(set = 0, binding = 12) uniform sampler2DArray probe_atlas;
+layout(set = 0, binding = 13) uniform sampler2DArray shadow_mask; // the traced shadows (f.shadow_lights)
 
 // Traced + probes: the reflection a probe gives world point w along r at this roughness, as Godot's own probe
 // reflection would (the smallest box holding w, box projected if the probe is, the capture's level for the roughness),
@@ -2618,6 +2742,11 @@ void main() {
 	vec4 nr = texelFetch(normal_tex, fp, 0);
 	vec3 n = normalize(nr.xyz * 2.0 - 1.0);
 	float d = -p.z;
+	// The emissives lit as lights: their shadows here, read early (used last).
+	vec4 emissive_shadow = vec4(0.0);
+	for (int i = 0; i < min(f.shadow_lights.w, 4); i++) {
+		emissive_shadow[i] = texelFetch(shadow_mask, ivec3(fp, i), 0).r;
+	}
 
 	// Reflections: the half-size reflection texels on the same surface around this pixel, blurred more the rougher the
 	// surface; alpha is how many of their rays found something, the rest left to Godot's reflection (probes, sky).
@@ -2674,6 +2803,9 @@ void main() {
 	imageStore(reflection_buffer, px, reflection);
 
 	int debug = int(f.misc.w);
+	if (debug == 7 && f.shadow_lights.x > 0) {
+		return; // the shadow passes show the mask
+	}
 	if (debug == 1) {
 		float pd;
 		vec2 pp = prev_pixel(p, pd);
@@ -2732,11 +2864,24 @@ void main() {
 		imageStore(ambient_buffer, px, vec4(vec3(gi.a), 1.0));
 		return;
 	}
+#ifndef PART_BOUNCE // TEMP DIAG
+	// The emissives lit as lights: their exact light here, times their shadow at this pixel.
+	if (max(max(emissive_shadow.x, emissive_shadow.y), max(emissive_shadow.z, emissive_shadow.w)) > 0.0) {
+		vec3 xw = (f.view_to_world * vec4(p + n * (0.001 + 0.0003 * d), 1.0)).xyz;
+		vec3 nw = normalize(mat3(f.view_to_world) * n);
+		for (int i = 0; i < min(f.shadow_lights.w, 4); i++) {
+			if (emissive_shadow[i] > 0.0) {
+				gi.rgb += emissive_light_exact(xw, nw, i) * emissive_shadow[i];
+			}
+		}
+	}
+#endif
 	// rgb is premultiplied by the fraction of rays that hit (alpha), so the surface shader's mix with its own ambient
-	// light gives ambient * (1 - alpha) + rgb; light from the emissive samples alone (no ray hit) keeps a tiny alpha.
+	// light gives ambient * (1 - alpha) + rgb; light from the emissive samples alone (no ray hit) keeps a small alpha,
+	// enough that rgb stays within half floats.
 	float alpha = gi.a;
-	if (alpha < 1e-3 && max(gi.r, max(gi.g, gi.b)) > 0.0) {
-		alpha = 1e-3;
+	if (max(gi.r, max(gi.g, gi.b)) > 0.0) {
+		alpha = max(alpha, max(1e-3, max(gi.r, max(gi.g, gi.b)) * f.misc.z / 30000.0));
 	}
 	vec3 light = alpha > 0.0 ? gi.rgb / alpha : vec3(0.0);
 	if (f.debug_ray.w != 0) {
@@ -3037,7 +3182,7 @@ vec3 emissive_light(vec3 x, vec3 n) {
 	vec3 l;
 	float dist;
 	vec2 xi = vec2(rng(), rng());
-	vec3 e = emissive_candidate(x, n, xi, rng(), count, i, l, dist);
+	vec3 e = emissive_candidate(x, n, xi, rng(), 0, count, i, l, dist);
 	return dist <= 0.0 || emissive_blocked(x, n, l, dist, i) ? vec3(0.0) : e;
 }
 
@@ -3114,6 +3259,9 @@ void main() {
 		sum += path(x, xn);
 	}
 	imageStore(sum_img, px, sum);
+	if (int(f.misc.w) == 7 && f.shadow_lights.x > 0) {
+		return; // the shadow passes show the mask
+	}
 	// As the resolve writes it: the light per ray that hit, and the share that hit.
 	vec4 gi = sum / float(max(pc.ref.x + pc.ref.y, 1));
 	float alpha = gi.a;
@@ -3133,9 +3281,9 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 @COMMON@
 layout(set = 0, binding = 0) uniform sampler2D depth_tex;
 layout(set = 0, binding = 1) uniform sampler2D normal_tex;
-// The lights with a size: 0 lit, > 0 blocked that far away, < 0 no sample (the surface faces away from the point picked:
-// that light reaches it at no angle, shadow or not).
-layout(r16f, set = 0, binding = 2) uniform restrict writeonly image2DArray raw_img;
+// The lights with a size: x 0 lit, or how far away it's blocked; y the sample's weight (0: none, the surface faces away
+// from the point picked: that light reaches it at no angle, shadow or not).
+layout(rg16f, set = 0, binding = 2) uniform restrict writeonly image2DArray raw_img;
 layout(r8, set = 0, binding = 3) uniform restrict writeonly image2DArray mask_img;
 layout(rgba16f, set = 0, binding = 8) uniform restrict writeonly image2D ambient_buffer; // the Shadow Mask debug view's
 layout(push_constant, std430) uniform Params {
@@ -3181,6 +3329,15 @@ float screen_hit(vec3 o, vec3 l, float reach, out vec3 q, out vec3 sp) {
 	return -1.0;
 }
 
+// A pixel's random numbers for light i this frame: its own start, stepped through a low-discrepancy sequence (R3) frame
+// by frame. Not a pattern shared by the pixels around (noise shifted each frame): their points on the light then moved
+// together, and a penumbra's mean over many of them flickered as one.
+vec3 light_xi(ivec2 px, int i) {
+	uint h = hash_u((uint(px.x) | (uint(px.y) << 16u)) ^ hash_u(uint(i) + 0x632be5abu));
+	uint g = hash_u(h);
+	return fract(vec3(float(h & 0xffffu), float(h >> 16u), float(g & 0xffffu)) / 65536.0 + f.misc.x * vec3(0.8191725134, 0.6710436067, 0.5497004779));
+}
+
 void main() {
 	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
 	if (any(greaterThanEqual(px, f.sizes.xy))) {
@@ -3222,13 +3379,25 @@ void main() {
 		// Out of its range or cone the light gives nothing there: lit or not makes no difference.
 		bool reached = lp.w <= 0.0 || (dist < lp.w && (ld.w < -1.5 || dot(-to / max(dist, 1e-4), ld.xyz) > ld.w - 0.01));
 		vec3 l = to / max(dist, 1e-4);
-		if (i < soft) {
+		bool emissive = i < f.shadow_lights.w;
+		float weight = 1.0;
+		if (emissive) {
+			// An emissive lit as a light: a point on the faces x sees, picked over their solid angle; weighted by the
+			// cosine at x, so the samples count as its light arrives. The ray stops at its box, as emissive_blocked's does.
+			vec3 dir;
+			float d;
+			emissive_point(x, xn, light_xi(px, i).xy, i, dir, d);
+			reached = d > 0.0;
+			if (reached) {
+				l = dir;
+				dist = d;
+				weight = dot(xn, dir);
+			}
+		} else if (i < soft) {
 			// A point on the light: a different one each frame, and from the pixels around; picked again (a few times)
 			// where it's below the surface's horizon, as that part of the light doesn't reach it.
 			mat2x3 disk = across(l) * f.shadow_light_size[i >> 2][i & 3]; // a sun's 1 m away, along to
-			// The second number from the noise across the other way: shifted along, it'd be a function of the first,
-			// all the pixels around picking points on one line across the light.
-			vec2 xi = vec2(fract(ign(vec2(px) + vec2(31.0, 7.0) * float(i)) + f.misc.x * 0.7548776662), fract(ign(vec2(px.yx) + vec2(17.0, 47.0) + vec2(29.0, 13.0) * float(i)) + f.misc.x * 0.5698402910));
+			vec2 xi = light_xi(px, i).xy;
 			vec3 picked = to;
 			for (int k = 0; k < 4; k++) {
 				picked = to + disk * (sqrt(xi.x) * vec2(cos(6.2831853 * xi.y), sin(6.2831853 * xi.y)));
@@ -3240,12 +3409,17 @@ void main() {
 			dist = length(picked);
 			l = picked / max(dist, 1e-4);
 		}
-		float reach = lp.w <= 0.0 ? scene_exit(x, l) : dist - 0.01;
+		float reach = emissive ? min(dist - 0.05, emissive_entry(x, l, f.emit_center[i].xyz, f.emit_x[i].xyz, f.emit_y[i].xyz, f.emit_z[i].xyz, 0.05) - 0.01) : (lp.w <= 0.0 ? scene_exit(x, l) : dist - 0.01);
 		float lit = 1.0;
 		float blocker = 0.0;
-		if (reached && dot(xn, l) <= 0.0) {
+		if (emissive && !reached) {
+			// No part of it is above the surface's horizon: no sample.
+			weight = 0.0;
+		} else if (emissive && reach <= 0.0) {
+			// Up against its box.
+		} else if (reached && dot(xn, l) <= 0.0) {
 			lit = 0.0;
-			blocker = -1.0;
+			weight = 0.0;
 		} else if (reached) {
 			// The walk to the light, then, where the depth buffer shows something in the way, one from there to what it
 			// shows (on the pixel's centre: the outline of a shape partly covering it): a shape on the way is what's seen,
@@ -3283,7 +3457,7 @@ void main() {
 			}
 		}
 		if (i < soft) {
-			imageStore(raw_img, ivec3(px, i), vec4(blocker));
+			imageStore(raw_img, ivec3(px, i), vec4(blocker, weight, 0.0, 0.0));
 		} else {
 			imageStore(mask_img, ivec3(px, i), vec4(lit));
 		}
@@ -3305,6 +3479,10 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(set = 0, binding = 0) uniform sampler2D depth_tex;
 layout(set = 0, binding = 1) uniform sampler2D normal_tex;
 layout(set = 0, binding = 2) uniform sampler2DArray raw_tex; // PASS_SHADOW's samples
+// and their weights summed over 7x7 pixels (PASS_SHADOW_PREFILTER): the lit ones', all, times the blocker's distance,
+// squared
+layout(set = 0, binding = 7) uniform sampler2DArray sums_tex;
+layout(set = 0, binding = 10) uniform usampler2D guide_tex; // the pixels' depth and normal (pack_guide)
 layout(r8, set = 0, binding = 3) uniform restrict image2DArray mask_img;
 // Last frame's shadow and the linear depth it was for; the reference's: its lit samples and its samples.
 layout(set = 0, binding = 4) uniform sampler2DArray prev_history;
@@ -3319,17 +3497,8 @@ layout(push_constant, std430) uniform Params {
 }
 pc;
 
-const int SEARCH = 8;
-const int TAPS = 32;
-
-float lit_sample(float raw) {
-	return raw == 0.0 ? 1.0 : 0.0;
-}
-
-// How much a sample counts: none where it isn't one (raw < 0).
-float sample_weight(float raw) {
-	return raw < 0.0 ? 0.0 : 1.0;
-}
+const int SEARCH = 4;
+const int TAPS = 16;
 
 // The width of the penumbra a blocker t away casts across the light: a sun's (size: the tangent of its half angle), or
 // a light's of radius size, to_light away.
@@ -3373,7 +3542,7 @@ void main() {
 	for (int s = 0; s < soft; s++) {
 		vec4 lp = f.shadow_light_pos[s];
 		float size = f.shadow_light_size[s >> 2][s & 3];
-		float own = texelFetch(raw_tex, ivec3(px, s), 0).r;
+		vec2 own = texelFetch(raw_tex, ivec3(px, s), 0).rg;
 		bool kept = (pc.history.x & (1 << s)) != 0;
 		bool sun = lp.w <= 0.0;
 		vec3 lc = lp.xyz;
@@ -3394,7 +3563,7 @@ void main() {
 			// The reference: this pixel's own samples summed over the frames, nothing borrowed from around.
 			vec2 sum = kept && pc.history.z > 0 ? texelFetch(prev_history, ivec3(px, s), 0).rg : vec2(0.0);
 			if (pc.out_size.z != 0 || pc.history.z == 0 || !kept) {
-				sum += vec2(lit_sample(own), 1.0) * sample_weight(own);
+				sum += vec2(own.x == 0.0 ? 1.0 : 0.0, 1.0) * own.y;
 			}
 			result = sum.y > 0.0 ? sum.x / sum.y : 1.0;
 			stored = sum;
@@ -3405,20 +3574,21 @@ void main() {
 				vec2 tc = pp - 0.5;
 				ivec2 base = ivec2(floor(tc));
 				vec2 fr = tc - vec2(base);
+				// All four read before any is tested: one wait rather than four (likewise below).
+				vec2 h[4];
+				for (int k = 0; k < 4; k++) {
+					h[k] = texelFetch(prev_history, ivec3(clamp(base + ivec2(k & 1, k >> 1), ivec2(0), f.sizes.xy - 1), s), 0).rg;
+				}
 				float held = 0.0;
 				float taken = 0.0;
 				for (int k = 0; k < 4; k++) {
 					ivec2 o = ivec2(k & 1, k >> 1);
 					ivec2 t = base + o;
-					if (any(lessThan(t, ivec2(0))) || any(greaterThanEqual(t, f.sizes.xy))) {
-						continue;
-					}
-					vec2 h = texelFetch(prev_history, ivec3(t, s), 0).rg;
-					if (abs(h.y - expected) >= 0.05 * expected) {
+					if (any(lessThan(t, ivec2(0))) || any(greaterThanEqual(t, f.sizes.xy)) || abs(h[k].y - expected) >= 0.05 * expected) {
 						continue;
 					}
 					float w = (o.x == 1 ? fr.x : 1.0 - fr.x) * (o.y == 1 ? fr.y : 1.0 - fr.y);
-					held += h.x * w;
+					held += h[k].x * w;
 					taken += w;
 				}
 				was = taken > 0.05 ? held / taken : -1.0;
@@ -3431,63 +3601,73 @@ void main() {
 			vec3 along_v = mat3(f.world_to_view) * along;
 			vec3 side_v = mat3(f.world_to_view) * cross(nw, along);
 			// The blockers around: their mean distance makes the penumbra's width. Searched as far as one halfway to
-			// the light (a sun's: 10 m away) casts it, closer in denser.
+			// the light (a sun's: 10 m away) casts it, closer in denser. Each tap takes the 7x7 pixels around it.
 			float radius = clamp(0.5 * penumbra_width(sun ? 10.0 : 0.5 * to_light, size, sun, to_light), 2.0 * pixel, 24.0 * pixel);
-			float t_sum = max(own, 0.0);
-			float found = own > 0.0 ? 1.0 : 0.0;
-			float lit = own == 0.0 ? 1.0 : 0.0;
+			vec4 here = texelFetch(sums_tex, ivec3(px, s), 0);
+			vec4 seen[SEARCH];
+			bool seen_on[SEARCH];
 			for (int k = 0; k < SEARCH; k++) {
 				float a = spin + float(k) * 2.3999632;
 				vec2 qp = pixel_from_view(p + (along_v * (stretch * cos(a)) + side_v * sin(a)) * radius * (float(k) + 0.5) / float(SEARCH), f.proj_info);
-				if (!on_screen(qp)) {
-					continue;
-				}
-				float r = texelFetch(raw_tex, ivec3(ivec2(qp), s), 0).r;
-				if (r > 0.0) {
-					t_sum += r;
-					found += 1.0;
-				}
-				lit += r == 0.0 ? 1.0 : 0.0;
+				seen_on[k] = on_screen(qp);
+				seen[k] = texelFetch(sums_tex, ivec3(clamp(ivec2(qp), ivec2(0), f.sizes.xy - 1), s), 0);
 			}
-			float sum = lit_sample(own) * sample_weight(own);
-			float weight = sample_weight(own);
-			float weight2 = weight;
+			float t_sum = here.z;
+			float found = here.y - here.x; // blocked
+			float lit = here.x;
+			for (int k = 0; k < SEARCH; k++) {
+				if (seen_on[k]) {
+					t_sum += seen[k].z;
+					found += seen[k].y - seen[k].x;
+					lit += seen[k].x;
+				}
+			}
+			float sum = here.x;
+			float weight = here.y;
+			float weight2 = here.w;
+			float taps = 1.0;
+			float area = 49.0; // the pixels the taps cover between them
 			// Lit all around, or blocked all around, as it was last frame: no penumbra here to average.
-			bool settled = (found == 0.0 && lit > 0.0 && (was < 0.0 || was > 0.999)) || (lit == 0.0 && found > 0.0 && was < 0.001);
+			bool settled = (found <= 0.0 && lit > 0.0 && (was < 0.0 || was > 0.999)) || (lit <= 0.0 && found > 0.0 && was < 0.001);
 			if (settled) {
 				sum = found == 0.0 ? 1.0 : 0.0;
 				weight = 1.0;
-				weight2 = 1.0 / (found + lit);
 			} else {
-				// Averaged over an eighth of the penumbra's width: wider rounds off its sharp inner edge, and with the
-				// taps on different pixels already, isn't less noisy. At least two pixels each way, stretched or not:
-				// closer, the taps share them.
+				// Averaged over an eighth of the penumbra's width: wider rounds off its sharp inner edge. At least two
+				// pixels each way, stretched or not: closer, the taps share them.
 				radius = min(found > 0.0 ? 0.125 * penumbra_width(t_sum / found, size, sun, to_light) : 0.0, 32.0 * pixel);
 				vec3 reach_along = along_v * max(radius * stretch, 2.0 * pixel);
 				vec3 reach_side = side_v * max(radius, 2.0 * pixel);
-				for (int k = 0; k < TAPS; k++) {
-					float a = spin + float(k) * 2.3999632;
-					float u = sqrt((float(k) + 0.5) / float(TAPS));
-					vec2 qp = pixel_from_view(p + (reach_along * cos(a) + reach_side * sin(a)) * u, f.proj_info);
-					if (!on_screen(qp)) {
-						continue;
+				area = 3.14159265 * (max(radius * stretch, 2.0 * pixel) / pixel + 3.5) * (max(radius, 2.0 * pixel) / pixel + 3.5);
+				// About as many taps as their 7x7 pixels fit side by side in the area, this pixel's among them: more would
+				// share them.
+				int tap_count = clamp(int(area / 49.0) - 1, 0, TAPS);
+				for (int k0 = 0; k0 < tap_count; k0 += 4) {
+					ivec2 qi[4];
+					bool tap_on[4];
+					uint g[4];
+					vec4 q[4];
+					for (int j = 0; j < 4; j++) {
+						int k = k0 + j;
+						float a = spin + float(k) * 2.3999632;
+						float u = sqrt((float(k) + 0.5) / float(tap_count));
+						vec2 qp = pixel_from_view(p + (reach_along * cos(a) + reach_side * sin(a)) * u, f.proj_info);
+						tap_on[j] = k < tap_count && on_screen(qp);
+						qi[j] = clamp(ivec2(qp), ivec2(0), f.sizes.xy - 1);
+						g[j] = texelFetch(guide_tex, qi[j], 0).r;
+						q[j] = texelFetch(sums_tex, ivec3(qi[j], s), 0);
 					}
-					ivec2 qi = ivec2(qp);
-					float qd = texelFetch(depth_tex, qi, 0).r;
-					if (qd <= 0.0) {
-						continue;
+					for (int j = 0; j < 4; j++) {
+						float qz = unpackHalf2x16(g[j]).x;
+						vec3 qs = view_from_linear(vec2(qi[j]), qz, f.proj_info);
+						// On this surface: near its plane (a curved one leaves it a little further out), facing the same way.
+						if (tap_on[j] && qz > 0.0 && abs(dot(n, qs - p)) <= 0.003 * -p.z + 0.05 * length(qs - p) && dot(guide_normal(g[j]), n) >= 0.8) {
+							sum += q[j].x;
+							weight += q[j].y;
+							weight2 += q[j].w;
+							taps += 1.0;
+						}
 					}
-					vec3 qs = view_from_pixel(vec2(qi), qd, f.proj_info, f.clip.x, f.clip.y);
-					vec3 qn = normalize(texelFetch(normal_tex, qi, 0).xyz * 2.0 - 1.0);
-					// On this surface: near its plane (a curved one leaves it a little further out), facing the same way.
-					if (abs(dot(n, qs - p)) > 0.003 * -p.z + 0.05 * length(qs - p) || dot(qn, n) < 0.8) {
-						continue;
-					}
-					float r = texelFetch(raw_tex, ivec3(qi, s), 0).r;
-					float w = sample_weight(r);
-					sum += lit_sample(r) * w;
-					weight += w;
-					weight2 += w * w;
 				}
 			}
 			if (weight <= 0.0) {
@@ -3499,10 +3679,11 @@ void main() {
 				if (was >= 0.0) {
 					// Within what this frame's samples allow (all but certainly: a tighter bound pulls the history toward
 					// their noise; all lit by chance still allows a little shadow): a shadow that moved off leaves no
-					// trail where they're all lit.
-					float samples = weight * weight / weight2;
+					// trail where they're all lit. The taps' 7x7 pixels overlap where they're close together. That bound
+					// lets it keep twice the GI's frames without lagging further behind a moving shadow.
+					float samples = settled ? max(found + lit, 1.0) : weight * weight / max(weight2, 1e-6) * min(1.0, area / (49.0 * taps));
 					float spread = 3.0 * sqrt((now * (1.0 - now) + 1.0 / samples) / samples);
-					result = mix(clamp(was, now - spread, now + spread), now, 1.0 / float(max(pc.history.w, 1)));
+					result = mix(clamp(was, now - spread, now + spread), now, 1.0 / float(max(2 * pc.history.w, 1)));
 				}
 			}
 			stored = vec2(result, -p.z);
@@ -3575,9 +3756,166 @@ void main() {
 	imageStore(slow_img, px, clamp(imageLoad(slow_img, px), m1 - spread, m1 + spread));
 }
 )",
+	// PASS_SHADOW_PREFILTER: the soft lights' samples summed over the 7x7 pixels around each that lie on its surface, so
+	// a tap of PASS_SHADOW_FILTER takes 49 samples rather than one: along each row, as far as its pixels join on from
+	// the row's centre, then down the rows that join on from this pixel's. Also packs the pixels' depth and normal for
+	// those taps: one read rather than two.
+	R"(
+#[compute]
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+@COMMON@
+layout(set = 0, binding = 0) uniform sampler2D depth_tex;
+layout(set = 0, binding = 1) uniform sampler2D normal_tex;
+layout(set = 0, binding = 2) uniform sampler2DArray raw_tex; // PASS_SHADOW's samples
+// The samples' weights summed: x the lit ones', y all, z times the blocker's distance, w squared
+layout(rgba16f, set = 0, binding = 3) uniform restrict writeonly image2DArray sums_img;
+layout(r32ui, set = 0, binding = 4) uniform restrict writeonly uimage2D guide_img; // for the filter's taps
+
+const int G = 16; // the group's side (wider shares more of the 3 pixels around)
+const int SIDE = G + 6; // its pixels and 3 around
+const int LOADS = (SIDE * SIDE + G * G - 1) / (G * G); // the pixels each thread reads
+
+shared float s_z[SIDE][SIDE]; // linear depth (0: no lit surface: the sky, unlit)
+shared uint s_n[SIDE][SIDE]; // view-space normal, 10 bits an axis
+shared uint s_raw[SIDE][SIDE]; // this light's sample (half floats)
+shared vec4 s_row[SIDE][G]; // and summed along the row
+// Bit k: pixels k and k + 1 lie on one surface; along the rows, then down the G middle columns.
+shared uint s_joined[SIDE + G];
+
+uint pack_unit(vec3 n) {
+	uvec3 q = uvec3(round(clamp(n * 0.5 + 0.5, 0.0, 1.0) * 1023.0));
+	return q.x | (q.y << 10u) | (q.z << 20u);
+}
+
+vec3 unpack_unit(uint v) {
+	return vec3(uvec3(v, v >> 10u, v >> 20u) & 1023u) / 511.5 - 1.0;
+}
+
+// Whether the pixel at l + step lies on the surface at l (as the filter's taps must): near its plane, facing the same way.
+bool joined(ivec2 l, ivec2 step) {
+	ivec2 o = l + step;
+	float z = s_z[l.y][l.x];
+	float zo = s_z[o.y][o.x];
+	if (z <= 0.0 || zo <= 0.0) {
+		return false;
+	}
+	vec3 n = unpack_unit(s_n[l.y][l.x]);
+	vec2 at = vec2(ivec2(gl_WorkGroupID.xy) * G - 3 + l);
+	vec3 d = view_from_linear(at + vec2(step), zo, f.proj_info) - view_from_linear(at, z, f.proj_info);
+	return abs(dot(n, d)) <= 0.003 * z + 0.05 * (abs(f.proj_info.x) * z + abs(zo - z)) && dot(unpack_unit(s_n[o.y][o.x]), n) >= 0.8;
+}
+
+// The 7 pixels around c that the joined ones through it reach (no further than 3 each way): a bit each.
+uint run(uint joins, int c) {
+	int up = min(findLSB(~(joins >> uint(c))), 3);
+	int down = min(c - 1 - findMSB(~joins & ((1u << uint(c)) - 1u)), 3);
+	return ((1u << uint(up + down + 1)) - 1u) << uint(3 - down);
+}
+
+void main() {
+	ivec2 base = ivec2(gl_WorkGroupID.xy) * G - 3;
+	int li = int(gl_LocalInvocationIndex);
+	if (li < SIDE + G) {
+		s_joined[li] = 0u;
+	}
+	// The pixels, LOADS a thread: all read at once (the first light's samples too), then stored.
+	int soft = f.shadow_lights.y;
+	ivec2 at[LOADS];
+	float d[LOADS];
+	vec4 nr[LOADS];
+	vec2 r[LOADS];
+	for (int e = 0; e < LOADS; e++) {
+		int k = min(li + G * G * e, SIDE * SIDE - 1);
+		at[e] = clamp(base + ivec2(k % SIDE, k / SIDE), ivec2(0), f.sizes.xy - 1);
+		d[e] = texelFetch(depth_tex, at[e], 0).r;
+		nr[e] = texelFetch(normal_tex, at[e], 0);
+		r[e] = soft > 0 ? texelFetch(raw_tex, ivec3(at[e], 0), 0).rg : vec2(0.0);
+	}
+	for (int e = 0; e < LOADS; e++) {
+		int k = li + G * G * e;
+		if (k >= SIDE * SIDE) {
+			break;
+		}
+		ivec2 l = ivec2(k % SIDE, k / SIDE);
+		float z = 0.0;
+		vec3 nrm = vec3(0.0, 0.0, 1.0);
+		if (base + l == at[e] && d[e] > 0.0 && !unlit_pixel(nr[e].w)) {
+			z = linear_depth(d[e], f.clip.x, f.clip.y);
+			nrm = normalize(nr[e].xyz * 2.0 - 1.0);
+		}
+		s_z[l.y][l.x] = z;
+		s_n[l.y][l.x] = pack_unit(nrm);
+	}
+	barrier();
+	for (int k = li; k < (SIDE - 1) * (SIDE + G); k += G * G) {
+		bool row = k < (SIDE - 1) * SIDE;
+		int m = row ? k : k - (SIDE - 1) * SIDE;
+		int along = row ? m % (SIDE - 1) : m / G;
+		int line = row ? m / (SIDE - 1) : m % G;
+		if (joined(row ? ivec2(along, line) : ivec2(line + 3, along), row ? ivec2(1, 0) : ivec2(0, 1))) {
+			atomicOr(s_joined[row ? line : SIDE + line], 1u << uint(along));
+		}
+	}
+	barrier();
+	// The rows: two entries a thread (G across, SIDE down).
+	uint row_same[2];
+	for (int e = 0; e < 2; e++) {
+		int k = li + G * G * e;
+		row_same[e] = k < SIDE * G ? run(s_joined[k / G], k % G + 3) : 0u;
+	}
+	ivec2 lp = ivec2(gl_LocalInvocationID.xy) + 3;
+	uint col_same = run(s_joined[SIDE + lp.x - 3], lp.y);
+	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+	if (all(lessThan(px, f.sizes.xy))) {
+		imageStore(guide_img, px, uvec4(pack_guide(s_z[lp.y][lp.x], unpack_unit(s_n[lp.y][lp.x]))));
+	}
+	for (int s = 0; s < soft; s++) {
+		barrier();
+		for (int e = 0; e < LOADS; e++) {
+			int k = li + G * G * e;
+			if (k < SIDE * SIDE) {
+				s_raw[k / SIDE][k % SIDE] = packHalf2x16(r[e]);
+			}
+		}
+		barrier();
+		// The next light's, read while this one's are summed.
+		if (s + 1 < soft) {
+			for (int e = 0; e < LOADS; e++) {
+				r[e] = texelFetch(raw_tex, ivec3(at[e], s + 1), 0).rg;
+			}
+		}
+		for (int e = 0; e < 2; e++) {
+			int k = li + G * G * e;
+			if (k >= SIDE * G) {
+				continue;
+			}
+			ivec2 l = ivec2(k % G + 3, k / G);
+			vec4 sum = vec4(0.0);
+			for (int j = 0; j < 7; j++) {
+				if ((row_same[e] & (1u << uint(j))) != 0u) {
+					vec2 q = unpackHalf2x16(s_raw[l.y][l.x + j - 3]);
+					sum += q.y * vec4(q.x == 0.0 ? 1.0 : 0.0, 1.0, q.x, q.y);
+				}
+			}
+			s_row[l.y][k % G] = sum;
+		}
+		barrier();
+		vec4 sum = vec4(0.0);
+		for (int j = 0; j < 7; j++) {
+			if ((col_same & (1u << uint(j))) != 0u) {
+				sum += s_row[lp.y + j - 3][lp.x - 3];
+			}
+		}
+		if (all(lessThan(px, f.sizes.xy))) {
+			imageStore(sums_img, ivec3(px, s), sum);
+		}
+	}
+}
+)",
 };
 
-const char *PASS_NAMES[13] = { "trace", "temporal", "atrous", "reflect", "reflect temporal", "cache", "resolve", "reflect filter", "restir spatial", "reference", "shadow", "shadow filter", "history clamp" };
+const char *PASS_NAMES[14] = { "trace", "temporal", "atrous", "reflect", "reflect temporal", "cache", "resolve", "reflect filter", "restir spatial", "reference", "shadow", "shadow filter", "history clamp", "shadow prefilter" };
 
 struct FrameData {
 	float view_to_world[16];
@@ -3862,7 +4200,7 @@ void PhysXGIView::free_data() {
 	if (rd == nullptr) {
 		return;
 	}
-	for (RID *r : { &trace, &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &reservoir[0][0], &reservoir[0][1], &reservoir[1][0], &reservoir[1][1], &reservoir[2][0], &reservoir[2][1], &trace_rays, &accum_info[0], &accum_info[1], &slow[0], &slow[1], &filtered[0], &filtered[1], &guide, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &shadow_raw, &shadow_history[0], &shadow_history[1] }) {
+	for (RID *r : { &trace, &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &reservoir[0][0], &reservoir[0][1], &reservoir[1][0], &reservoir[1][1], &reservoir[2][0], &reservoir[2][1], &trace_rays, &accum_info[0], &accum_info[1], &slow[0], &slow[1], &filtered[0], &filtered[1], &guide, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &shadow_raw, &shadow_sums, &shadow_guide, &shadow_history[0], &shadow_history[1] }) {
 		if (r->is_valid()) {
 			rd->free_rid(*r);
 			*r = RID();
@@ -4283,11 +4621,26 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		data.omni_color[i][2] = s.omni_color[i].b * exposure;
 		data.omni_color[i][3] = s.omni_attenuation[i];
 	}
-	// Traced shadows: the lights this view draws whose shadows PXTGI traces, the suns first, then the nearest. Each gets a
-	// layer of the mask here, before Godot fills its light buffers for the view (one left over is drawn unshadowed).
+	// Traced shadows: the emissives lit as lights (the brightest, first in their order), then the lights this view draws
+	// whose shadows PXTGI traces, the suns first, then the nearest. Each gets a layer of the mask here, before Godot fills
+	// its light buffers for the view (one left over is drawn unshadowed).
+	const int emissive_lights = MIN(MIN(s.emissive_lights, s.emissive_count), Snapshot::MAX_EMISSIVE_LIGHTS);
 	int shadow_count = 0;
 	int soft_count = 0;
-	LocalVector<RID> soft_lights; // the soft layers' lights, in order
+	LocalVector<uint64_t> soft_lights; // what each soft layer is for, in order: a light's RID, or an emissive's id (top bit set)
+	for (int i = 0; i < emissive_lights; i++) {
+		const Vector3 c = s.emissive_center[i];
+		data.shadow_light_pos[i][0] = c.x;
+		data.shadow_light_pos[i][1] = c.y;
+		data.shadow_light_pos[i][2] = c.z;
+		data.shadow_light_pos[i][3] = 1e9f;
+		data.shadow_light_dir[i][3] = -2.0f;
+		// Its size, for the penumbrae: the sphere around its box.
+		data.shadow_light_size[i / 4][i % 4] = Vector3(s.emissive_axis[i][0].length(), s.emissive_axis[i][1].length(), s.emissive_axis[i][2].length()).length();
+		soft_lights.push_back((uint64_t(1) << 63) | s.emissive_id[i]);
+	}
+	shadow_count = emissive_lights;
+	soft_count = emissive_lights;
 	{
 		RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
 		const RenderDataRD *render_data = Object::cast_to<RenderDataRD>(p_render_data);
@@ -4315,15 +4668,17 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			return light_storage->light_get_type(base) == RSE::LIGHT_DIRECTIONAL ? Math::tan(Math::deg_to_rad(MIN(size, 90.0f)) * 0.5f) : size;
 		};
 		LocalVector<RID> traced;
+		int soft_traced = 0;
 		for (const Pair<float, RID> &l : lights) {
-			if (traced.size() == MAX_TRACED_SHADOWS) {
+			if ((int)traced.size() + emissive_lights == MAX_TRACED_SHADOWS) {
 				light_storage->light_set_traced_shadow_layer(light_storage->light_instance_get_base_light(l.second), -1);
 			} else if (light_size(l.second) > 0.0f) {
-				traced.insert(soft_count++, l.second);
+				traced.insert(soft_traced++, l.second);
 			} else {
 				traced.push_back(l.second);
 			}
 		}
+		soft_count += soft_traced;
 		for (const RID &instance : traced) {
 			const RID base = light_storage->light_instance_get_base_light(instance);
 			const Transform3D xf = light_storage->light_instance_get_base_transform(instance);
@@ -4333,7 +4688,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			float *dir = data.shadow_light_dir[shadow_count];
 			data.shadow_light_size[shadow_count / 4][shadow_count % 4] = light_size(instance);
 			if (shadow_count < soft_count) {
-				soft_lights.push_back(base);
+				soft_lights.push_back(base.get_id());
 			}
 			if (type == RSE::LIGHT_DIRECTIONAL) {
 				pos[0] = back.x;
@@ -4356,6 +4711,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		data.shadow_lights[0] = shadow_count;
 		data.shadow_lights[1] = soft_count;
 		data.shadow_lights[2] = s.contact_shadows ? 1 : 0;
+		data.shadow_lights[3] = emissive_lights;
 	}
 	rd->buffer_update(data_buffer, 0, sizeof(data), &data);
 
@@ -4463,10 +4819,9 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		}
 	}
 
-	int32_t out[4] = { out_size.x, out_size.y, v.reflect_size.x, v.reflect_size.y };
-	_dispatch(rd, PASS_RESOLVE, { sampled(0, nearest_sampler, light_in), sampled(1, nearest_sampler, v.accum_depth[v.current]), sampled(2, nearest_sampler, depth), sampled(3, nearest_sampler, normal), sampled(6, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, ambient), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, reflection), sampled(7, nearest_sampler, reflections), sampled(8, nearest_sampler, v.reflect_depth[v.current]), sampled(12, mip_sampler, probe_atlas), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, v.unlit[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer) }, out_size, out, sizeof(out));
 	int32_t shadow_reference_frames = -1; // the frames the reference summed before this one (-1: off)
 	bool shadow_reference_adds = false;
+	int32_t reference_add = 0; // paths the reference adds this frame
 	if (s.reference) {
 		// Summed while the view, the shapes and the lights stay as they are; started over when any changes.
 		uint32_t key = hash_murmur3_one_64(s.primitives_version);
@@ -4488,7 +4843,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		for (int i = 0; i < s.emissive_count; i++) {
 			key = hash_murmur3_one_float(s.emissive_color[i].get_luminance() + s.emissive_center[i].x + s.emissive_center[i].y * 3.1f, key);
 		}
-		key = hash_murmur3_one_32(s.contact_shadows ? 1 : 0, key); // the traced shadows' sums
+		key = hash_murmur3_one_32((s.contact_shadows ? 1 : 0) | (s.emissive_lights << 1), key); // the traced shadows' sums
 		if (v.reference_sum.is_null() || v.reference_size != out_size) {
 			if (v.reference_sum.is_valid()) {
 				rd->free_rid(v.reference_sum);
@@ -4506,25 +4861,13 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			v.reference_key = key;
 			v.reference_samples = 0;
 		}
-		const int32_t add = v.reference_samples < REFERENCE_PATHS ? 8 : 0;
+		reference_add = v.reference_samples < REFERENCE_PATHS ? 8 : 0;
 		shadow_reference_frames = v.reference_samples / 8;
-		shadow_reference_adds = add > 0;
-		const int32_t ref[4] = { (int32_t)v.reference_samples, add, out_size.x, out_size.y };
-		_dispatch(rd, PASS_REFERENCE, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, ambient), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, v.reference_sum), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map) }, out_size, ref, sizeof(ref));
-		v.reference_samples += add;
-		if (add > 0) {
-			unsettle(2); // the editor keeps drawing until the sum is done
-		}
-	}
-	if (s.debug_view == 3) {
-		const Vector<uint8_t> bytes = rd->buffer_get_data(stats_buffer);
-		if (bytes.size() >= STAT_COUNT * (int)sizeof(uint32_t)) {
-			MutexLock lock(mutex);
-			memcpy(debug_stats, bytes.ptr(), STAT_COUNT * sizeof(uint32_t));
-			debug_stat_serial++;
-		}
+		shadow_reference_adds = reference_add > 0;
 	}
 
+	// The traced shadows before the resolve, which lights the emissives lit as lights through their layers.
+	RID shadow_mask = RendererRD::TextureStorage::get_singleton()->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_WHITE);
 	if (shadow_count > 0) {
 		// The mask: a layer per light, kept on the view's buffers for Godot's opaque pass (grown in fours as needed).
 		RD::TextureFormat mask_format;
@@ -4546,10 +4889,11 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			buffers->create_texture_from_format(RB_SCOPE_TRACED_SHADOWS, RB_TRACED_SHADOW_MASK, tf);
 		}
 		const RID mask = buffers->get_texture(RB_SCOPE_TRACED_SHADOWS, RB_TRACED_SHADOW_MASK);
+		shadow_mask = mask;
 		// The soft lights' samples and filtered history: a layer each (at least one, the trace pass binds it).
 		const int soft_layers = MAX(soft_count, 1);
 		if (v.shadow_raw.is_null() || v.shadow_size != size || v.shadow_layers != soft_layers) {
-			for (RID *r : { &v.shadow_raw, &v.shadow_history[0], &v.shadow_history[1] }) {
+			for (RID *r : { &v.shadow_raw, &v.shadow_sums, &v.shadow_guide, &v.shadow_history[0], &v.shadow_history[1] }) {
 				if (r->is_valid()) {
 					rd->free_rid(*r);
 				}
@@ -4560,11 +4904,17 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			tf.height = size.y;
 			tf.array_layers = soft_layers;
 			tf.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
-			tf.format = RD::DATA_FORMAT_R16_SFLOAT;
+			tf.format = RD::DATA_FORMAT_R16G16_SFLOAT;
 			v.shadow_raw = rd->texture_create(tf, RD::TextureView());
+			tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+			v.shadow_sums = rd->texture_create(tf, RD::TextureView());
 			tf.format = RD::DATA_FORMAT_R16G16_SFLOAT;
 			v.shadow_history[0] = rd->texture_create(tf, RD::TextureView());
 			v.shadow_history[1] = rd->texture_create(tf, RD::TextureView());
+			tf.texture_type = RD::TEXTURE_TYPE_2D;
+			tf.array_layers = 1;
+			tf.format = RD::DATA_FORMAT_R32_UINT;
+			v.shadow_guide = rd->texture_create(tf, RD::TextureView());
 			v.shadow_size = size;
 			v.shadow_layers = soft_layers;
 			v.shadow_layer_lights.clear();
@@ -4584,9 +4934,29 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 				}
 			}
 			const int32_t filter[8] = { kept, velocity.is_valid() ? 1 : 0, shadow_reference_frames, s.history_length, out_size.x, out_size.y, shadow_reference_adds ? 1 : 0, 0 };
-			_dispatch(rd, PASS_SHADOW_FILTER, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, nearest_sampler, v.shadow_raw), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, mask), sampled(4, nearest_sampler, v.shadow_history[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.shadow_history[v.current]), sampled(6, nearest_sampler, velocity.is_valid() ? velocity : depth), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, ambient) }, size, filter, sizeof(filter));
+			_dispatch(rd, PASS_SHADOW_PREFILTER, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, nearest_sampler, v.shadow_raw), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.shadow_sums), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.shadow_guide) }, (size + Size2i(1, 1)) / 2, nullptr, 0); // 16x16 groups
+			_dispatch(rd, PASS_SHADOW_FILTER, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, nearest_sampler, v.shadow_raw), sampled(7, nearest_sampler, v.shadow_sums), sampled(10, nearest_sampler, v.shadow_guide), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, mask), sampled(4, nearest_sampler, v.shadow_history[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.shadow_history[v.current]), sampled(6, nearest_sampler, velocity.is_valid() ? velocity : depth), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, ambient) }, size, filter, sizeof(filter));
 		}
 		v.shadow_layer_lights = soft_lights;
+	}
+
+	int32_t out[4] = { out_size.x, out_size.y, v.reflect_size.x, v.reflect_size.y };
+	_dispatch(rd, PASS_RESOLVE, { sampled(0, nearest_sampler, light_in), sampled(1, nearest_sampler, v.accum_depth[v.current]), sampled(2, nearest_sampler, depth), sampled(3, nearest_sampler, normal), sampled(6, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, ambient), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, reflection), sampled(7, nearest_sampler, reflections), sampled(8, nearest_sampler, v.reflect_depth[v.current]), sampled(12, mip_sampler, probe_atlas), sampled(13, nearest_sampler, shadow_mask), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, v.unlit[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer) }, out_size, out, sizeof(out));
+	if (s.reference) {
+		const int32_t ref[4] = { (int32_t)v.reference_samples, reference_add, out_size.x, out_size.y };
+		_dispatch(rd, PASS_REFERENCE, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, ambient), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, v.reference_sum), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map) }, out_size, ref, sizeof(ref));
+		v.reference_samples += reference_add;
+		if (reference_add > 0) {
+			unsettle(2); // the editor keeps drawing until the sum is done
+		}
+	}
+	if (s.debug_view == 3) {
+		const Vector<uint8_t> bytes = rd->buffer_get_data(stats_buffer);
+		if (bytes.size() >= STAT_COUNT * (int)sizeof(uint32_t)) {
+			MutexLock lock(mutex);
+			memcpy(debug_stats, bytes.ptr(), STAT_COUNT * sizeof(uint32_t));
+			debug_stat_serial++;
+		}
 	}
 
 	rd->capture_timestamp("PXTGI end");
