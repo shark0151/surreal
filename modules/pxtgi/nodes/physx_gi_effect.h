@@ -59,6 +59,7 @@ public:
 	RID accum_info[2]; // trace size: frames the history holds, its rays' mean inverse hit distance; ping-ponged
 	RID slow[2]; // trace size: the long history (as accum, over more frames), kept near accum; ping-ponged
 	RID filtered[2]; // trace size: the edge-aware filter's passes, ping-ponged
+	RID guide; // trace size: what the spatial filter compares texels by (depth, view-space normal, reach)
 	RID reflect_trace; // half size: this frame's reflection rays (light, found)
 	RID reflect_accum[2]; // half size: accumulated, ping-ponged
 	RID reflect_depth[2];
@@ -77,13 +78,14 @@ public:
 	Size2i reflect_size;
 	Size2i trace_size;
 	Size2i targets_for;
+	int texel_for = 0;
 	int current = 0;
 	bool have_history = false;
 	uint32_t history_serial = 0; // PXTGI3D::reset_history's count when this view last dropped its history
 	Transform3D prev_cam_transform;
 	Projection prev_projection;
 
-	void ensure(RenderingDevice *p_rd, const Size2i &p_frame);
+	void ensure(RenderingDevice *p_rd, const Size2i &p_frame, int p_texel_size);
 	void configure(RenderSceneBuffersRD *p_render_buffers) override {}
 	void free_data() override;
 	~PhysXGIView() { free_data(); }
@@ -149,7 +151,10 @@ public:
 		float world_distance = 30.0f; // how far a GI ray goes against the collision shapes
 		int rays_per_texel = 4;
 		int history_length = 4; // frames the bounce light takes to follow a change (steady, it's averaged over up to 32)
-		int emissive_candidates = 6; // weighed by a texel for its one emissive shadow ray
+		int emissive_candidates = 6; // weighed by a texel for each emissive ray
+		int emissive_rays = 2; // shadow rays a texel sends toward the emissives each frame
+		int texel_size = 4; // pixels across a GI texel
+		float filter_width = 1.0f; // how far the spatial filter reaches, a multiple of its default (0: off)
 		// Emissive shapes sampled directly by every texel (the nearest to the camera): an oriented box each (center and
 		// three half axes, world space) and the light its surface gives off.
 		static constexpr int MAX_EMISSIVES = 64;

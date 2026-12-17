@@ -2079,6 +2079,9 @@ void PXTGI3D::_publish() {
 	s.reference = path_traced_reference;
 	s.contact_shadows = contact_shadows;
 	s.emissive_candidates = emissive_candidates;
+	s.emissive_rays = emissive_rays;
+	s.texel_size = texel_size;
+	s.filter_width = filter_width;
 	s.reflection_mode = reflection_mode;
 	s.reflection_cutoff = reflection_cutoff;
 
@@ -2244,8 +2247,9 @@ void PXTGI3D::_publish() {
 	h = hash_murmur3_one_float(s.intensity, h);
 	h = hash_murmur3_one_float(s.max_distance, h);
 	h = hash_murmur3_one_float(s.world_distance, h);
+	h = hash_murmur3_one_float(s.filter_width, h);
 	h = hash_murmur3_one_32(s.debug | (s.reflection_mode << 4) | (s.multi_bounce ? 256 : 0) | (s.rays_per_texel << 10), h);
-	h = hash_murmur3_one_32(s.history_length | (s.reference ? 1 << 16 : 0), h);
+	h = hash_murmur3_one_32(s.history_length | (s.reference ? 1 << 16 : 0) | (s.texel_size << 20) | (s.emissive_rays << 24), h);
 	h = hash_murmur3_one_float(s.sun_direction.x + s.sun_direction.y * 3.1f + s.sun_direction.z * 7.3f + s.sun_color.get_luminance(), h);
 	for (int i = 0; i < s.spot_count; i++) {
 		h = hash_murmur3_one_float(s.spot_position[i].x + s.spot_direction[i].y * 3.1f + s.spot_direction[i].z * 7.3f + s.spot_color[i].get_luminance(), h);
@@ -2422,6 +2426,12 @@ void PXTGI3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_history_length"), &PXTGI3D::get_history_length);
 	ClassDB::bind_method(D_METHOD("set_emissive_candidates", "candidates"), &PXTGI3D::set_emissive_candidates);
 	ClassDB::bind_method(D_METHOD("get_emissive_candidates"), &PXTGI3D::get_emissive_candidates);
+	ClassDB::bind_method(D_METHOD("set_emissive_rays", "rays"), &PXTGI3D::set_emissive_rays);
+	ClassDB::bind_method(D_METHOD("get_emissive_rays"), &PXTGI3D::get_emissive_rays);
+	ClassDB::bind_method(D_METHOD("set_texel_size", "pixels"), &PXTGI3D::set_texel_size);
+	ClassDB::bind_method(D_METHOD("get_texel_size"), &PXTGI3D::get_texel_size);
+	ClassDB::bind_method(D_METHOD("set_filter_width", "width"), &PXTGI3D::set_filter_width);
+	ClassDB::bind_method(D_METHOD("get_filter_width"), &PXTGI3D::get_filter_width);
 	ClassDB::bind_method(D_METHOD("set_multi_bounce", "enabled"), &PXTGI3D::set_multi_bounce);
 	ClassDB::bind_method(D_METHOD("get_multi_bounce"), &PXTGI3D::get_multi_bounce);
 	ClassDB::bind_method(D_METHOD("set_path_traced_reference", "enabled"), &PXTGI3D::set_path_traced_reference);
@@ -2449,6 +2459,9 @@ void PXTGI3D::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "rays_per_texel", PROPERTY_HINT_RANGE, "1,128,1"), "set_rays_per_texel", "get_rays_per_texel");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "history_length", PROPERTY_HINT_RANGE, "1,128,1"), "set_history_length", "get_history_length");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "emissive_candidates", PROPERTY_HINT_RANGE, "1,16,1"), "set_emissive_candidates", "get_emissive_candidates");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "emissive_rays", PROPERTY_HINT_RANGE, "1,16,1"), "set_emissive_rays", "get_emissive_rays");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "texel_size", PROPERTY_HINT_ENUM, "1 px:1,2 px:2,4 px:4,8 px:8"), "set_texel_size", "get_texel_size");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "filter_width", PROPERTY_HINT_RANGE, "0,8,0.05"), "set_filter_width", "get_filter_width");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "multi_bounce"), "set_multi_bounce", "get_multi_bounce");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "traced_shadows"), "set_traced_shadows", "get_traced_shadows");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "contact_shadows"), "set_contact_shadows", "get_contact_shadows");

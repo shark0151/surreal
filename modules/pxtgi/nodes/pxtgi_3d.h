@@ -86,6 +86,9 @@ class PXTGI3D : public Node3D {
 	int rays_per_texel = 4;
 	int history_length = 4;
 	int emissive_candidates = 6;
+	int emissive_rays = 2;
+	int texel_size = 4;
+	float filter_width = 1.0f;
 	int reflection_mode = 2;
 	float reflection_cutoff = 0.5f;
 	ObjectID attached_world;
@@ -272,6 +275,12 @@ public:
 	int get_history_length() const { return history_length; }
 	void set_emissive_candidates(int p_value) { emissive_candidates = CLAMP(p_value, 1, 16); }
 	int get_emissive_candidates() const { return emissive_candidates; }
+	void set_emissive_rays(int p_value) { emissive_rays = CLAMP(p_value, 1, 16); }
+	int get_emissive_rays() const { return emissive_rays; }
+	void set_texel_size(int p_value) { texel_size = p_value <= 1 ? 1 : (p_value <= 2 ? 2 : (p_value <= 4 ? 4 : 8)); }
+	int get_texel_size() const { return texel_size; }
+	void set_filter_width(float p_value) { filter_width = CLAMP(p_value, 0.0f, 8.0f); }
+	float get_filter_width() const { return filter_width; }
 	void set_multi_bounce(bool p_value) { multi_bounce = p_value; }
 	bool get_multi_bounce() const { return multi_bounce; }
 	void set_path_traced_reference(bool p_value) { path_traced_reference = p_value; }
