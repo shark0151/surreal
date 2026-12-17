@@ -57,6 +57,7 @@ public:
 	RID reservoir[3][2]; // trace size: the bounce hit each texel kept (ReSTIR GI), as the trace pass describes; ping-ponged
 	RID trace_rays; // trace size: this frame's rays' plain mean light (the bounce light's color), mean inverse hit distance
 	RID accum_info[2]; // trace size: frames the history holds, its rays' mean inverse hit distance; ping-ponged
+	RID slow[2]; // trace size: the long history (as accum, over more frames), kept near accum; ping-ponged
 	RID filtered[2]; // trace size: the edge-aware filter's passes, ping-ponged
 	RID reflect_trace; // half size: this frame's reflection rays (light, found)
 	RID reflect_accum[2]; // half size: accumulated, ping-ponged
@@ -147,7 +148,7 @@ public:
 		float max_distance = 8.0f;
 		float world_distance = 30.0f; // how far a GI ray goes against the collision shapes
 		int rays_per_texel = 4;
-		int history_length = 4; // frames the bounce light is averaged over
+		int history_length = 4; // frames the bounce light takes to follow a change (steady, it's averaged over up to 32)
 		int emissive_candidates = 6; // weighed by a texel for its one emissive shadow ray
 		// Emissive shapes sampled directly by every texel (the nearest to the camera): an oriented box each (center and
 		// three half axes, world space) and the light its surface gives off.
@@ -245,6 +246,7 @@ private:
 		PASS_REFERENCE,
 		PASS_SHADOW,
 		PASS_SHADOW_FILTER,
+		PASS_HISTORY_CLAMP,
 		PASS_COUNT,
 	};
 	static constexpr uint32_t REFERENCE_PATHS = 4096; // per pixel, then the reference stops tracing

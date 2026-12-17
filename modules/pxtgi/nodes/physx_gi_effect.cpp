@@ -1595,7 +1595,7 @@ bool visible(vec3 x, vec3 pos) {
 
 )";
 
-const char *SHADERS[12] = {
+const char *SHADERS[13] = {
 	// PASS_TRACE: a few rays per texel from the surface, cosine-weighted about its normal, marched against the depth
 	// buffer; a hit takes the light that point had on last frame's image. Stores the hits' light / rays (so,
 	// premultiplied) and the fraction of rays that hit: misses are left to Godot's own ambient light.
@@ -2002,6 +2002,9 @@ layout(set = 0, binding = 6) uniform sampler2D prev_info;
 layout(set = 0, binding = 10) uniform sampler2D normal_tex;
 layout(set = 0, binding = 11) uniform sampler2D rays_tex; // a: the rays' mean inverse hit distance
 layout(rg32f, set = 0, binding = 7) uniform restrict writeonly image2D info; // x: frames of history, y: mean inverse hit distance
+// The long history: as accum, over up to 32 frames (or history_length, if more); PASS_HISTORY_CLAMP keeps it near accum.
+layout(set = 0, binding = 8) uniform sampler2D prev_slow;
+layout(rgba32f, set = 0, binding = 12) uniform restrict writeonly image2D slow;
 layout(set = 0, binding = 14) uniform sampler2D velocity_tex;
 // The stats view (PXTGI3D debug_view 3, f.debug_ray.w): counters summed over the frame, read back after the resolve.
 layout(std430, set = 0, binding = 16) restrict buffer Stats {
@@ -2022,6 +2025,7 @@ void main() {
 	float depth = texelFetch(depth_tex, fp, 0).r;
 	if (depth <= 0.0) {
 		imageStore(accum, px, vec4(0.0));
+		imageStore(slow, px, vec4(0.0));
 		imageStore(accum_depth, px, vec4(0.0));
 		imageStore(info, px, vec4(0.0));
 		return;
@@ -2040,6 +2044,7 @@ void main() {
 		now.rgb *= most / l;
 	}
 	vec4 result = now;
+	vec4 slow_result = now;
 	float stat_was_a = -1.0; // the history's hit fraction before this frame's blend (-1: none)
 	float frames = 1.0;
 	float inv_dist = texelFetch(rays_tex, px, 0).a;
@@ -2060,6 +2065,7 @@ void main() {
 			ivec2 base = ivec2(floor(tc));
 			vec2 fr = tc - vec2(base);
 			vec4 was_light = vec4(0.0);
+			vec4 was_slow = vec4(0.0);
 			vec2 was_info = vec2(0.0);
 			float taken = 0.0;
 			for (int k = 0; k < 4; k++) {
@@ -2074,19 +2080,23 @@ void main() {
 				}
 				float w = (o.x == 1 ? fr.x : 1.0 - fr.x) * (o.y == 1 ? fr.y : 1.0 - fr.y);
 				was_light += texelFetch(prev_accum, t, 0) * w;
+				was_slow += texelFetch(prev_slow, t, 0) * w;
 				was_info += texelFetch(prev_info, t, 0).rg * w;
 				taken += w;
 			}
 			if (taken > 0.05) {
 				was_light /= taken;
+				was_slow /= taken;
 				was_info /= taken;
-				if (!any(isnan(was_light)) && !any(isnan(was_info))) {
+				if (!any(isnan(was_light)) && !any(isnan(was_slow)) && !any(isnan(was_info))) {
 					// A surface just uncovered takes its first frames at full weight, then settles to the last
-					// history_length frames.
+					// history_length frames (the long history: all of them, up to 32).
 					frames = min(was_info.x + 1.0, float(max(pc.history.y, 32)));
 					float alpha = max(1.0 / frames, 1.0 / float(max(pc.history.y, 1)));
 					stat_was_a = was_light.a;
 					result = mix(was_light, now, alpha);
+					// While the light sources have just changed (a lamp switched), as quick to follow as the short one.
+					slow_result = f.reflect.w > 0.0 ? result : mix(was_slow, now, 1.0 / frames);
 					inv_dist = mix(was_info.y, inv_dist, alpha);
 				}
 			}
@@ -2110,6 +2120,7 @@ void main() {
 		}
 	}
 	imageStore(accum, px, result);
+	imageStore(slow, px, slow_result);
 	imageStore(accum_depth, px, vec4(-p.z, pack_normal(world_n), 0.0, 0.0));
 	imageStore(info, px, vec4(frames, inv_dist, 0.0, 0.0));
 }
@@ -3506,9 +3517,53 @@ void main() {
 	}
 }
 )",
+	// PASS_HISTORY_CLAMP: the long history kept within what the short one shows around the texel (on the same surface: their
+	// mean, give or take twice their spread). While the light holds, the short history's noise keeps that loose and the
+	// long one averages on; when it changes, the short one leaves it behind within its frames and drags the long one along.
+	R"(
+#[compute]
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+@COMMON@
+layout(set = 0, binding = 0) uniform sampler2D fast_tex;
+layout(set = 0, binding = 2) uniform sampler2D accum_depth_tex;
+layout(rgba32f, set = 0, binding = 4) uniform restrict image2D slow_img;
+
+void main() {
+	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(px, f.sizes.zw))) {
+		return;
+	}
+	vec2 zn = texelFetch(accum_depth_tex, px, 0).rg;
+	if (zn.x <= 0.0 || zn.y < 1.0) {
+		return;
+	}
+	vec3 n = unpack_normal(zn.y);
+	vec4 m1 = vec4(0.0);
+	vec4 m2 = vec4(0.0);
+	float count = 0.0;
+	for (int k = 0; k < 9; k++) {
+		ivec2 q = px + ivec2(k % 3 - 1, k / 3 - 1);
+		if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, f.sizes.zw))) {
+			continue;
+		}
+		vec2 zq = texelFetch(accum_depth_tex, q, 0).rg;
+		if (zq.x <= 0.0 || zq.y < 1.0 || abs(zq.x - zn.x) >= 0.05 * zn.x || dot(unpack_normal(zq.y), n) < 0.9) {
+			continue;
+		}
+		vec4 c = texelFetch(fast_tex, q, 0);
+		m1 += c;
+		m2 += c * c;
+		count += 1.0;
+	}
+	m1 /= count;
+	vec4 spread = 2.0 * sqrt(max(m2 / count - m1 * m1, vec4(0.0)));
+	imageStore(slow_img, px, clamp(imageLoad(slow_img, px), m1 - spread, m1 + spread));
+}
+)",
 };
 
-const char *PASS_NAMES[12] = { "trace", "temporal", "atrous", "reflect", "reflect temporal", "cache", "resolve", "reflect filter", "restir spatial", "reference", "shadow", "shadow filter" };
+const char *PASS_NAMES[13] = { "trace", "temporal", "atrous", "reflect", "reflect temporal", "cache", "resolve", "reflect filter", "restir spatial", "reference", "shadow", "shadow filter", "history clamp" };
 
 struct FrameData {
 	float view_to_world[16];
@@ -3793,7 +3848,7 @@ void PhysXGIView::free_data() {
 	if (rd == nullptr) {
 		return;
 	}
-	for (RID *r : { &trace, &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &reservoir[0][0], &reservoir[0][1], &reservoir[1][0], &reservoir[1][1], &reservoir[2][0], &reservoir[2][1], &trace_rays, &accum_info[0], &accum_info[1], &filtered[0], &filtered[1], &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &shadow_raw, &shadow_history[0], &shadow_history[1] }) {
+	for (RID *r : { &trace, &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &reservoir[0][0], &reservoir[0][1], &reservoir[1][0], &reservoir[1][1], &reservoir[2][0], &reservoir[2][1], &trace_rays, &accum_info[0], &accum_info[1], &slow[0], &slow[1], &filtered[0], &filtered[1], &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &shadow_raw, &shadow_history[0], &shadow_history[1] }) {
 		if (r->is_valid()) {
 			rd->free_rid(*r);
 			*r = RID();
@@ -3832,6 +3887,7 @@ void PhysXGIView::ensure(RenderingDevice *p_rd, const Size2i &p_frame) {
 	tf.format = RD::DATA_FORMAT_R32G32B32A32_SFLOAT;
 	for (int i = 0; i < 2; i++) {
 		accum[i] = p_rd->texture_create(tf, RD::TextureView());
+		slow[i] = p_rd->texture_create(tf, RD::TextureView());
 		for (int j = 0; j < 3; j++) {
 			reservoir[j][i] = p_rd->texture_create(tf, RD::TextureView());
 		}
@@ -3866,7 +3922,7 @@ void PhysXGIView::ensure(RenderingDevice *p_rd, const Size2i &p_frame) {
 	}
 	// A new texture's memory isn't cleared on every driver (Vulkan hands back what was there, D3D12 mostly zeros): start
 	// them all black, so nothing a pass reads before it's been written (a neighbor, the other history) is garbage.
-	for (const RID &r : { trace, accum[0], accum[1], accum_depth[0], accum_depth[1], reservoir[0][0], reservoir[0][1], reservoir[1][0], reservoir[1][1], reservoir[2][0], reservoir[2][1], trace_rays, accum_info[0], accum_info[1], filtered[0], filtered[1], reflect_trace, reflect_accum[0], reflect_accum[1], reflect_depth[0], reflect_depth[1], reflect_filtered[0], reflect_filtered[1], unlit[0], unlit[1] }) {
+	for (const RID &r : { trace, accum[0], accum[1], accum_depth[0], accum_depth[1], reservoir[0][0], reservoir[0][1], reservoir[1][0], reservoir[1][1], reservoir[2][0], reservoir[2][1], trace_rays, accum_info[0], accum_info[1], slow[0], slow[1], filtered[0], filtered[1], reflect_trace, reflect_accum[0], reflect_accum[1], reflect_depth[0], reflect_depth[1], reflect_filtered[0], reflect_filtered[1], unlit[0], unlit[1] }) {
 		p_rd->texture_clear(r, Color(0, 0, 0, 0), 0, 1, 0, 1);
 	}
 }
@@ -4360,12 +4416,13 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	}
 
 	const int32_t history[4] = { v.have_history ? 1 : 0, s.history_length, velocity.is_valid() ? 1 : 0, 0 };
-	_dispatch(rd, PASS_TEMPORAL, { sampled(0, nearest_sampler, v.trace), sampled(1, linear_sampler, v.accum[prev]), sampled(2, nearest_sampler, v.accum_depth[prev]), sampled(3, nearest_sampler, depth), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.accum_depth[v.current]), sampled(6, nearest_sampler, v.accum_info[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, v.accum_info[v.current]), sampled(14, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(10, nearest_sampler, normal), sampled(11, nearest_sampler, v.trace_rays), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer) }, v.trace_size, history, sizeof(history));
+	_dispatch(rd, PASS_TEMPORAL, { sampled(0, nearest_sampler, v.trace), sampled(1, linear_sampler, v.accum[prev]), sampled(2, nearest_sampler, v.accum_depth[prev]), sampled(3, nearest_sampler, depth), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.accum_depth[v.current]), sampled(6, nearest_sampler, v.accum_info[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, v.accum_info[v.current]), sampled(8, nearest_sampler, v.slow[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 12, v.slow[v.current]), sampled(14, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(10, nearest_sampler, normal), sampled(11, nearest_sampler, v.trace_rays), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer) }, v.trace_size, history, sizeof(history));
+	_dispatch(rd, PASS_HISTORY_CLAMP, { sampled(0, nearest_sampler, v.accum[v.current]), sampled(2, nearest_sampler, v.accum_depth[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.slow[v.current]) }, v.trace_size, nullptr, 0);
 
 	// The filter passes, the taps 1 to 16 texels apart; each texel stops widening at its reach.
 	static const float reach_factor = OS::get_singleton()->has_environment("PXTGI_REACH") ? OS::get_singleton()->get_environment("PXTGI_REACH").to_float() : 0.25f;
 	static const int filter_passes = OS::get_singleton()->has_environment("PXTGI_NO_FILTER") ? 0 : 5;
-	RID light_in = v.accum[v.current];
+	RID light_in = v.slow[v.current];
 	for (int i = 0; i < filter_passes; i++) {
 		int32_t step[4] = { 1 << i, 0, 0, 0 };
 		memcpy(&step[1], &reach_factor, sizeof(float));

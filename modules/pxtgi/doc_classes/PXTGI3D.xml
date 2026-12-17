@@ -57,7 +57,7 @@
 			More candidates can also brighten what emissives light, in scenes with many small ones: a single heavily weighted sample is limited to keep it from lighting its surroundings for many frames, and weighing leaves fewer samples over that limit. That is more of the light that was there all along, not an error.
 		</member>
 		<member name="history_length" type="int" setter="set_history_length" getter="get_history_length" default="4">
-			How many frames the bounce light is averaged over, from [code]1[/code] to [code]128[/code], moving or not. Longer is smoother but slower to follow a change in the light: a light switched or something moving past leaves a fading trail.
+			How many frames it takes the bounce light to follow a change, from [code]1[/code] to [code]128[/code]: longer is smoother but slower, and a light switched or something moving past leaves a fading trail. Where the light holds steady it is averaged over more frames, up to 32 (or this, if more), as long as that stays within what the last [code]history_length[/code] frames show around it; while a light or emissive changes in color or energy, only over these.
 		</member>
 		<member name="intensity" type="float" setter="set_intensity" getter="get_intensity" default="1.0">
 			How strong the bounce light is: [code]1.0[/code] is physically based; higher brightens it artistically.
