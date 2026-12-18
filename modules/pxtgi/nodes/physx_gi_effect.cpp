@@ -1282,6 +1282,9 @@ bool escapes(vec3 o, vec3 d, float reach) {
 
 // N.L as Godot shades a light of radius p_size p_dist away: widened by how big the light looks from there, so a surface
 // close to a big light is lit as if facing it.
+// Not physically based: a sphere light wholly above the horizon falls off as N.L, like a point light; only one across
+// the horizon reaches further, and by less. The horizon-clipped sphere form factor (Lagarde and de Rousiers, "Moving
+// Frostbite to PBR", 2014) is right, but must replace Godot's wrap (light_compute's A) too, or the two disagree.
 float sized_nl(float p_nl, float p_size, float p_dist) {
 	if (p_size <= 0.0) {
 		return p_nl;
