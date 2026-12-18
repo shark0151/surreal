@@ -1355,6 +1355,30 @@ vec3 direct_light(vec3 x, vec3 n) {
 	return light;
 }
 
+// Whether the sun, an omni or a spot light shines on point x facing n, shadows aside: Godot's shading of it then
+// depends on the view (screen_edge_on).
+bool godot_lit(vec3 x, vec3 n) {
+	if (f.sun_direction.w > 0.5 && dot(n, f.sun_direction.xyz) + f.light_size[4].x > 0.0) {
+		return true;
+	}
+	for (int i = 0; i < f.counts.z; i++) {
+		vec3 to = f.omni_position[i].xyz - x;
+		float dist = length(to);
+		if (dist * f.omni_position[i].w < 1.0 && sized_nl(dot(n, to / max(dist, 1e-4)), f.light_size[i >> 2][i & 3], dist) > 0.0) {
+			return true;
+		}
+	}
+	for (int i = 0; i < f.counts.w; i++) {
+		vec3 to = f.spot_position[i].xyz - x;
+		float dist = length(to);
+		vec3 l = to / max(dist, 1e-4);
+		if (dist * f.spot_position[i].w < 1.0 && dot(-l, f.spot_direction[i].xyz) > f.spot_direction[i].w && sized_nl(dot(n, l), f.light_size[2 + (i >> 2)][i & 3], dist) > 0.0) {
+			return true;
+		}
+	}
+	return false;
+}
+
 // The light leaving a shape's surface toward the ray: last frame's image where that point was on it; otherwise what it
 // emits, plus its radiance cache cell (bounce light included) once that has been refined, or else the direct light on
 // its albedo. A pixel's ray (from_pixels) claims the cell for the cache and keeps it alive. A sharp one (a reflection,
@@ -1419,6 +1443,10 @@ bool screen_not_diffuse(vec2 sp) {
 	return false;
 }
 
+bool screen_edge_on(vec2 sp) {
+	return false;
+}
+
 bool prev_lit(vec2 pp, bool p_on_emissive) {
 	return true;
 }
@@ -1463,7 +1491,10 @@ vec3 world_light(vec3 x, vec3 n, int hit, sampler2D depth_tex, sampler2D color_t
 			// The pixel must show this surface, not an emissive close in front of it (a lamp just below the ceiling, at
 			// a distance where the depth can't tell them apart): its whole glow would be taken for this surface's light.
 			bool other_glow = !glowing_here && sd > 0.0 && emissive_at((f.view_to_world * vec4(view_from_pixel(floor(sp), sd, f.proj_info, f.clip.x, f.clip.y), 1.0)).xyz) >= 0;
-			if (!other_glow && abs(surface + v.z) < 0.1 + 0.02 * surface && !screen_not_diffuse(sp)) {
+			// Nor, for a bounce, one seen edge on where Godot's lights shine (a reflection keeps it: the cells are too
+			// coarse to show).
+			bool view_dependent = !sharp && screen_edge_on(sp) && godot_lit(x, n);
+			if (!other_glow && abs(surface + v.z) < 0.1 + 0.02 * surface && !screen_not_diffuse(sp) && !view_dependent) {
 				float pd;
 				vec2 pp = screen_prev(sp, v, pd);
 				if (on_screen(pp) && prev_lit(pp, glowing_here)) {
@@ -1834,6 +1865,13 @@ bool screen_not_diffuse(vec2 sp) {
 	return unlit_pixel(w) || decode_roughness(w) < 0.35;
 }
 
+// A pixel seen nearly edge on: where Godot's lights shine on it, their shading brightens toward grazing (Burley diffuse,
+// the specular's Fresnel), which a ray arriving from elsewhere doesn't see (see godot_lit).
+bool screen_edge_on(vec2 sp) {
+	vec3 to_eye = -normalize(view_from_linear(floor(sp), 1.0, f.proj_info));
+	return dot(texelFetch(normal_tex, ivec2(sp), 0).xyz * 2.0 - 1.0, to_eye) < 0.5;
+}
+
 // Last frame's image showed no unlit or glossy pixel around pp, nor an emissive at it unless the hit is on one
 // (p_on_emissive): one that moved away from where this frame's pixel is still shows there, and a highlight next to the
 // pixel read is thousands of times a wall's light. A read for the surface beside an emissive lands on it a pixel off
@@ -2020,7 +2058,7 @@ vec3 refreshed(vec3 pos, vec3 nrm, vec3 light, int emissives, out bool valid) {
 		valid = false;
 		return light;
 	}
-	if (abs(linear_depth(d, f.clip.x, f.clip.y) + v.z) > tolerance || screen_not_diffuse(q)) {
+	if (abs(linear_depth(d, f.clip.x, f.clip.y) + v.z) > tolerance || screen_not_diffuse(q) || (screen_edge_on(q) && godot_lit(pos, nrm))) {
 		return light;
 	}
 	float pd;
@@ -2253,9 +2291,15 @@ void main() {
 					break;
 				}
 				float hd = texelFetch(depth_tex, ivec2(hp), 0).r;
+				vec3 hit_v = view_from_pixel(floor(hp), hd > 0.0 ? hd : sd, f.proj_info, f.clip.x, f.clip.y);
+				vec3 hit_pos = (f.view_to_world * vec4(hit_v, 1.0)).xyz;
+				vec3 hit_n = normalize(mat3(f.view_to_world) * (texelFetch(normal_tex, ivec2(hp), 0).xyz * 2.0 - 1.0));
+				if (screen_edge_on(hp) && godot_lit(hit_pos, hit_n)) {
+					break;
+				}
 				float pd;
-				vec2 pp = screen_prev(hp, view_from_pixel(floor(hp), hd > 0.0 ? hd : sd, f.proj_info, f.clip.x, f.clip.y), pd);
-				int e = emissives > 0 ? emissive_at((f.view_to_world * vec4(view_from_pixel(floor(hp), hd > 0.0 ? hd : sd, f.proj_info, f.clip.x, f.clip.y), 1.0)).xyz) : -1;
+				vec2 pp = screen_prev(hp, hit_v, pd);
+				int e = emissives > 0 ? emissive_at(hit_pos) : -1;
 				if ((e >= 0 && e == own) || (on_screen(pp) && (!was_there(pp, pd) || !prev_lit(pp, e >= 0)))) {
 					break;
 				}
@@ -2266,9 +2310,6 @@ void main() {
 							seen = max(seen - f.emit_color[e].rgb, vec3(0.0));
 						}
 					}
-					vec3 hit_v = view_from_pixel(floor(hp), hd > 0.0 ? hd : sd, f.proj_info, f.clip.x, f.clip.y);
-					vec3 hit_pos = (f.view_to_world * vec4(hit_v, 1.0)).xyz;
-					vec3 hit_n = normalize(mat3(f.view_to_world) * (texelFetch(normal_tex, ivec2(hp), 0).xyz * 2.0 - 1.0));
 					float weight = ray_weight(world_origin, world_dir, world_n, aim_code, aim_share, bright_share, hit_pos, hit_n, bright_slot);
 					light += seen * weight;
 					hits += weight;
