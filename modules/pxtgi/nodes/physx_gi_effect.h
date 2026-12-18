@@ -73,6 +73,7 @@ public:
 	// its light (in accum) was traced; ping-ponged.
 	uint32_t pt_frame = 0;
 	RID pt_age[2];
+	RID pt_nee[2]; // each pixel's light straight from the emissives (accum holds its rays'), traced with it
 	int gi_mode_for = -1; // the mode the history is for
 	RID shadow_raw; // frame size, a layer per soft light: the shadow pass's samples
 	RID shadow_sums; // frame size, a layer per soft light: the samples summed over the 7x7 pixels around

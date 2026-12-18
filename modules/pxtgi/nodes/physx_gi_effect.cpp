@@ -1132,6 +1132,8 @@ bool hit_glow = false;
 bool stale_image = false;
 // The cells still hold the old light too (the cache pass, that frame): a hit takes its glow and direct light alone.
 bool stale_cells = false;
+// The emissives' light comes from sampling them (PT): a hit on one leaves its glow out, not only on those lit as lights.
+bool glow_sampled = false;
 
 uint hash_u(uint x) {
 	x ^= x >> 16;
@@ -1459,7 +1461,7 @@ vec3 world_light(vec3 x, vec3 n, int hit, sampler2D depth_tex, sampler2D color_t
 	// Without with_glow the emissives lit as lights go without their glow here (it would count them twice); every
 	// other one glows as it is hit. Only where on the shape its glow is: a pot's light strip, not the pot.
 	bool glowing_here = prims.p[hit].emission.rgb != vec3(0.0) && in_glow(hit, x);
-	bool glows = with_glow || !lit_emissive(hit);
+	bool glows = with_glow || !(glow_sampled ? sampled_emissive(hit) : lit_emissive(hit));
 	hit_glow = glows && glowing_here;
 	vec3 albedo = triangle.x > 0.5 ? triangle - 1.0 : prims.p[hit].albedo.rgb;
 	// A shape's cell here (not a traced mesh's): a pixel's ray claims it or keeps it alive wherever it takes the light
@@ -2889,7 +2891,7 @@ layout(set = 0, binding = 1) uniform sampler2D normal_tex;
 layout(set = 0, binding = 2) uniform sampler2D color_tex;
 layout(set = 0, binding = 21) uniform sampler2D velocity_tex;
 layout(push_constant, std430) uniform Params {
-	ivec4 screen; // x: velocity_tex is valid
+	ivec4 screen; // x: velocity_tex is valid, y: fast path tracing (its pixels sample the emissives)
 }
 pc;
 #define SCREEN_VELOCITY (pc.screen.x != 0)
@@ -2966,7 +2968,8 @@ void main() {
 	// A source (lit directly, or glowing: more light leaving than arriving) goes on the bright list, by power: its
 	// luminance times its area in the cell. incoming.w: its place there + 1.
 	float listed = 0.0;
-	float shine = dot(leaving, vec3(0.2126, 0.7152, 0.0722)) + cell.outgoing.w;
+	// Not an emissive's glow where PT's pixels sample the emissives: the bright list's rays would find it left out.
+	float shine = dot(leaving, vec3(0.2126, 0.7152, 0.0722)) + (pc.screen.y != 0 && cell.outgoing.w > 0.0 && emissive_at(cell.pos.xyz) >= 0 ? 0.0 : cell.outgoing.w);
 	if (cell.albedo.w > 0.5 && shine > 2.0 * dot(incoming, vec3(0.2126, 0.7152, 0.0722))) {
 		float size = 0.25 * float(1u << uint(cell.albedo.w - 0.5));
 		// How much of the cell's square its surface covers (a lamp's thin edge, a corner's): a point of it as the bright
@@ -4315,7 +4318,8 @@ void main() {
 	// PASS_PT_TRACE (gi_mode 1, fast path tracing): a pixel of each tile of update_fraction pixels, path traced from its
 	// surface with rays_per_texel rays against the collision shapes (the tile's pixels take turns, one a frame). A hit's
 	// light is read as the trace pass's world hits read it (last frame's image where it shows, else the radiance cache).
-	// A ray in four, by chance, goes to a cell of the bright list.
+	// A ray in four, by chance, goes to a cell of the bright list. The emissives' glow comes from a point sampled on one
+	// (with a shadow ray), kept apart in nee_out: the rays leave it out.
 	R"(
 #[compute]
 #version 450
@@ -4326,6 +4330,7 @@ layout(set = 0, binding = 1) uniform sampler2D normal_tex;
 layout(set = 0, binding = 2) uniform sampler2D color_tex;
 layout(rgba16f, set = 0, binding = 3) uniform restrict writeonly image2D light_out; // premultiplied, the share that hit
 layout(r8, set = 0, binding = 18) uniform restrict writeonly image2D age_out; // as PASS_PT_HOLD's
+layout(rgba16f, set = 0, binding = 19) uniform restrict writeonly image2D nee_out; // as PASS_PT_HOLD's
 layout(set = 0, binding = 21) uniform sampler2D velocity_tex;
 layout(push_constant, std430) uniform Params {
 	ivec4 pt; // x: the view's frame count, y: update_fraction, z: velocity_tex is valid, w: there is history
@@ -4353,6 +4358,7 @@ void main() {
 	ivec2 fp = frame_pixel(px, f.sizes.zw);
 	float depth = texelFetch(depth_tex, fp, 0).r;
 	vec4 light = vec4(0.0);
+	vec3 direct = vec3(0.0);
 	bool glow = false;
 	if (depth > 0.0) {
 		vec3 p = view_from_pixel(vec2(fp), depth, f.proj_info, f.clip.x, f.clip.y);
@@ -4363,6 +4369,7 @@ void main() {
 			// The frame the light sources change, every pixel traces (the held ones hold the old light), with the
 			// tile's share of the rays, and reads nothing from last frame's image.
 			stale_image = light_restart();
+			glow_sampled = true;
 			const int RAYS = clamp(int(f.cache.w) / (light_restart() ? max(pc.pt.y, 1) : 1), 1, 128);
 			int own = int(f.reflect.z) > 0 ? emissive_at(x) : -1; // the emissive this pixel lies on
 			mat2x3 tb = across(xn);
@@ -4404,19 +4411,38 @@ void main() {
 				}
 			}
 			light /= float(RAYS);
+			// The emissives' glow (the rays leave it out): a point on one of them and a shadow ray, the points stratified
+			// over the block as the rays are. More points a pixel hardly lessen the noise: the rays' bounce light is most of it.
+			int emissives = int(f.reflect.z);
+			int first = int(f.shadow_lights.w);
+			if (emissives > first) {
+				vec2 xi = fract(noise.yx + vec2(0.5) + float(turn) * vec2(0.7548776662, 0.5698402910));
+				int i;
+				vec3 l;
+				float dist;
+				vec3 e = emissive_candidate(x, xn, xi, rng(), first, emissives, i, l, dist);
+				if (dist > 0.0 && !emissive_blocked(x, xn, l, dist, i)) {
+					direct = e;
+				}
+			}
 			if (any(isnan(light)) || any(isinf(light))) {
 				light = vec4(0.0);
+			}
+			if (any(isnan(direct)) || any(isinf(direct))) {
+				direct = vec3(0.0);
 			}
 		}
 	}
 	imageStore(light_out, px, light);
+	imageStore(nee_out, px, vec4(direct, 0.0));
 	imageStore(age_out, px, vec4(glow ? 128.0 / 255.0 : 0.0));
 }
 )",
 	// PASS_CAP: each texel's light at most CAP_TIMES the median of its 8 neighbors on its surface (or a quarter of their
 	// mean, if more): a texel whose rays found a small bright spot can't flash out of what's around it, also where most
 	// around found little and a few found a lot (whose spread would let it through), while ordinary noise passes. Also
-	// PT's pixels, by their light per hit, except those whose rays saw an emitter's glow.
+	// PT's pixels, by their light per hit, except those whose rays saw an emitter's glow; their emissives' sampled light is
+	// added after, uncapped.
 	R"(
 #[compute]
 #version 450
@@ -4427,6 +4453,7 @@ layout(set = 0, binding = 1) uniform sampler2D normal_tex;
 layout(set = 0, binding = 2) uniform sampler2D light_tex;
 layout(rgba16f, set = 0, binding = 3) uniform restrict writeonly image2D light_out;
 layout(set = 0, binding = 4) uniform sampler2D age_tex; // PT's (pc.cap.x != 0): 128 and up, the light took an emitter's glow
+layout(set = 0, binding = 5) uniform sampler2D nee_tex; // PT's: the light straight from the emissives, added uncapped
 layout(push_constant, std430) uniform Params {
 	ivec4 cap; // x: PT's pixels (age_tex is theirs)
 }
@@ -4508,6 +4535,9 @@ void main() {
 			}
 		}
 	}
+	if (pc.cap.x != 0) {
+		light.rgb += texelFetch(nee_tex, px, 0).rgb;
+	}
 	imageStore(light_out, px, light);
 }
 )",
@@ -4524,7 +4554,9 @@ layout(set = 0, binding = 1) uniform sampler2D normal_tex;
 layout(rgba16f, set = 0, binding = 3) uniform restrict writeonly image2D light_out;
 layout(rg32f, set = 0, binding = 4) uniform restrict writeonly image2D surface_out; // linear depth (0: none), normal (packed)
 layout(r8, set = 0, binding = 5) uniform restrict writeonly image2D age_out; // frames since traced / 255 (1: no light), +128 with an emitter's glow
+layout(rgba16f, set = 0, binding = 6) uniform restrict writeonly image2D nee_out; // the light straight from the emissives
 layout(set = 0, binding = 7) uniform sampler2D prev_light;
+layout(set = 0, binding = 11) uniform sampler2D prev_nee;
 layout(set = 0, binding = 8) uniform sampler2D prev_surface;
 layout(set = 0, binding = 10) uniform sampler2D prev_age;
 layout(set = 0, binding = 12) uniform sampler2D velocity_tex;
@@ -4546,6 +4578,7 @@ void main() {
 		imageStore(surface_out, px, vec4(0.0));
 		if (!traced) {
 			imageStore(light_out, px, vec4(0.0));
+			imageStore(nee_out, px, vec4(0.0));
 			imageStore(age_out, px, vec4(1.0));
 		}
 		return;
@@ -4559,6 +4592,7 @@ void main() {
 		return;
 	}
 	vec4 light = vec4(0.0);
+	vec4 nee = vec4(0.0);
 	float age = 255.0;
 	float glow = 0.0;
 	if (pc.pt.w != 0) {
@@ -4587,6 +4621,7 @@ void main() {
 				}
 				nearest = w;
 				light = texelFetch(prev_light, t, 0);
+				nee = texelFetch(prev_nee, t, 0);
 				glow = was >= 128.0 ? 128.0 : 0.0;
 				age = was - glow + 1.0;
 			}
@@ -4594,10 +4629,12 @@ void main() {
 	}
 	if (age >= float(max(pc.pt.y, 1))) {
 		light = vec4(0.0);
+		nee = vec4(0.0);
 		age = 255.0;
 		glow = 0.0;
 	}
 	imageStore(light_out, px, light);
+	imageStore(nee_out, px, nee);
 	imageStore(age_out, px, vec4((age + glow) / 255.0));
 }
 )",
@@ -4986,7 +5023,7 @@ void PhysXGIView::free_data() {
 	if (rd == nullptr) {
 		return;
 	}
-	for (RID *r : { &trace, &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &reservoir[0][0], &reservoir[0][1], &reservoir[1][0], &reservoir[1][1], &reservoir[2][0], &reservoir[2][1], &trace_rays, &light_change, &aim, &slow_raw, &accum_info[0], &accum_info[1], &slow[0], &slow[1], &filtered[0], &filtered[1], &guide, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &shadow_raw, &shadow_sums, &shadow_guide, &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1] }) {
+	for (RID *r : { &trace, &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &reservoir[0][0], &reservoir[0][1], &reservoir[1][0], &reservoir[1][1], &reservoir[2][0], &reservoir[2][1], &trace_rays, &light_change, &aim, &slow_raw, &accum_info[0], &accum_info[1], &slow[0], &slow[1], &filtered[0], &filtered[1], &guide, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &shadow_raw, &shadow_sums, &shadow_guide, &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1] }) {
 		if (r->is_valid()) {
 			rd->free_rid(*r);
 			*r = RID();
@@ -5022,6 +5059,7 @@ void PhysXGIView::ensure(RenderingDevice *p_rd, const Size2i &p_frame, int p_tex
 		// Fast path tracing: each pixel's last traced light (accum), how old it is, and its surface (accum_depth).
 		for (int i = 0; i < 2; i++) {
 			accum[i] = p_rd->texture_create(tf, RD::TextureView());
+			pt_nee[i] = p_rd->texture_create(tf, RD::TextureView());
 		}
 		tf.format = RD::DATA_FORMAT_R8_UNORM;
 		for (int i = 0; i < 2; i++) {
@@ -5079,7 +5117,7 @@ void PhysXGIView::ensure(RenderingDevice *p_rd, const Size2i &p_frame, int p_tex
 	}
 	// A new texture's memory isn't cleared on every driver (Vulkan hands back what was there, D3D12 mostly zeros): start
 	// them all black, so nothing a pass reads before it's been written (a neighbor, the other history) is garbage.
-	for (const RID &r : { trace, accum[0], accum[1], accum_depth[0], accum_depth[1], reservoir[0][0], reservoir[0][1], reservoir[1][0], reservoir[1][1], reservoir[2][0], reservoir[2][1], trace_rays, light_change, aim, slow_raw, accum_info[0], accum_info[1], slow[0], slow[1], filtered[0], filtered[1], guide, reflect_trace, reflect_accum[0], reflect_accum[1], reflect_depth[0], reflect_depth[1], reflect_filtered[0], reflect_filtered[1], unlit[0], unlit[1], pt_age[0], pt_age[1] }) {
+	for (const RID &r : { trace, accum[0], accum[1], accum_depth[0], accum_depth[1], reservoir[0][0], reservoir[0][1], reservoir[1][0], reservoir[1][1], reservoir[2][0], reservoir[2][1], trace_rays, light_change, aim, slow_raw, accum_info[0], accum_info[1], slow[0], slow[1], filtered[0], filtered[1], guide, reflect_trace, reflect_accum[0], reflect_accum[1], reflect_depth[0], reflect_depth[1], reflect_filtered[0], reflect_filtered[1], unlit[0], unlit[1], pt_age[0], pt_age[1], pt_nee[0], pt_nee[1] }) {
 		if (r.is_valid()) {
 			p_rd->texture_clear(r, Color(0, 0, 0, 0), 0, 1, 0, 1);
 		}
@@ -5586,7 +5624,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	v.current = 1 - v.current;
 
 	if (s.multi_bounce && s.primitive_count > 0) {
-		const int32_t screen[4] = { velocity.is_valid() ? 1 : 0, 0, 0, 0 };
+		const int32_t screen[4] = { velocity.is_valid() ? 1 : 0, s.gi_mode == 1 ? 1 : 0, 0, 0 };
 		_dispatch(rd, PASS_CACHE, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, bright_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]) }, Size2i(CACHE_ROW, CACHE_SLOTS / CACHE_ROW), screen, sizeof(screen));
 	}
 	// The bright list summed (empty without the cache pass).
@@ -5604,11 +5642,11 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			pt[4] = pt[5] = 1;
 			pt[6] = pt[7] = 0;
 		}
-		_dispatch(rd, PASS_PT_HOLD, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.accum_depth[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.pt_age[v.current]), sampled(7, nearest_sampler, v.accum[prev]), sampled(8, nearest_sampler, v.accum_depth[prev]), sampled(10, nearest_sampler, v.pt_age[prev]), sampled(12, nearest_sampler, velocity.is_valid() ? velocity : depth) }, v.trace_size, pt, sizeof(pt));
-		_dispatch(rd, PASS_PT_TRACE, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 18, v.pt_age[v.current]), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, bright_cells) }, Size2i((v.trace_size.x + pt[4] - 1) / pt[4], (v.trace_size.y + pt[5] - 1) / pt[5]), pt, sizeof(pt));
+		_dispatch(rd, PASS_PT_HOLD, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.accum_depth[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.pt_age[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, v.pt_nee[v.current]), sampled(7, nearest_sampler, v.accum[prev]), sampled(8, nearest_sampler, v.accum_depth[prev]), sampled(10, nearest_sampler, v.pt_age[prev]), sampled(11, nearest_sampler, v.pt_nee[prev]), sampled(12, nearest_sampler, velocity.is_valid() ? velocity : depth) }, v.trace_size, pt, sizeof(pt));
+		_dispatch(rd, PASS_PT_TRACE, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 18, v.pt_age[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 19, v.pt_nee[v.current]), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, bright_cells) }, Size2i((v.trace_size.x + pt[4] - 1) / pt[4], (v.trace_size.y + pt[5] - 1) / pt[5]), pt, sizeof(pt));
 		// A pixel whose rays found a small bright spot can't stand out of its neighbors (as ReSTIR's texels).
 		const int32_t cap[4] = { 1, 0, 0, 0 };
-		_dispatch(rd, PASS_CAP, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, nearest_sampler, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.filtered[1]), sampled(4, nearest_sampler, v.pt_age[v.current]) }, v.trace_size, cap, sizeof(cap));
+		_dispatch(rd, PASS_CAP, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, nearest_sampler, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.filtered[1]), sampled(4, nearest_sampler, v.pt_age[v.current]), sampled(5, nearest_sampler, v.pt_nee[v.current]) }, v.trace_size, cap, sizeof(cap));
 		RID blur_in = v.filtered[1];
 		for (int i = 0; i < 2; i++) {
 			const int32_t blur[4] = { s.blur_radius, i, 0, 0 };
@@ -5623,7 +5661,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		_dispatch(rd, PASS_RESTIR_SPATIAL, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.trace), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(8, nearest_sampler, v.reservoir[0][v.current]), sampled(12, nearest_sampler, v.reservoir[1][v.current]), sampled(14, nearest_sampler, v.reservoir[2][v.current]), sampled(15, nearest_sampler, v.trace_rays), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 17, v.aim) }, v.trace_size, nullptr, 0);
 		const int32_t history[4] = { v.have_history && s.history_length > 0 ? 1 : 0, s.history_length, velocity.is_valid() ? 1 : 0, 0 };
 		const int32_t cap[4] = { 0, 0, 0, 0 };
-		_dispatch(rd, PASS_CAP, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, nearest_sampler, v.trace), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.filtered[1]), sampled(4, nearest_sampler, depth) }, v.trace_size, cap, sizeof(cap));
+		_dispatch(rd, PASS_CAP, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, nearest_sampler, v.trace), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.filtered[1]), sampled(4, nearest_sampler, depth), sampled(5, nearest_sampler, depth) }, v.trace_size, cap, sizeof(cap));
 		_dispatch(rd, PASS_TEMPORAL, { sampled(0, nearest_sampler, v.filtered[1]), sampled(1, linear_sampler, v.accum[prev]), sampled(2, nearest_sampler, v.accum_depth[prev]), sampled(3, nearest_sampler, depth), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.accum_depth[v.current]), sampled(6, nearest_sampler, v.accum_info[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, v.accum_info[v.current]), sampled(8, nearest_sampler, v.slow[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 12, v.slow_raw), sampled(14, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(10, nearest_sampler, normal), sampled(11, nearest_sampler, v.trace_rays), sampled(15, nearest_sampler, v.light_change), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer) }, v.trace_size, history, sizeof(history));
 		// The spatial filter; each texel's taps stop widening at its reach, a quarter of its rays' mean hit distance by default
 		// (PXTGI3D filter_width).
