@@ -167,9 +167,9 @@ public:
 		int rays_per_texel = 4;
 		int history_length = 4; // frames the bounce light takes to follow a change (steady, it's averaged over up to 32)
 		int texel_size = 4; // pixels across a GI texel
-		int gi_mode = 0; // 0: ReSTIR, 1: fast path tracing (PASS_PT_TRACE)
+		int gi_mode = 1; // 0: ReSTIR, 1: fast path tracing (PASS_PT_TRACE)
 		int update_fraction = 4; // fast path tracing: each pixel is traced every this many frames
-		int blur_radius = 4; // fast path tracing: the box blur's radius, in pixels
+		int blur_radius = 4; // fast path tracing: the gaussian blur's radius, in pixels
 		float filter_width = 1.0f; // how far the spatial filter reaches, a multiple of its default (0: off)
 		// Emissive shapes sampled directly by every texel (the nearest to the camera): an oriented box each (center and
 		// three half axes, world space) and the light its surface gives off.

@@ -83,7 +83,7 @@ class PXTGI3D : public Node3D {
 	bool contact_shadows = false;
 	// The lights whose shadows this node has the renderer trace instead of mapping (their RenderingServer lights).
 	HashSet<RID> traced_shadow_lights;
-	int gi_mode = 0;
+	int gi_mode = 1;
 	int update_fraction = 4;
 	int blur_radius = 4;
 	int rays_per_texel = 4;
