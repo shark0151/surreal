@@ -1063,6 +1063,25 @@ int trace_world(vec3 o, vec3 d, inout float t, out vec3 normal) {
 	return walk_world(o, d, t, normal, false);
 }
 
+// trace_world from a point on emissive own (-1: none), passing through it: a box can't light itself, but seen edge on,
+// a pixel can pair one face's depth with another's normal, and its rays then hit the face beside it (its whole glow).
+int trace_from(vec3 o, vec3 d, inout float t, out vec3 normal, int own) {
+	float reach = t;
+	float start = 0.0;
+	int hit = -1;
+	// One trace_world call site: a second one doubles the shader's biggest function.
+	for (int k = 0; k < (own >= 0 ? 2 : 1); k++) {
+		t = reach - start;
+		hit = trace_world(o + d * start, d, t, normal);
+		t += start;
+		if (own < 0 || hit < 0 || emissive_at(o + d * t) != own) {
+			break;
+		}
+		start = t + 1e-3;
+	}
+	return hit;
+}
+
 // Whether anything lies along the ray before reach (shadow rays).
 bool blocked(vec3 o, vec3 d, float reach) {
 	vec3 n;
@@ -2042,6 +2061,7 @@ void main() {
 	float near = 0.02 + 0.002 * -p.z;
 	vec3 world_origin = (f.view_to_world * vec4(origin, 1.0)).xyz;
 	vec3 world_n = normalize(mat3(f.view_to_world) * n);
+	int own = emissives > 0 ? emissive_at(world_origin) : -1; // the emissive this texel lies on
 	rng_state = hash_u(uint(px.x) | (uint(px.y) << 16u)) ^ hash_u(uint(f.misc.x) + 0x632be5abu);
 	// Where this surface was last frame, in the reservoirs: none (just come into view) and it takes 4 times the rays
 	// this once, so it starts close to right rather than as a blotch.
@@ -2071,7 +2091,7 @@ void main() {
 			vec3 dir = to / max(len, 1e-4);
 			float t = f.ambient.w;
 			vec3 wn;
-			int hit = trace_world(world_origin, dir, t, wn);
+			int hit = trace_from(world_origin, dir, t, wn, own);
 			// Something come in front of it, or the point gone: the ray passes where it was (a mover's side the camera
 			// doesn't see).
 			float tol = 0.05 + 0.02 * len;
@@ -2199,7 +2219,7 @@ void main() {
 				float pd;
 				vec2 pp = screen_prev(hp, view_from_pixel(floor(hp), hd > 0.0 ? hd : sd, f.proj_info, f.clip.x, f.clip.y), pd);
 				int e = emissives > 0 ? emissive_at((f.view_to_world * vec4(view_from_pixel(floor(hp), hd > 0.0 ? hd : sd, f.proj_info, f.clip.x, f.clip.y), 1.0)).xyz) : -1;
-				if (on_screen(pp) && (!was_there(pp, pd) || !prev_lit(pp, e >= 0))) {
+				if ((e >= 0 && e == own) || (on_screen(pp) && (!was_there(pp, pd) || !prev_lit(pp, e >= 0)))) {
 					break;
 				}
 				if (on_screen(pp)) {
@@ -2232,7 +2252,7 @@ void main() {
 			// Off the screen, or past what it shows: the collision shapes.
 			float t = f.ambient.w;
 			vec3 wn;
-			int hit = trace_world(world_origin, world_dir, t, wn);
+			int hit = trace_from(world_origin, world_dir, t, wn, own);
 			if (hit >= 0) {
 				vec3 hit_pos = world_origin + world_dir * t;
 				float weight = ray_weight(world_origin, world_dir, world_n, aim_code, aim_share, bright_share, hit_pos, wn, bright_slot);
@@ -3416,11 +3436,12 @@ vec4 path(vec3 x, vec3 n) {
 	vec3 light = emissive_light(x, n);
 	vec3 weight = vec3(1.0);
 	float first_hit = 0.0;
+	int own = int(f.reflect.z) > 0 ? emissive_at(x) : -1;
 	for (int bounce = 0; bounce < 16; bounce++) {
 		vec3 dir = cosine_dir(n);
 		float t = 1e4;
 		vec3 hn;
-		int hit = trace_world(x, dir, t, hn);
+		int hit = trace_from(x, dir, t, hn, bounce == 0 ? own : -1);
 		if (hit < 0) {
 			if (bounce > 0 && escapes(x, dir, 1e4)) {
 				light += weight * background_light(dir);
@@ -4241,6 +4262,7 @@ void main() {
 		vec3 x = (f.view_to_world * vec4(ray_start(p, n), 1.0)).xyz;
 		if (f.counts.x > 0 && !probe_overrides((f.view_to_world * vec4(p, 1.0)).xyz, 1)) {
 			const int RAYS = clamp(int(f.cache.w), 1, 128);
+			int own = int(f.reflect.z) > 0 ? emissive_at(x) : -1; // the emissive this pixel lies on
 			mat2x3 tb = across(xn);
 			// The cosine rays' two angles step along an R2 sequence by the pixel's turn and ray, from a hashed offset per
 			// pixel.
@@ -4261,7 +4283,7 @@ void main() {
 				}
 				float t = f.ambient.w;
 				vec3 hn;
-				int hit = trace_world(x, dir, t, hn);
+				int hit = trace_from(x, dir, t, hn, own);
 				if (hit < 0) {
 					continue; // Godot's ambient light takes the misses' share
 				}
