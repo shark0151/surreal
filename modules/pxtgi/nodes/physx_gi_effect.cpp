@@ -5727,7 +5727,8 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 					kept |= 1 << i;
 				}
 			}
-			const int32_t filter[8] = { kept, velocity.is_valid() ? 1 : 0, shadow_reference_frames, MAX(s.history_length, 1), out_size.x, out_size.y, shadow_reference_adds ? 1 : 0, 0 };
+			// history_length is ReSTIR's: Fast Path Tracing's shadows take the shortest history.
+			const int32_t filter[8] = { kept, velocity.is_valid() ? 1 : 0, shadow_reference_frames, s.gi_mode == 1 ? 1 : MAX(s.history_length, 1), out_size.x, out_size.y, shadow_reference_adds ? 1 : 0, 0 };
 			_dispatch(rd, PASS_SHADOW_PREFILTER, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, nearest_sampler, v.shadow_raw), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.shadow_sums), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.shadow_guide) }, (size + Size2i(1, 1)) / 2, nullptr, 0); // 16x16 groups
 			_dispatch(rd, PASS_SHADOW_FILTER, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, nearest_sampler, v.shadow_raw), sampled(7, nearest_sampler, v.shadow_sums), sampled(10, nearest_sampler, v.shadow_guide), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, mask), sampled(4, nearest_sampler, v.shadow_history[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.shadow_history[v.current]), sampled(6, nearest_sampler, velocity.is_valid() ? velocity : depth), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, ambient) }, size, filter, sizeof(filter));
 		}

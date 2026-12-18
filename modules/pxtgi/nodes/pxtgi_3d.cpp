@@ -2500,7 +2500,7 @@ void PXTGI3D::set_update_fraction(int p_value) {
 void PXTGI3D::_validate_property(PropertyInfo &p_property) const {
 	// What only one GI mode uses.
 	const bool pt = gi_mode == 1;
-	if ((!pt && (p_property.name == "update_fraction" || p_property.name == "blur_radius")) || (pt && (p_property.name == "texel_size" || p_property.name == "filter_width"))) {
+	if ((!pt && (p_property.name == "update_fraction" || p_property.name == "blur_radius")) || (pt && (p_property.name == "texel_size" || p_property.name == "filter_width" || p_property.name == "history_length"))) {
 		p_property.usage = PROPERTY_USAGE_NO_EDITOR;
 	}
 }
