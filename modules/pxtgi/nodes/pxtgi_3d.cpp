@@ -2079,10 +2079,11 @@ void PXTGI3D::_publish() {
 	s.history_length = history_length;
 	s.reference = path_traced_reference;
 	s.contact_shadows = contact_shadows;
-	s.emissive_candidates = emissive_candidates;
-	s.emissive_rays = emissive_rays;
 	s.emissive_lights = emissive_lights;
 	s.texel_size = texel_size;
+	s.gi_mode = gi_mode;
+	s.update_fraction = update_fraction;
+	s.blur_radius = blur_radius;
 	s.filter_width = filter_width;
 	s.reflection_mode = reflection_mode;
 	s.reflection_cutoff = reflection_cutoff;
@@ -2183,6 +2184,7 @@ void PXTGI3D::_publish() {
 
 	// The sun: the brightest directional light Godot draws on surfaces (a hidden one, or a sky-only moon, isn't).
 	s.sun_color = Color(0, 0, 0);
+	s.sun_wrap = 0.0f;
 	for (const ObjectID &id : suns) {
 		DirectionalLight3D *light = ObjectDB::get_instance<DirectionalLight3D>(id);
 		if (light_presence(light, eye) <= 0.0f || light->get_sky_mode() == DirectionalLight3D::SKY_MODE_SKY_ONLY) {
@@ -2192,6 +2194,10 @@ void PXTGI3D::_publish() {
 		if (color.get_luminance() > s.sun_color.get_luminance()) {
 			s.sun_direction = light->get_global_transform().basis.get_column(2).normalized();
 			s.sun_color = color;
+			// Godot shades a sun with its size only when its shadows are blurred (soft).
+			const float size = light->get_param(Light3D::PARAM_SIZE);
+			const bool soft = size > 0.0f && light->has_shadow() && light->get_param(Light3D::PARAM_SHADOW_BLUR) > 0.0f;
+			s.sun_wrap = soft ? 1.0f - Math::cos(Math::deg_to_rad(size)) : 0.0f;
 		}
 	}
 	s.omni_count = 0;
@@ -2202,6 +2208,7 @@ void PXTGI3D::_publish() {
 		s.omni_inv_range[i] = 1.0f / MAX(omni->get_param(Light3D::PARAM_RANGE), 0.001f);
 		s.omni_color[i] = light_strength(omni) * l.second;
 		s.omni_attenuation[i] = omni->get_param(Light3D::PARAM_ATTENUATION);
+		s.omni_size[i] = MAX(omni->get_param(Light3D::PARAM_SIZE), 0.0f);
 	}
 	s.spot_count = 0;
 	for (const Pair<Light3D *, float> &l : nearest_lights(spots, eye, PhysXGIEffect::Snapshot::MAX_SPOTS)) {
@@ -2215,6 +2222,7 @@ void PXTGI3D::_publish() {
 		s.spot_color[i] = light_strength(spot) * l.second;
 		s.spot_attenuation[i] = spot->get_param(Light3D::PARAM_ATTENUATION);
 		s.spot_cone_attenuation[i] = 1.0f / MAX(spot->get_param(Light3D::PARAM_SPOT_ATTENUATION), 0.001f);
+		s.spot_size[i] = MAX(spot->get_param(Light3D::PARAM_SIZE), 0.0f);
 	}
 	// Reflection probes: inside their box Godot's scene shader replaces the GI buffers' ambient (ambient mode other
 	// than Disabled) and reflections (intensity above 0) with the probe's, so those pixels needn't be traced. Only
@@ -2259,13 +2267,16 @@ void PXTGI3D::_publish() {
 	h = hash_murmur3_one_float(s.world_distance, h);
 	h = hash_murmur3_one_float(s.filter_width, h);
 	h = hash_murmur3_one_32(s.debug | (s.reflection_mode << 4) | (s.multi_bounce ? 256 : 0) | (s.rays_per_texel << 10), h);
-	h = hash_murmur3_one_32(s.history_length | (s.reference ? 1 << 16 : 0) | (s.texel_size << 20) | (s.emissive_rays << 24) | ((uint32_t)s.emissive_lights << 29), h);
+	h = hash_murmur3_one_32(s.history_length | (s.reference ? 1 << 16 : 0) | (s.texel_size << 20) | ((uint32_t)s.emissive_lights << 29), h);
+	h = hash_murmur3_one_32(s.gi_mode, h);
+	h = hash_murmur3_one_32(s.update_fraction, h);
+	h = hash_murmur3_one_32(s.blur_radius, h);
 	h = hash_murmur3_one_float(s.sun_direction.x + s.sun_direction.y * 3.1f + s.sun_direction.z * 7.3f + s.sun_color.get_luminance(), h);
 	for (int i = 0; i < s.spot_count; i++) {
 		h = hash_murmur3_one_float(s.spot_position[i].x + s.spot_direction[i].y * 3.1f + s.spot_direction[i].z * 7.3f + s.spot_color[i].get_luminance(), h);
 	}
 	for (int i = 0; i < s.omni_count; i++) {
-		h = hash_murmur3_one_float(s.omni_position[i].x + s.omni_position[i].y * 3.1f + s.omni_position[i].z * 7.3f + s.omni_color[i].get_luminance(), h);
+		h = hash_murmur3_one_float(s.omni_position[i].x + s.omni_position[i].y * 3.1f + s.omni_position[i].z * 7.3f + s.omni_color[i].get_luminance() + s.omni_size[i] * 11.7f, h);
 	}
 	if (h != last_hash) {
 		last_hash = h;
@@ -2423,6 +2434,25 @@ PackedStringArray PXTGI3D::get_configuration_warnings() const {
 	return warnings;
 }
 
+void PXTGI3D::set_update_fraction(int p_value) {
+	// The fractions fast path tracing has tiles for.
+	static const int fractions[] = { 1, 2, 3, 4, 6, 8, 9, 16 };
+	update_fraction = 1;
+	for (int f : fractions) {
+		if (f <= p_value) {
+			update_fraction = f;
+		}
+	}
+}
+
+void PXTGI3D::_validate_property(PropertyInfo &p_property) const {
+	// What only one GI mode uses.
+	const bool pt = gi_mode == 1;
+	if ((!pt && (p_property.name == "update_fraction" || p_property.name == "blur_radius")) || (pt && (p_property.name == "texel_size" || p_property.name == "filter_width"))) {
+		p_property.usage = PROPERTY_USAGE_NO_EDITOR;
+	}
+}
+
 void PXTGI3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_intensity", "intensity"), &PXTGI3D::set_intensity);
 	ClassDB::bind_method(D_METHOD("get_intensity"), &PXTGI3D::get_intensity);
@@ -2430,14 +2460,16 @@ void PXTGI3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_max_distance"), &PXTGI3D::get_max_distance);
 	ClassDB::bind_method(D_METHOD("set_world_ray_distance", "distance"), &PXTGI3D::set_world_ray_distance);
 	ClassDB::bind_method(D_METHOD("get_world_ray_distance"), &PXTGI3D::get_world_ray_distance);
+	ClassDB::bind_method(D_METHOD("set_gi_mode", "mode"), &PXTGI3D::set_gi_mode);
+	ClassDB::bind_method(D_METHOD("get_gi_mode"), &PXTGI3D::get_gi_mode);
+	ClassDB::bind_method(D_METHOD("set_update_fraction", "frames"), &PXTGI3D::set_update_fraction);
+	ClassDB::bind_method(D_METHOD("get_update_fraction"), &PXTGI3D::get_update_fraction);
+	ClassDB::bind_method(D_METHOD("set_blur_radius", "pixels"), &PXTGI3D::set_blur_radius);
+	ClassDB::bind_method(D_METHOD("get_blur_radius"), &PXTGI3D::get_blur_radius);
 	ClassDB::bind_method(D_METHOD("set_rays_per_texel", "rays"), &PXTGI3D::set_rays_per_texel);
 	ClassDB::bind_method(D_METHOD("get_rays_per_texel"), &PXTGI3D::get_rays_per_texel);
 	ClassDB::bind_method(D_METHOD("set_history_length", "frames"), &PXTGI3D::set_history_length);
 	ClassDB::bind_method(D_METHOD("get_history_length"), &PXTGI3D::get_history_length);
-	ClassDB::bind_method(D_METHOD("set_emissive_candidates", "candidates"), &PXTGI3D::set_emissive_candidates);
-	ClassDB::bind_method(D_METHOD("get_emissive_candidates"), &PXTGI3D::get_emissive_candidates);
-	ClassDB::bind_method(D_METHOD("set_emissive_rays", "rays"), &PXTGI3D::set_emissive_rays);
-	ClassDB::bind_method(D_METHOD("get_emissive_rays"), &PXTGI3D::get_emissive_rays);
 	ClassDB::bind_method(D_METHOD("set_emissive_lights", "count"), &PXTGI3D::set_emissive_lights);
 	ClassDB::bind_method(D_METHOD("get_emissive_lights"), &PXTGI3D::get_emissive_lights);
 	ClassDB::bind_method(D_METHOD("set_texel_size", "pixels"), &PXTGI3D::set_texel_size);
@@ -2468,10 +2500,11 @@ void PXTGI3D::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "intensity", PROPERTY_HINT_RANGE, "0,4,0.01,or_greater"), "set_intensity", "get_intensity");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "max_distance", PROPERTY_HINT_RANGE, "0.1,20,0.1,or_greater"), "set_max_distance", "get_max_distance");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "world_ray_distance", PROPERTY_HINT_RANGE, "1,100,0.5,or_greater,suffix:m"), "set_world_ray_distance", "get_world_ray_distance");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "gi_mode", PROPERTY_HINT_ENUM, "ReSTIR,Fast Path Tracing"), "set_gi_mode", "get_gi_mode");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "update_fraction", PROPERTY_HINT_ENUM, "All:1,1/2:2,1/3:3,1/4:4,1/6:6,1/8:8,1/9:9,1/16:16"), "set_update_fraction", "get_update_fraction");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "blur_radius", PROPERTY_HINT_RANGE, "0,16,1,suffix:px"), "set_blur_radius", "get_blur_radius");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "rays_per_texel", PROPERTY_HINT_RANGE, "1,128,1"), "set_rays_per_texel", "get_rays_per_texel");
-	ADD_PROPERTY(PropertyInfo(Variant::INT, "history_length", PROPERTY_HINT_RANGE, "1,128,1"), "set_history_length", "get_history_length");
-	ADD_PROPERTY(PropertyInfo(Variant::INT, "emissive_candidates", PROPERTY_HINT_RANGE, "1,16,1"), "set_emissive_candidates", "get_emissive_candidates");
-	ADD_PROPERTY(PropertyInfo(Variant::INT, "emissive_rays", PROPERTY_HINT_RANGE, "1,16,1"), "set_emissive_rays", "get_emissive_rays");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "history_length", PROPERTY_HINT_RANGE, "0,128,1"), "set_history_length", "get_history_length");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "emissive_lights", PROPERTY_HINT_RANGE, "0,4,1"), "set_emissive_lights", "get_emissive_lights");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "texel_size", PROPERTY_HINT_ENUM, "1 px:1,2 px:2,4 px:4,8 px:8"), "set_texel_size", "get_texel_size");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "filter_width", PROPERTY_HINT_RANGE, "0,8,0.05"), "set_filter_width", "get_filter_width");

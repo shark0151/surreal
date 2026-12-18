@@ -83,10 +83,11 @@ class PXTGI3D : public Node3D {
 	bool contact_shadows = false;
 	// The lights whose shadows this node has the renderer trace instead of mapping (their RenderingServer lights).
 	HashSet<RID> traced_shadow_lights;
+	int gi_mode = 0;
+	int update_fraction = 4;
+	int blur_radius = 4;
 	int rays_per_texel = 4;
 	int history_length = 4;
-	int emissive_candidates = 6;
-	int emissive_rays = 2;
 	int emissive_lights = 0;
 	int texel_size = 4;
 	float filter_width = 1.0f;
@@ -260,6 +261,7 @@ private:
 
 protected:
 	void _notification(int p_what);
+	void _validate_property(PropertyInfo &p_property) const;
 	static void _bind_methods();
 
 public:
@@ -271,14 +273,19 @@ public:
 	float get_max_distance() const { return max_distance; }
 	void set_world_ray_distance(float p_value) { world_ray_distance = MAX(p_value, 0.1f); }
 	float get_world_ray_distance() const { return world_ray_distance; }
+	void set_gi_mode(int p_value) {
+		gi_mode = CLAMP(p_value, 0, 1);
+		notify_property_list_changed();
+	}
+	int get_gi_mode() const { return gi_mode; }
+	void set_update_fraction(int p_value);
+	int get_update_fraction() const { return update_fraction; }
+	void set_blur_radius(int p_value) { blur_radius = CLAMP(p_value, 0, 16); }
+	int get_blur_radius() const { return blur_radius; }
 	void set_rays_per_texel(int p_value) { rays_per_texel = CLAMP(p_value, 1, 128); }
 	int get_rays_per_texel() const { return rays_per_texel; }
-	void set_history_length(int p_value) { history_length = CLAMP(p_value, 1, 128); }
+	void set_history_length(int p_value) { history_length = CLAMP(p_value, 0, 128); }
 	int get_history_length() const { return history_length; }
-	void set_emissive_candidates(int p_value) { emissive_candidates = CLAMP(p_value, 1, 16); }
-	int get_emissive_candidates() const { return emissive_candidates; }
-	void set_emissive_rays(int p_value) { emissive_rays = CLAMP(p_value, 1, 16); }
-	int get_emissive_rays() const { return emissive_rays; }
 	void set_emissive_lights(int p_value) { emissive_lights = CLAMP(p_value, 0, PhysXGIEffect::Snapshot::MAX_EMISSIVE_LIGHTS); }
 	int get_emissive_lights() const { return emissive_lights; }
 	void set_texel_size(int p_value) { texel_size = p_value <= 1 ? 1 : (p_value <= 2 ? 2 : (p_value <= 4 ? 4 : 8)); }

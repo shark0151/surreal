@@ -55,8 +55,11 @@ public:
 	RID accum[2]; // trace size: accumulated over frames, ping-ponged
 	RID accum_depth[2]; // trace size: the linear depth each accumulated texel was for
 	RID reservoir[3][2]; // trace size: the bounce hit each texel kept (ReSTIR GI), as the trace pass describes; ping-ponged
-	RID trace_rays; // trace size: this frame's rays' plain mean light (the bounce light's color), mean inverse hit distance
+	RID trace_rays; // trace size: this frame's rays' plain mean light (the debug views'), mean inverse hit distance
 	RID accum_info[2]; // trace size: frames the history holds, its rays' mean inverse hit distance; ping-ponged
+	RID light_change; // trace size: the kept bounce hits' light this frame against last frame's (PASS_RETRACE)
+	RID slow_raw; // trace size: the long history as PASS_TEMPORAL leaves it, before PASS_GUIDE has it follow the short one
+	RID aim; // trace size: the hit each texel's spatial reuse kept (w: 1), where next frame's trace aims a ray in four
 	RID slow[2]; // trace size: the long history (as accum, over more frames), kept near accum; ping-ponged
 	RID filtered[2]; // trace size: the edge-aware filter's passes, ping-ponged
 	RID guide; // trace size: what the spatial filter compares texels by (depth, view-space normal, reach)
@@ -66,6 +69,11 @@ public:
 	RID reflect_filtered[2]; // half size: the accumulated reflections after each filter pass (for the resolve only)
 	RID unlit[2]; // frame size: which pixels showed an unlit material (1), written by the resolve; ping-ponged
 	RID reference_sum; // the GI buffer's size: PXTGI3D path_traced_reference's paths summed (light, first rays that hit)
+	// Fast path tracing (PXTGI3D gi_mode 1): frames rendered (whose turn it is to be traced), and each pixel's frames since
+	// its light (in accum) was traced; ping-ponged.
+	uint32_t pt_frame = 0;
+	RID pt_age[2];
+	int gi_mode_for = -1; // the mode the history is for
 	RID shadow_raw; // frame size, a layer per soft light: the shadow pass's samples
 	RID shadow_sums; // frame size, a layer per soft light: the samples summed over the 7x7 pixels around
 	RID shadow_guide; // frame size: each pixel's depth and normal, packed for the shadow filter's taps
@@ -81,13 +89,14 @@ public:
 	Size2i trace_size;
 	Size2i targets_for;
 	int texel_for = 0;
+	int mode_for = -1; // the GI mode the targets are for
 	int current = 0;
 	bool have_history = false;
 	uint32_t history_serial = 0; // PXTGI3D::reset_history's count when this view last dropped its history
 	Transform3D prev_cam_transform;
 	Projection prev_projection;
 
-	void ensure(RenderingDevice *p_rd, const Size2i &p_frame, int p_texel_size);
+	void ensure(RenderingDevice *p_rd, const Size2i &p_frame, int p_texel_size, int p_gi_mode);
 	void configure(RenderSceneBuffersRD *p_render_buffers) override {}
 	void free_data() override;
 	~PhysXGIView() { free_data(); }
@@ -130,6 +139,7 @@ public:
 		uint64_t dynamic_version = 0;
 		Vector3 sun_direction; // toward the sun, world space
 		Color sun_color; // linear, times energy; black for none
+		float sun_wrap = 0.0f; // how far past its terminator Godot lights a sun with a size (1 - cos of its angular size)
 		// Omni lights: position and 1 / range; linear colour times energy, and the attenuation exponent.
 		static constexpr int MAX_OMNIS = 8;
 		int omni_count = 0;
@@ -137,6 +147,7 @@ public:
 		float omni_inv_range[MAX_OMNIS] = {};
 		Color omni_color[MAX_OMNIS];
 		float omni_attenuation[MAX_OMNIS] = {};
+		float omni_size[MAX_OMNIS] = {}; // radius
 		// Spot lights: as the omni lights, plus the direction they point, the cosine of their cone's half angle and the
 		// cone's edge falloff (1 / spot attenuation, as Godot's shader takes it).
 		static constexpr int MAX_SPOTS = 8;
@@ -148,14 +159,16 @@ public:
 		Color spot_color[MAX_SPOTS];
 		float spot_attenuation[MAX_SPOTS] = {};
 		float spot_cone_attenuation[MAX_SPOTS] = {};
+		float spot_size[MAX_SPOTS] = {};
 		float intensity = 1.0f;
 		float max_distance = 8.0f;
 		float world_distance = 30.0f; // how far a GI ray goes against the collision shapes
 		int rays_per_texel = 4;
 		int history_length = 4; // frames the bounce light takes to follow a change (steady, it's averaged over up to 32)
-		int emissive_candidates = 6; // weighed by a texel for each emissive ray
-		int emissive_rays = 2; // shadow rays a texel sends toward the emissives each frame
 		int texel_size = 4; // pixels across a GI texel
+		int gi_mode = 0; // 0: ReSTIR, 1: fast path tracing (PASS_PT_TRACE)
+		int update_fraction = 4; // fast path tracing: each pixel is traced every this many frames
+		int blur_radius = 4; // fast path tracing: the box blur's radius, in pixels
 		float filter_width = 1.0f; // how far the spatial filter reaches, a multiple of its default (0: off)
 		// Emissive shapes sampled directly by every texel (the nearest to the camera): an oriented box each (center and
 		// three half axes, world space) and the light its surface gives off.
@@ -256,8 +269,14 @@ private:
 		PASS_REFERENCE,
 		PASS_SHADOW,
 		PASS_SHADOW_FILTER,
-		PASS_HISTORY_CLAMP,
+		PASS_GUIDE,
 		PASS_SHADOW_PREFILTER,
+		PASS_BRIGHT,
+		PASS_PT_TRACE,
+		PASS_CAP,
+		PASS_PT_HOLD,
+		PASS_PT_BLUR,
+		PASS_RETRACE,
 		PASS_COUNT,
 	};
 	static constexpr uint32_t REFERENCE_PATHS = 4096; // per pixel, then the reference stops tracing
@@ -289,9 +308,11 @@ private:
 	// The radiance cache: surface patches the off-screen rays hit, hashed by position (cells growing with distance from
 	// the camera) and facing; each holds the light leaving it, bounce light included, refined a ray per frame.
 	static constexpr int CACHE_SLOTS = 1 << 17;
+	static constexpr int BRIGHT_MAX = 4096; // the bright list's size (the shaders' BRIGHT_MAX)
 	static constexpr int CACHE_ROW = 512; // the update pass walks the slots as a CACHE_ROW wide grid
 	RID cache_keys;
 	RID cache_cells;
+	RID bright_cells; // the cache's sources, to aim bounce rays at by power (BRIGHT in the shaders)
 	uint32_t frame = 0;
 	RID debug_buffer; // the debug point's rays (always bound to the trace pass; read back only for the ray view)
 	RID stats_buffer; // the stats view's counters (always bound; cleared, filled and read back only for that view)
