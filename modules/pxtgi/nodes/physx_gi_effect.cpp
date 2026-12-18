@@ -287,6 +287,11 @@ vec3 unpack_normal(float v) {
 	return oct_decode(vec2(float(u >> 10u), float(u & 1023u)) / 1023.0 * 2.0 - 1.0);
 }
 
+// The light sources changed this frame (a lamp switched, an emitter gone): the GI's histories start over.
+bool light_restart() {
+	return f.reflect.w == 0.0;
+}
+
 // A pixel's linear depth (half float; 0: no lit surface) and view-space normal (octahedral, 8 bits an axis) in one uint.
 uint pack_guide(float z, vec3 n) {
 	uvec2 q = uvec2(round(clamp(oct_encode(n) * 0.5 + 0.5, 0.0, 1.0) * 255.0));
@@ -1123,6 +1128,10 @@ const uint CACHE_FREED = 2u;
 bool reading_for_pixels = false;
 // Whether the last world_light took an emitter's glow: light, not a bounce (PT's cap leaves it alone).
 bool hit_glow = false;
+// Last frame's image still holds the old light (the frame the light sources change): no hit's light is read from it.
+bool stale_image = false;
+// The cells still hold the old light too (the cache pass, that frame): a hit takes its glow and direct light alone.
+bool stale_cells = false;
 
 uint hash_u(uint x) {
 	x ^= x >> 16;
@@ -1379,6 +1388,25 @@ bool in_glow(int hit, vec3 x) {
 	return all(greaterThanEqual(l, prims.p[hit].glow_lo.xyz)) && all(lessThanEqual(l, prims.p[hit].glow_hi.xyz));
 }
 
+// The glow (luminance) of a cell at x (normal n) on a glowing face of an emissive not lit as a light, as world_light
+// gives a hit there; else 0.
+float cell_glow(vec3 x, vec3 n) {
+	int e = emissive_at(x);
+	if (e < f.shadow_lights.w) {
+		return 0.0;
+	}
+	int hit = int(f.emit_center[e].w);
+	bool seen[3];
+	vec3 c[3], u[3], v[3], fn[3];
+	emissive_faces(x + n * 0.05, e, seen, c, u, v, fn);
+	for (int a = 0; a < 3; a++) {
+		if (seen[a] && dot(fn[a], n) > 0.9 && abs(dot(x - c[a], fn[a])) < 0.05 && in_glow(hit, x)) {
+			return dot(prims.p[hit].emission.rgb * f.sun_color.w, vec3(0.2126, 0.7152, 0.0722));
+		}
+	}
+	return 0.0;
+}
+
 #ifndef SCREEN_HELPERS
 vec2 screen_prev(vec2 sp, vec3 v, out float r_depth) {
 	return prev_pixel(v, r_depth);
@@ -1424,7 +1452,7 @@ vec3 world_light(vec3 x, vec3 n, int hit, sampler2D depth_tex, sampler2D color_t
 	vec3 v = (f.world_to_view * vec4(x, 1.0)).xyz;
 	// A traced mesh's hit doesn't take the screen's light either: what's there may be its other side. Nor a side facing
 	// away from the camera: the screen shows the other side there (a wall's lit inside, for its outside).
-	if (prims.p[hit].glow_hi.w < 0.5 && v.z < -f.clip.x && dot(mat3(f.world_to_view) * n, v) < 0.0) {
+	if (!stale_image && prims.p[hit].glow_hi.w < 0.5 && v.z < -f.clip.x && dot(mat3(f.world_to_view) * n, v) < 0.0) {
 		vec2 sp = pixel_from_view(v, f.proj_info);
 		if (on_screen(sp)) {
 			float sd = texelFetch(depth_tex, ivec2(sp), 0).r;
@@ -1452,6 +1480,9 @@ vec3 world_light(vec3 x, vec3 n, int hit, sampler2D depth_tex, sampler2D color_t
 	}
 #endif
 	vec3 glow = glows && glowing_here ? prims.p[hit].emission.rgb * f.sun_color.w : vec3(0.0);
+	if (stale_cells) {
+		return glow + albedo * direct_light(x, n);
+	}
 	if (prims.p[hit].glow_hi.w > 0.5 && f.cache.z != 0u) {
 		// A traced skinned mesh moves through the cache's cells: one at its surface is fresh (no bounce light yet)
 		// where it has just moved to, and inside it once it moves on, a dark patch crossing it as it walks. Its bounce
@@ -2063,6 +2094,9 @@ void main() {
 	vec3 world_n = normalize(mat3(f.view_to_world) * n);
 	int own = emissives > 0 ? emissive_at(world_origin) : -1; // the emissive this texel lies on
 	rng_state = hash_u(uint(px.x) | (uint(px.y) << 16u)) ^ hash_u(uint(f.misc.x) + 0x632be5abu);
+	// The frame the light sources change, no march (it reads last frame's image): the shapes' hits take the cells' light,
+	// which the cache pass has just started over.
+	stale_image = light_restart();
 	// Where this surface was last frame, in the reservoirs: none (just come into view) and it takes 4 times the rays
 	// this once, so it starts close to right rather than as a blotch.
 	bool seen_before = false;
@@ -2169,7 +2203,7 @@ void main() {
 			debug_rays.v[r * 3 + 2] = vec4(0.0);
 		}
 		// Debug mode 3: only the collision shapes' light, to see what the world trace adds.
-		for (int s = 0; s < (int(f.misc.w) >= 3 ? 0 : STEPS); s++) {
+		for (int s = 0; s < (int(f.misc.w) >= 3 || stale_image ? 0 : STEPS); s++) {
 			float along = f.misc.y * pow((float(s) + jitter) / float(STEPS), 2.0);
 			float in_front = last;
 			last = along;
@@ -2282,9 +2316,10 @@ void main() {
 	// Reuse (ReSTIR GI), over time: the hit this surface kept last frame competes with this frame's rays, weighed by what
 	// it's worth here (its light read again if it's in view). Then the spatial pass lets neighbors' compete too. In a
 	// dim corner, where a few rays in many find the light, a texel keeps the ones that did, instead of a different few
-	// each frame (a crawl, after the filter). Not with no history (history_length 0).
+	// each frame (a crawl, after the filter). Not with no history (history_length 0), nor when the light sources change:
+	// the hit kept holds the old light.
 	Reservoir res = fresh;
-	if (seen_before && pc.reuse.y > 0 && int(f.misc.w) == 0) {
+	if (seen_before && pc.reuse.y > 0 && int(f.misc.w) == 0 && !light_restart()) {
 		vec4 a4 = texelFetch(prev_res_a, tp, 0);
 		vec4 b4 = texelFetch(prev_res_b, tp, 0);
 		vec4 c4 = texelFetch(prev_res_c, tp, 0);
@@ -2431,14 +2466,15 @@ void main() {
 				was_info /= taken;
 				if (!any(isnan(was_light)) && !any(isnan(was_slow)) && !any(isnan(was_info))) {
 					// A surface just uncovered takes its first frames at full weight, then settles to the last
-					// history_length frames (the long history: all of them, up to 32).
-					frames = min(was_info.x + 1.0, float(max(pc.history.y, 32)));
+					// history_length frames (the long history: all of them, up to 32). As does every surface when the
+					// light sources change.
+					frames = min((light_restart() ? 0.0 : was_info.x) + 1.0, float(max(pc.history.y, 32)));
 					frames = min(frames, allowed);
 					float alpha = max(1.0 / frames, 1.0 / float(max(pc.history.y, 2)));
 					stat_was_a = was_light.a;
 					result = mix(was_light, now, alpha);
-					// While the light sources have just changed (a lamp switched), as quick to follow as the short one.
-					slow_result = f.reflect.w > 0.0 ? result : mix(was_slow, now, 1.0 / frames);
+					// For a while after the light sources change, as quick to follow as the short one.
+					slow_result = f.reflect.w < 60.0 ? result : mix(was_slow, now, 1.0 / frames);
 					inv_dist = mix(was_info.y, inv_dist, 1.0 / frames);
 				}
 			}
@@ -2829,6 +2865,19 @@ void main() {
 		return;
 	}
 	vec3 n = normalize(cell.normal.xyz);
+	vec3 origin = cell.pos.xyz + n * 0.03;
+	// Inside an emissive (a lamp shown or moved where the cell was made): its rays would start in the lamp, and its samples
+	// of the lamp all but touch it, each as bright as a sample may be.
+	for (int i = 0; i < int(f.reflect.z); i++) {
+		vec3 d = origin - f.emit_center[i].xyz;
+		vec3 ax = f.emit_x[i].xyz;
+		vec3 ay = f.emit_y[i].xyz;
+		vec3 az = f.emit_z[i].xyz;
+		if (abs(dot(d, ax)) < dot(ax, ax) && abs(dot(d, ay)) < dot(ay, ay) && abs(dot(d, az)) < dot(az, az)) {
+			cache_keys.k[slot] = CACHE_FREED;
+			return;
+		}
+	}
 	vec3 t = normalize(cross(n, abs(n.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
 	vec3 b = cross(n, t);
 	float jitter = float(hash_u(slot) & 0xffffu) / 65536.0;
@@ -2836,11 +2885,12 @@ void main() {
 	float phi = 6.2831853 * fract(float(hash_u(slot ^ 0x5bd1e995u) & 0xffffu) / 65536.0 + float(f.cache.x) * 0.5698402910);
 	vec3 dir = normalize(t * (sqrt(u) * cos(phi)) + b * (sqrt(u) * sin(phi)) + n * sqrt(max(0.0, 1.0 - u)));
 
-	vec3 origin = cell.pos.xyz + n * 0.03;
 	vec3 arriving = vec3(0.0);
 	float far = f.ambient.w;
 	vec3 wn;
 	int emissives = int(f.reflect.z);
+	// The frame the light sources change, what it hits holds the old light (last frame's image, the cells).
+	stale_image = stale_cells = light_restart();
 	int hit = trace_world(origin, dir, far, wn);
 	if (hit >= 0) {
 		arriving = world_light(origin + dir * far, wn, hit, depth_tex, color_tex, false, false, false);
@@ -2854,15 +2904,20 @@ void main() {
 		float pick = fract(float(hash_u(slot ^ 0x165667b1u) & 0xffffu) / 65536.0 + float(f.cache.x) * 0.6180339887);
 		arriving += sample_emissive(cell.pos.xyz, n, xi, pick, f.shadow_lights.w);
 	}
-	// A cell averages its last 32 samples; while the light sources have just changed (a lamp switched off, an emitter
-	// gone) only its last 4, so the old light doesn't linger for seconds.
-	float samples = min(cell.normal.w + 1.0, f.reflect.w > 0.0 ? 4.0 : 32.0);
+	// A cell averages its last 32 samples. The frame the light sources change (a lamp switched off, an emitter gone) it
+	// starts over, then averages only its last 4 for a while: the light bounced between cells settles quickly.
+	float samples = min((light_restart() ? 0.0 : cell.normal.w) + 1.0, f.reflect.w < 60.0 ? 4.0 : 32.0);
 	vec3 incoming = mix(cell.incoming.rgb, arriving, 1.0 / samples);
 	if (any(isnan(incoming))) {
 		incoming = vec3(0.0);
 	}
 	cells.c[slot].normal.w = samples;
 	vec3 leaving = cell.albedo.rgb * (direct_light(cell.pos.xyz, n) + incoming);
+	// Its glow, set when it was made, read again when the light sources change: a lamp switched on goes on the bright
+	// list that frame, one switched off comes off it.
+	if (light_restart()) {
+		cell.outgoing.w = cell_glow(cell.pos.xyz, n);
+	}
 	cells.c[slot].outgoing = vec4(leaving, cell.outgoing.w);
 	// A source (lit directly, or glowing: more light leaving than arriving) goes on the bright list, by power: its
 	// luminance times its area in the cell. incoming.w: its place there + 1.
@@ -4261,7 +4316,10 @@ void main() {
 		vec3 xn = normalize(mat3(f.view_to_world) * n);
 		vec3 x = (f.view_to_world * vec4(ray_start(p, n), 1.0)).xyz;
 		if (f.counts.x > 0 && !probe_overrides((f.view_to_world * vec4(p, 1.0)).xyz, 1)) {
-			const int RAYS = clamp(int(f.cache.w), 1, 128);
+			// The frame the light sources change, every pixel traces (the held ones hold the old light), with the
+			// tile's share of the rays, and reads nothing from last frame's image.
+			stale_image = light_restart();
+			const int RAYS = clamp(int(f.cache.w) / (light_restart() ? max(pc.pt.y, 1) : 1), 1, 128);
 			int own = int(f.reflect.z) > 0 ? emissive_at(x) : -1; // the emissive this pixel lies on
 			mat2x3 tb = across(xn);
 			// The cosine rays' two angles step along an R2 sequence by the pixel's turn and ray, from a hashed offset per
@@ -5257,7 +5315,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	data.reflect[0] = (float)s.reflection_mode;
 	data.reflect[1] = s.reflection_cutoff;
 	data.reflect[2] = (float)s.emissive_count;
-	data.reflect[3] = s.light_changed ? 1.0f : 0.0f;
+	data.reflect[3] = (float)MIN(s.light_change_age, 1 << 16);
 	float running = 0.0f;
 	for (int i = 0; i < s.emissive_count; i++) {
 		const Vector3 c = s.emissive_center[i];
@@ -5491,6 +5549,11 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		int32_t pt[8] = { (int32_t)v.pt_frame, s.update_fraction, velocity.is_valid() ? 1 : 0, v.have_history ? 1 : 0, 1, 1, 0, 0 };
 		pt_tile(s.update_fraction, v.pt_frame, pt + 4);
 		pt[1] = pt[4] * pt[5]; // the fraction the tiles have
+		if (s.light_change_age == 0) {
+			// The light sources changed: every pixel traced this frame (PASS_PT_TRACE takes pt[1]'s share of the rays).
+			pt[4] = pt[5] = 1;
+			pt[6] = pt[7] = 0;
+		}
 		_dispatch(rd, PASS_PT_HOLD, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.accum_depth[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.pt_age[v.current]), sampled(7, nearest_sampler, v.accum[prev]), sampled(8, nearest_sampler, v.accum_depth[prev]), sampled(10, nearest_sampler, v.pt_age[prev]), sampled(12, nearest_sampler, velocity.is_valid() ? velocity : depth) }, v.trace_size, pt, sizeof(pt));
 		_dispatch(rd, PASS_PT_TRACE, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 18, v.pt_age[v.current]), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, bright_cells) }, Size2i((v.trace_size.x + pt[4] - 1) / pt[4], (v.trace_size.y + pt[5] - 1) / pt[5]), pt, sizeof(pt));
 		// A pixel whose rays found a small bright spot can't stand out of its neighbors (as ReSTIR's texels).

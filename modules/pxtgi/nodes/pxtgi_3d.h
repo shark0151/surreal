@@ -105,6 +105,7 @@ class PXTGI3D : public Node3D {
 		// outside it doesn't glow (a pot's thin light strip lights only its band, not the pot). Unset: all of it.
 		bool glow_region_set = false;
 		AABB glow_region;
+		bool may_glow = false; // glows, or may once its material's emission energy is turned up: kept among the emissives
 		bool mesh_proxy = false;
 		bool fixed = false; // a static body's shape (not animatable): a reflection probe's capture of it stays true
 		ObjectID shape_resource; // a collision shape's Shape3D when found: another one means finding the shapes again
@@ -164,10 +165,10 @@ class PXTGI3D : public Node3D {
 	LocalVector<ObjectID> suns; // every DirectionalLight3D: the brightest one drawn on surfaces is the sun, chosen each frame
 	Ref<Environment> environment; // the one whose SDFGI is the switch, given its own settings back on leaving
 	uint32_t last_hash = 0; // what was published last: a change means the GI has to converge again
-	// What gives off light (which lights and emitters, how bright; not where, as moving lamps change it every frame):
-	// a change lets the radiance cache follow quickly for a while.
+	// What gives off light (which lights and emitters, how bright; not where, as moving lamps change it every frame),
+	// and how many frames ago that last changed: the GI follows quickly for a while after.
 	uint32_t last_sources_hash = 0;
-	int fresh_frames = 0;
+	int light_change_age = 0;
 	LocalVector<ObjectID> omnis;
 	LocalVector<ObjectID> spots;
 	LocalVector<ObjectID> probes; // ReflectionProbes: where they override the GI, it isn't traced
@@ -180,10 +181,12 @@ class PXTGI3D : public Node3D {
 	ObjectID tracked_root; // the node they were found under (the edited scene in the editor); none: walk again
 	bool tracked_changed = true; // a tracked node came or went (or a look or shape changed): find the shapes again
 	int frames_since_rescan = 0;
-	// Each tracked shape's and mesh's look (albedo, emission), worked out once and then a slice of them each frame
-	// (all in about a second), so a changed material reaches the GI without a pause.
+	// Each tracked shape's and mesh's look (albedo, emission), worked out once and then again each frame for those that
+	// glow or may glow, and for a slice of the rest (all in about a second), so a changed material reaches the GI
+	// without a pause.
 	HashMap<ObjectID, Pair<Color, Color>> looks;
 	LocalVector<ObjectID> look_order;
+	LocalVector<ObjectID> glow_order;
 	uint32_t look_cursor = 0;
 	HashMap<ObjectID, int> entry_of; // a shape node's index in shapes
 	uint32_t verify_cursor = 0;

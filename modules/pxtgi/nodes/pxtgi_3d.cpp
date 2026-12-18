@@ -656,6 +656,43 @@ void body_look(Node *p_body, Color &r_albedo, Color &r_emission) {
 	}
 }
 
+// Whether a material may give off light, now or once its emission energy is turned up: a glow in its metadata, or
+// emission on with a color (or texture) to give.
+bool material_may_glow(const Ref<Material> &p_material) {
+	if (p_material.is_null()) {
+		return false;
+	}
+	if (p_material->has_meta(meta_emission())) {
+		return true;
+	}
+	const Ref<BaseMaterial3D> base = p_material;
+	return base.is_valid() && base->get_feature(BaseMaterial3D::FEATURE_EMISSION) && (base->get_emission().get_luminance() > 0.0f || base->get_texture(BaseMaterial3D::TEXTURE_EMISSION).is_valid());
+}
+
+// Whether a node's look may give off light, now or later: a glow in metadata, or a material that may glow (on the
+// mesh, or on the body's mesh, for a collision shape).
+bool may_glow(Node *p_node) {
+	MeshInstance3D *mesh = Object::cast_to<MeshInstance3D>(p_node);
+	if (mesh == nullptr && p_node->get_parent() != nullptr) {
+		if (p_node->get_parent()->has_meta(meta_emission())) {
+			return true;
+		}
+		mesh = body_mesh(p_node->get_parent());
+	}
+	if (mesh == nullptr || mesh->get_mesh().is_null()) {
+		return false;
+	}
+	if (mesh->has_meta(meta_emission())) {
+		return true;
+	}
+	for (int i = 0; i < mesh->get_mesh()->get_surface_count(); i++) {
+		if (material_may_glow(surface_material(mesh, i))) {
+			return true;
+		}
+	}
+	return false;
+}
+
 // Whether the GI keeps track of a node: a light (which ones it uses is chosen each frame, as lights are often hidden
 // and shown rather than added and removed), a reflection probe, a collision shape of a body (an Area3D's are trigger
 // volumes, not surfaces: they neither block nor bounce light) or a mesh outside any body (which gives off light as its
@@ -1311,26 +1348,25 @@ Pair<Color, Color> PXTGI3D::_look_of(Node *p_node) const {
 	return look;
 }
 
-// The looks of a slice of the tracked shapes and meshes, worked out again: a shape whose look changed is rewritten
-// (r_changed); one that starts or stops giving off light, or a collision shape given another Shape3D, means finding
-// the shapes again.
+// The looks of the tracked shapes and meshes that glow or may glow, and of a slice of the rest, worked out again: a
+// shape whose look changed is rewritten (r_changed); one that starts or stops giving off light, or a collision shape
+// given another Shape3D, means finding the shapes again. The glowing ones every frame: a lamp dimmed or switched off
+// by its material changes the light at once (and they are few).
 void PXTGI3D::_restyle_slice(LocalVector<int> &r_changed) {
-	const uint32_t count = look_order.size();
-	for (uint32_t k = 0; k < count / 60 + 1 && count > 0; k++) {
-		const ObjectID id = look_order[look_cursor++ % count];
-		Node *node = ObjectDB::get_instance<Node>(id);
-		Pair<Color, Color> *known = looks.getptr(id);
+	auto restyle = [&](const ObjectID &p_id) {
+		Node *node = ObjectDB::get_instance<Node>(p_id);
+		Pair<Color, Color> *known = looks.getptr(p_id);
 		if (node == nullptr || known == nullptr) {
-			continue;
+			return;
 		}
 		// A mesh asking to be traced, or no longer: find the shapes again.
 		if (const MeshInstance3D *mesh = Object::cast_to<MeshInstance3D>(node)) {
-			if (wants_traced(mesh) != traced_nodes.has(id)) {
+			if (wants_traced(mesh) != traced_nodes.has(p_id)) {
 				tracked_changed = true;
 			}
 		}
 		const Pair<Color, Color> look = _look_of(node);
-		const int *index = entry_of.getptr(id);
+		const int *index = entry_of.getptr(p_id);
 		if (index) {
 			const CollisionShape3D *cs = Object::cast_to<CollisionShape3D>(node);
 			if (cs && (cs->get_shape().is_valid() ? cs->get_shape()->get_instance_id() : ObjectID()) != shapes[*index].shape_resource) {
@@ -1338,9 +1374,9 @@ void PXTGI3D::_restyle_slice(LocalVector<int> &r_changed) {
 			}
 		}
 		if (look.first == known->first && look.second == known->second) {
-			continue;
+			return;
 		}
-		if ((look.second.get_luminance() > 0.0f) != (known->second.get_luminance() > 0.0f)) {
+		if ((look.second.get_luminance() > 0.0f) != (known->second.get_luminance() > 0.0f) && (index == nullptr || !shapes[*index].may_glow)) {
 			tracked_changed = true;
 		}
 		*known = look;
@@ -1349,6 +1385,13 @@ void PXTGI3D::_restyle_slice(LocalVector<int> &r_changed) {
 			shapes[*index].emission = shapes[*index].traced >= 0 ? Color(0, 0, 0) : look.second;
 			r_changed.push_back(*index);
 		}
+	};
+	for (const ObjectID &id : glow_order) {
+		restyle(id);
+	}
+	const uint32_t count = look_order.size();
+	for (uint32_t k = 0; k < count / 60 + 1 && count > 0; k++) {
+		restyle(look_order[look_cursor++ % count]);
 	}
 }
 
@@ -1373,8 +1416,10 @@ MeshInstance3D *PXTGI3D::_emissive_mesh(int p_index, int &r_surface) const {
 	r_surface = -1;
 	float brightest = 0.0f;
 	for (int i = 0; i < source->get_surface_count(); i++) {
-		const float glow = material_glow(surface_material(mesh, i)).get_luminance();
-		if (glow > brightest) {
+		// The brightest; while none glows, the first that may (switched off by its emission energy).
+		const Ref<Material> material = surface_material(mesh, i);
+		const float glow = material_glow(material).get_luminance();
+		if (glow > brightest || (r_surface < 0 && material_may_glow(material))) {
 			brightest = glow;
 			r_surface = i;
 		}
@@ -1490,6 +1535,7 @@ void PXTGI3D::_rescan() {
 	spots.clear();
 	probes.clear();
 	look_order.clear();
+	glow_order.clear();
 	entry_of.clear();
 	traced_meshes.clear();
 	traced_nodes.clear();
@@ -1529,10 +1575,15 @@ void PXTGI3D::_rescan() {
 			look = &looks.insert(id, _look_of(n))->value;
 		}
 		look_order.push_back(id);
+		const bool glows = look->second.get_luminance() > 0.0f || may_glow(n);
+		if (glows) {
+			glow_order.push_back(id);
+		}
 		ShapeEntry entry;
 		entry.shape_node = id;
 		entry.albedo = look->first;
 		entry.emission = look->second;
+		entry.may_glow = glows;
 		if (MeshInstance3D *mesh = Object::cast_to<MeshInstance3D>(n)) {
 			if (wants_traced(mesh)) {
 				// A skinned mesh traced as its triangles (its glow, if any, isn't: it lights nothing).
@@ -1553,9 +1604,9 @@ void PXTGI3D::_rescan() {
 				shapes.push_back(entry);
 				continue;
 			}
-			// A mesh outside any body only counts while it gives off light (and not when it's kept out of GI, as
-			// Godot's own GI leaves it out).
-			if (mesh->get_mesh().is_null() || entry.emission.get_luminance() <= 0.0f || mesh->get_gi_mode() == GeometryInstance3D::GI_MODE_DISABLED || mesh_has_collision(mesh)) {
+			// A mesh outside any body only counts while it gives off light, or may (a lamp switched off by its emission
+			// energy: it stays where it is), and not when it's kept out of GI, as Godot's own GI leaves it out.
+			if (mesh->get_mesh().is_null() || !glows || mesh->get_gi_mode() == GeometryInstance3D::GI_MODE_DISABLED || mesh_has_collision(mesh)) {
 				continue;
 			}
 			entry.mesh_proxy = true;
@@ -1581,9 +1632,10 @@ void PXTGI3D::_rescan() {
 	}
 	body_entries.clear();
 	proxy_entries.clear();
+	// Those that glow, and those that may (a lamp switched off by its emission energy): switched on, it's among them.
 	emissive_entries.clear();
 	for (uint32_t i = 0; i < shapes.size(); i++) {
-		if (shapes[i].emission.get_luminance() > 0.0f) {
+		if (shapes[i].may_glow && shapes[i].traced < 0) {
 			emissive_entries.push_back(i);
 		}
 	}
@@ -2113,7 +2165,7 @@ void PXTGI3D::_publish() {
 		for (int i : emissive_entries) {
 			Transform3D frame;
 			AABB local;
-			if (!_emissive_frame(i, frame, local)) {
+			if (shapes[i].emission.get_luminance() <= 0.0f || !_emissive_frame(i, frame, local)) {
 				continue;
 			}
 			const Vector3 center = frame.xform(local.get_center());
@@ -2246,7 +2298,30 @@ void PXTGI3D::_publish() {
 		s.probe_core[i] = core;
 		s.probe_overrides[i] = overrides;
 	}
-	s.light_changed = fresh_frames > 0;
+	// The light sources themselves (which and how bright): when they change (a lamp switched, an emitter gone or dimmed)
+	// the GI starts over, so the old light doesn't linger. Every light and emissive of the scene, not the ones chosen for
+	// the camera: walking about changes which are chosen, not the light.
+	uint32_t sources = hash_murmur3_one_32(omnis.size() | (spots.size() << 10) | (emissive_entries.size() << 20));
+	sources = hash_murmur3_one_float(s.sun_color.r + s.sun_color.g * 3.1f + s.sun_color.b * 7.3f, sources);
+	for (const LocalVector<ObjectID> *list : { &omnis, &spots }) {
+		for (const ObjectID &id : *list) {
+			const Light3D *light = ObjectDB::get_instance<Light3D>(id);
+			const Color c = light != nullptr && light->is_inside_tree() && light->is_visible_in_tree() ? light_strength(light) : Color(0, 0, 0);
+			sources = hash_murmur3_one_float(c.r + c.g * 3.1f + c.b * 7.3f, sources);
+		}
+	}
+	for (int i : emissive_entries) {
+		// A hidden one gives off nothing.
+		const Color c = i < (int)entry_valid.size() && entry_valid[i] ? shapes[i].emission : Color(0, 0, 0);
+		sources = hash_murmur3_one_float(c.r + c.g * 3.1f + c.b * 7.3f, sources);
+	}
+	if (sources != last_sources_hash) {
+		last_sources_hash = sources;
+		light_change_age = 0;
+	} else if (light_change_age < (1 << 20)) {
+		light_change_age++;
+	}
+	s.light_change_age = light_change_age;
 	PhysXGIEffect::set_settings(get_instance_id(), s);
 	_update_traced_shadows();
 	// SDFGI is only the switch that makes surfaces read the GI buffer: on, at its cheapest (one cascade of 8 m cells,
@@ -2281,29 +2356,6 @@ void PXTGI3D::_publish() {
 	if (h != last_hash) {
 		last_hash = h;
 		PhysXGIEffect::unsettle();
-	}
-	// The light sources themselves (which and how bright): a lamp switched off or an emitter gone shouldn't glow on in
-	// the radiance cache for seconds. Published from the next frame, for 60 frames.
-	// Every light and emissive of the scene, not the ones chosen for the camera: walking about changes which are
-	// chosen, not the light.
-	uint32_t sources = hash_murmur3_one_32(omnis.size() | (spots.size() << 10) | (emissive_entries.size() << 20));
-	sources = hash_murmur3_one_float(s.sun_color.r + s.sun_color.g * 3.1f + s.sun_color.b * 7.3f, sources);
-	for (const LocalVector<ObjectID> *list : { &omnis, &spots }) {
-		for (const ObjectID &id : *list) {
-			const Light3D *light = ObjectDB::get_instance<Light3D>(id);
-			const Color c = light != nullptr && light->is_inside_tree() && light->is_visible_in_tree() ? light_strength(light) : Color(0, 0, 0);
-			sources = hash_murmur3_one_float(c.r + c.g * 3.1f + c.b * 7.3f, sources);
-		}
-	}
-	for (int i : emissive_entries) {
-		const Color &c = shapes[i].emission;
-		sources = hash_murmur3_one_float(c.r + c.g * 3.1f + c.b * 7.3f, sources);
-	}
-	if (sources != last_sources_hash) {
-		last_sources_hash = sources;
-		fresh_frames = 60;
-	} else if (fresh_frames > 0) {
-		fresh_frames--;
 	}
 }
 
