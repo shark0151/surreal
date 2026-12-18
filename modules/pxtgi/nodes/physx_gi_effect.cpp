@@ -4366,10 +4366,16 @@ void main() {
 			const int RAYS = clamp(int(f.cache.w) / (light_restart() ? max(pc.pt.y, 1) : 1), 1, 128);
 			int own = int(f.reflect.z) > 0 ? emissive_at(x) : -1; // the emissive this pixel lies on
 			mat2x3 tb = across(xn);
-			// The cosine rays' two angles step along an R2 sequence by the pixel's turn and ray, from a hashed offset per
-			// pixel.
+			// The cosine rays' two angles step along an R2 sequence by the pixel's turn and ray, from an offset per pixel:
+			// in each 4x4 block, a cell each of the 4x4 grid over the angles (jittered, the block's grid shifted), so at
+			// every step the block's rays cover the hemisphere evenly, as do each 2x2 of it and the pixels a frame traces.
+			const uint CELL[16] = uint[](0u, 6u, 7u, 1u, 9u, 15u, 14u, 8u, 10u, 12u, 13u, 11u, 3u, 5u, 4u, 2u);
 			uint pixel_hash = hash_u(uint(px.x) | (uint(px.y) << 16u));
-			vec2 noise = vec2(float(hash_u(pixel_hash ^ 0x68e31da4u) & 0xffffu), float(hash_u(pixel_hash ^ 0xb5297a4du) & 0xffffu)) / 65536.0;
+			uint block_hash = hash_u(uint(px.x >> 2) | (uint(px.y >> 2) << 16u) | 0x80008000u);
+			uint cell = CELL[(px.y & 3) * 4 + (px.x & 3)];
+			vec2 jitter = vec2(float(hash_u(pixel_hash ^ 0x68e31da4u) & 0xffffu), float(hash_u(pixel_hash ^ 0xb5297a4du) & 0xffffu)) / 65536.0;
+			vec2 shift = vec2(float(block_hash & 0xffffu), float(block_hash >> 16u)) / 65536.0;
+			vec2 noise = fract(shift + (vec2(float(cell & 3u), float(cell >> 2u)) + jitter) * 0.25);
 			rng_state = pixel_hash ^ hash_u(uint(pc.pt.x) + 0x632be5abu);
 			float bright_share = bright.count > 0u && bright.total > 0.0 && f.cache.z != 0u ? 0.25 : 0.0;
 			uint turn = uint(pc.pt.x / max(pc.pt.y, 1)) % 4096u;
