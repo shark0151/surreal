@@ -1493,7 +1493,13 @@ vec3 world_light(vec3 x, vec3 n, int hit, sampler2D depth_tex, sampler2D color_t
 			cells.c[slot].cover = vec4(1.0, 0.0, 0.0, 0.0);
 			cells.c[slot].sources = vec4(0.0);
 		} else if (slot >= 0 && from_pixels) {
+#ifdef CELLS_FOLLOW_HITS
+			// Its light is worked out where the pixels' rays land on it, not at one point of it: a shadow's edge across
+			// the cell would light or darken the cell for all of them.
+			cells.c[slot].pos = vec4(x, uintBitsToFloat(f.cache.x));
+#else
 			cells.c[slot].pos.w = uintBitsToFloat(f.cache.x);
+#endif
 		}
 	}
 	vec3 v = (f.world_to_view * vec4(x, 1.0)).xyz;
@@ -4387,6 +4393,7 @@ layout(push_constant, std430) uniform Params {
 pc;
 #define SCREEN_VELOCITY (pc.pt.z != 0)
 #define SHORT_HITS
+#define CELLS_FOLLOW_HITS
 @SCREEN@
 @WORLD@
 @BRIGHT@
@@ -4463,7 +4470,7 @@ void main() {
 					vec3 seen = world_light(h, hn, hit, depth_tex, color_tex, true, false, false);
 					glow = glow || (hit_glow && seen != vec3(0.0));
 					if (short_lit) {
-						// One of them, by chance, takes the emissives' light below for all.
+						// One of them, by chance, takes the emissives' and the sky's light below for all.
 						shorts += 1.0;
 						if (rng() * shorts < 1.0) {
 							short_pos = h;
