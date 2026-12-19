@@ -1118,6 +1118,7 @@ struct Cell {
 	vec4 incoming;
 	vec4 outgoing;
 	vec4 cover; // x: the share of the cell's square on its plane that its surface covers, y: the tests it's from
+	vec4 sources; // PT's: the light arriving straight from the emissives and the sky (a running mean); incoming then the bounce
 };
 layout(std430, set = 0, binding = 7) restrict buffer CacheCells {
 	Cell c[];
@@ -1134,6 +1135,11 @@ bool stale_image = false;
 bool stale_cells = false;
 // The emissives' light comes from sampling them (PT): a hit on one leaves its glow out, not only on those lit as lights.
 bool glow_sampled = false;
+// The hit world_light works out is closer than its cell is across (SHORT_HITS); short_lit: it was lit as one (no light
+// from the screen or its cell), short_albedo its albedo, for the emissives' and the sky's light its caller samples.
+bool short_hit = false;
+bool short_lit = false;
+vec3 short_albedo = vec3(0.0);
 
 uint hash_u(uint x) {
 	x ^= x >> 16;
@@ -1195,10 +1201,13 @@ int cache_slot(vec3 x, vec3 n, bool claim, out bool claimed) {
 	return -1;
 }
 
-// The bounce light arriving at x (facing n), or with leaving the light leaving it, blended from the eight refined cells
+// The light arriving at x (facing n), the light leaving it, or the bounce alone (what), blended from the eight refined cells
 // around it as a texture is filtered: one cell's own value shows as a square patch where a reflection looks at it.
 // Black when none is refined yet.
-vec3 smooth_cache(vec3 x, vec3 n, bool leaving) {
+const int CACHE_ARRIVING = 0;
+const int CACHE_LEAVING = 1;
+const int CACHE_BOUNCE = 2; // the light arriving but straight from the emissives and the sky (PT's cells keep it apart)
+vec3 smooth_cache(vec3 x, vec3 n, int what) {
 	float dist = length(x - f.view_to_world[3].xyz);
 	uint level = uint(clamp(floor(log2(max(dist, 1.0) / 8.0)) + 1.0, 0.0, 5.0));
 	vec3 c = x / (0.25 * float(1u << level)) - 0.5;
@@ -1222,7 +1231,8 @@ vec3 smooth_cache(vec3 x, vec3 n, bool leaving) {
 					}
 					vec3 w3 = mix(1.0 - t, t, vec3(o));
 					float w = w3.x * w3.y * w3.z;
-					sum += vec4((leaving ? cells.c[slot].outgoing.rgb : cells.c[slot].incoming.rgb) * w, w);
+					vec3 c = what == CACHE_LEAVING ? cells.c[slot].outgoing.rgb : cells.c[slot].incoming.rgb + (what == CACHE_ARRIVING ? cells.c[slot].sources.rgb : vec3(0.0));
+					sum += vec4(c * w, w);
 				}
 				break;
 			}
@@ -1297,12 +1307,15 @@ float sized_nl(float p_nl, float p_size, float p_dist) {
 
 // The light a surface patch receives straight from the sun and the omni lights (shadowed by the shapes), and the
 // ambient light: what it shows times its albedo, before any bounce light. As Godot draws it, so what a ray reads off
-// the screen and what it works out off it agree.
+// the screen and what it works out off it agree. The shadow rays are traced from the lights' side: just off the floor
+// a character stands on lies inside the character, and a ray leaving it doesn't see it.
 vec3 direct_light(vec3 x, vec3 n) {
 	vec3 light = f.ambient.rgb;
+	vec3 o = x + n * 0.02;
 	float lit = min(dot(n, f.sun_direction.xyz) + f.light_size[4].x, 1.0);
 	if (lit > 0.0 && f.sun_direction.w > 0.5) {
-		if (!blocked(x + n * 0.02, f.sun_direction.xyz, 1e6)) {
+		float out_t = scene_exit(o, f.sun_direction.xyz);
+		if (!blocked(o + f.sun_direction.xyz * out_t, -f.sun_direction.xyz, out_t)) {
 			light += f.sun_color.rgb * lit;
 		}
 	}
@@ -1323,7 +1336,7 @@ vec3 direct_light(vec3 x, vec3 n) {
 		if (falloff <= 0.0) {
 			continue;
 		}
-		if (blocked(x + n * 0.02, l, dist - 0.05)) {
+		if (blocked(o + l * (dist - 0.05), -l, dist - 0.05)) {
 			continue;
 		}
 		light += f.omni_color[i].rgb * nl * falloff;
@@ -1349,7 +1362,7 @@ vec3 direct_light(vec3 x, vec3 n) {
 		if (falloff <= 0.0) {
 			continue;
 		}
-		if (blocked(x + n * 0.02, l, dist - 0.05)) {
+		if (blocked(o + l * (dist - 0.05), -l, dist - 0.05)) {
 			continue;
 		}
 		light += f.spot_color[i].rgb * nl * falloff;
@@ -1478,6 +1491,7 @@ vec3 world_light(vec3 x, vec3 n, int hit, sampler2D depth_tex, sampler2D color_t
 			cells.c[slot].incoming = vec4(0.0);
 			cells.c[slot].outgoing = vec4(0.0, 0.0, 0.0, glowing_here && !lit_emissive(hit) ? dot(prims.p[hit].emission.rgb * f.sun_color.w, vec3(0.2126, 0.7152, 0.0722)) : 0.0);
 			cells.c[slot].cover = vec4(1.0, 0.0, 0.0, 0.0);
+			cells.c[slot].sources = vec4(0.0);
 		} else if (slot >= 0 && from_pixels) {
 			cells.c[slot].pos.w = uintBitsToFloat(f.cache.x);
 		}
@@ -1533,6 +1547,7 @@ vec3 world_light(vec3 x, vec3 n, int hit, sampler2D depth_tex, sampler2D color_t
 				cells.c[slot].normal = vec4(n, 0.0);
 				cells.c[slot].albedo = vec4(1.0, 1.0, 1.0, 0.0);
 				cells.c[slot].incoming = vec4(0.0);
+				cells.c[slot].sources = vec4(0.0);
 			} else if (from_pixels) {
 				cells.c[slot].pos.w = uintBitsToFloat(f.cache.x);
 			}
@@ -1543,13 +1558,24 @@ vec3 world_light(vec3 x, vec3 n, int hit, sampler2D depth_tex, sampler2D color_t
 		bool lit_here = sharp;
 #endif
 		if (lit_here) {
-			return glow + albedo * (direct_light(x, n) + smooth_cache(xc, n, false));
+			return glow + albedo * (direct_light(x, n) + smooth_cache(xc, n, CACHE_ARRIVING));
 		}
 		// Elsewhere the cells' light leaving (white: the light arriving there, direct light included).
-		vec3 arriving = smooth_cache(xc, n, true);
+		vec3 arriving = smooth_cache(xc, n, CACHE_LEAVING);
 		return glow + albedo * (arriving != vec3(0.0) ? arriving : direct_light(x, n));
 	}
-	if (slot >= 0 && !claimed && cells.c[slot].normal.w > 0.5) {
+#ifdef SHORT_HITS
+	// Closer than its cell is across (a capsule's underside, from the floor it stands on), the cell's light, from
+	// wherever on it the cell was made, can be light that doesn't reach here (a lit floor's, the open sky's): lit from
+	// here instead, but for the bounce.
+	short_lit = short_hit && f.cache.z != 0u;
+	short_albedo = albedo;
+	int arriving = short_lit ? CACHE_BOUNCE : CACHE_ARRIVING;
+#else
+	const bool short_lit = false;
+	const int arriving = CACHE_ARRIVING;
+#endif
+	if (slot >= 0 && !claimed && cells.c[slot].normal.w > 0.5 && !short_lit) {
 #ifdef PROBE_SOURCES
 		bool lit_here = sharp && mirror_hit;
 #else
@@ -1558,11 +1584,11 @@ vec3 world_light(vec3 x, vec3 n, int hit, sampler2D depth_tex, sampler2D color_t
 		if (!sharp) {
 			return glow + cells.c[slot].outgoing.rgb;
 		}
-		return glow + (lit_here ? albedo * (direct_light(x, n) + smooth_cache(x, n, false)) : smooth_cache(x, n, true));
+		return glow + (lit_here ? albedo * (direct_light(x, n) + smooth_cache(x, n, CACHE_ARRIVING)) : smooth_cache(x, n, CACHE_LEAVING));
 	}
 	// No refined cell here yet (just claimed, or not refined): the neighbors' bounce light, or a shaded point would be
 	// black until its cell catches up.
-	vec3 bounce = f.cache.z != 0u ? smooth_cache(x, n, false) : vec3(0.0);
+	vec3 bounce = f.cache.z != 0u ? smooth_cache(x, n, arriving) : vec3(0.0);
 	return glow + albedo * (direct_light(x, n) + bounce);
 }
 
@@ -2878,7 +2904,8 @@ void main() {
 )",
 	// PASS_CACHE: every cell in use takes one more ray, cosine-weighted about its normal: the light arriving from what
 	// it hits (that point on last frame's image, or its own cell: so bounce light builds up over frames) joins the
-	// cell's running mean, and the light leaving the cell is its albedo times that plus its direct light. A cell no
+	// cell's running mean, and the light leaving the cell is its albedo times that plus its direct light. With PT, the
+	// emissives' light (a point sampled on one, with a shadow ray) and the sky's are kept apart from the bounce. A cell no
 	// pixel's ray has used for a while is freed. Last frame's image is read as the GI rays read it: not where it shows
 	// a glossy surface (a highlight there is thousands of times a wall's light, and a cell keeps it for 32 frames).
 	R"(
@@ -2937,18 +2964,33 @@ void main() {
 	int emissives = int(f.reflect.z);
 	// The frame the light sources change, what it hits holds the old light (last frame's image, the cells).
 	stale_image = stale_cells = light_restart();
+	// PT's cells sample the emissives as its pixels do (the ray leaves their glow out), and keep their light and the sky's
+	// apart from the bounce.
+	bool pt = pc.screen.y != 0;
+	glow_sampled = pt;
 	int hit = trace_world(origin, dir, far, wn);
+	vec3 sources_now = vec3(0.0);
 	if (hit >= 0) {
 		arriving = world_light(origin + dir * far, wn, hit, depth_tex, color_tex, false, false, false);
 	} else if (escapes(origin, dir, f.ambient.w)) {
-		arriving = background_light(dir);
+		if (pt) {
+			sources_now = background_light(dir);
+		} else {
+			arriving = background_light(dir);
+		}
 	}
-	// The emissives lit as lights, sampled directly: the cell's ray leaves their glow out.
-	if (f.shadow_lights.w > 0) {
+	// The emissives lit as lights (PT's: all of them), sampled directly: the cell's ray leaves their glow out.
+	int sampled = pt ? emissives : f.shadow_lights.w;
+	if (sampled > 0) {
 		uint h = hash_u(slot ^ 0x27d4eb2du);
 		vec2 xi = vec2(fract(float(h & 0xffffu) / 65536.0 + float(f.cache.x) * 0.7548776662), fract(float(h >> 16u) / 65536.0 + float(f.cache.x) * 0.5698402910));
 		float pick = fract(float(hash_u(slot ^ 0x165667b1u) & 0xffffu) / 65536.0 + float(f.cache.x) * 0.6180339887);
-		arriving += sample_emissive(cell.pos.xyz, n, xi, pick, f.shadow_lights.w);
+		vec3 e = sample_emissive(cell.pos.xyz, n, xi, pick, sampled);
+		if (pt) {
+			sources_now += e;
+		} else {
+			arriving += e;
+		}
 	}
 	// A cell averages its last 32 samples. The frame the light sources change (a lamp switched off, an emitter gone) it
 	// starts over, then averages only its last 4 for a while: the light bounced between cells settles quickly.
@@ -2957,8 +2999,13 @@ void main() {
 	if (any(isnan(incoming))) {
 		incoming = vec3(0.0);
 	}
+	vec3 sources = mix(cell.sources.rgb, sources_now, 1.0 / samples);
+	if (any(isnan(sources))) {
+		sources = vec3(0.0);
+	}
+	cells.c[slot].sources = vec4(sources, 0.0);
 	cells.c[slot].normal.w = samples;
-	vec3 leaving = cell.albedo.rgb * (direct_light(cell.pos.xyz, n) + incoming);
+	vec3 leaving = cell.albedo.rgb * (direct_light(cell.pos.xyz, n) + sources + incoming);
 	// Its glow, set when it was made, read again when the light sources change: a lamp switched on goes on the bright
 	// list that frame, one switched off comes off it.
 	if (light_restart()) {
@@ -2970,7 +3017,7 @@ void main() {
 	float listed = 0.0;
 	// Not an emissive's glow where PT's pixels sample the emissives: the bright list's rays would find it left out.
 	float shine = dot(leaving, vec3(0.2126, 0.7152, 0.0722)) + (pc.screen.y != 0 && cell.outgoing.w > 0.0 && emissive_at(cell.pos.xyz) >= 0 ? 0.0 : cell.outgoing.w);
-	if (cell.albedo.w > 0.5 && shine > 2.0 * dot(incoming, vec3(0.2126, 0.7152, 0.0722))) {
+	if (cell.albedo.w > 0.5 && shine > 2.0 * dot(incoming + sources, vec3(0.2126, 0.7152, 0.0722))) {
 		float size = 0.25 * float(1u << uint(cell.albedo.w - 0.5));
 		// How much of the cell's square its surface covers (a lamp's thin edge, a corner's): a point of it as the bright
 		// list's rays pick one, looked for from just in front. The rays aimed where it isn't find nothing; its power counts
@@ -4319,7 +4366,8 @@ void main() {
 	// surface with rays_per_texel rays against the collision shapes (the tile's pixels take turns, one a frame). A hit's
 	// light is read as the trace pass's world hits read it (last frame's image where it shows, else the radiance cache).
 	// A ray in four, by chance, goes to a cell of the bright list. The emissives' glow comes from a point sampled on one
-	// (with a shadow ray), kept apart in nee_out: the rays leave it out.
+	// (with a shadow ray), kept apart in nee_out: the rays leave it out. A hit off screen closer than its cell is across
+	// traces its own direct light, taking only the bounce from the cells.
 	R"(
 #[compute]
 #version 450
@@ -4338,6 +4386,7 @@ layout(push_constant, std430) uniform Params {
 }
 pc;
 #define SCREEN_VELOCITY (pc.pt.z != 0)
+#define SHORT_HITS
 @SCREEN@
 @WORLD@
 @BRIGHT@
@@ -4387,6 +4436,10 @@ void main() {
 			float bright_share = bright.count > 0u && bright.total > 0.0 && f.cache.z != 0u ? 0.25 : 0.0;
 			uint turn = uint(pc.pt.x / max(pc.pt.y, 1)) % 4096u;
 			uint bright_phase = (pixel_hash >> 8u) & 3u; // which of the pixel's rays go to the bright list: every fourth
+			float shorts = 0.0;
+			vec3 short_pos = vec3(0.0);
+			vec3 short_n = vec3(0.0);
+			vec3 short_weight = vec3(0.0);
 			for (int r = 0; r < RAYS; r++) {
 				float index = float(turn) * float(RAYS) + float(r);
 				float u = fract(noise.x + index * 0.7548776662);
@@ -4405,8 +4458,19 @@ void main() {
 				vec3 h = x + dir * t;
 				float w = ray_weight(x, dir, xn, 0u, 0.0, bright_share, h, hn, bright_slot);
 				if (w > 0.0) {
+					short_hit = t < 0.25 * float(1u << cache_level(h));
+					short_lit = false;
 					vec3 seen = world_light(h, hn, hit, depth_tex, color_tex, true, false, false);
 					glow = glow || (hit_glow && seen != vec3(0.0));
+					if (short_lit) {
+						// One of them, by chance, takes the emissives' light below for all.
+						shorts += 1.0;
+						if (rng() * shorts < 1.0) {
+							short_pos = h;
+							short_n = hn;
+							short_weight = short_albedo * w;
+						}
+					}
 					light += vec4(seen * w, w);
 				}
 			}
@@ -4415,14 +4479,53 @@ void main() {
 			// over the block as the rays are. More points a pixel hardly lessen the noise: the rays' bounce light is most of it.
 			int emissives = int(f.reflect.z);
 			int first = int(f.shadow_lights.w);
-			if (emissives > first) {
-				vec2 xi = fract(noise.yx + vec2(0.5) + float(turn) * vec2(0.7548776662, 0.5698402910));
-				int i;
-				vec3 l;
-				float dist;
-				vec3 e = emissive_candidate(x, xn, xi, rng(), first, emissives, i, l, dist);
-				if (dist > 0.0 && !emissive_blocked(x, xn, l, dist, i)) {
-					direct = e;
+			// Then for a short hit, as a bounce: the emissives' (all of them, lit as lights too: no shading of Godot's there)
+			// and the sky's, a ray each. One shadow ray site: a second would grow the pass past what it can afford.
+			for (int k = 0; k < (shorts > 0.0 ? 3 : 1); k++) {
+				vec3 at = k == 0 ? x : short_pos;
+				vec3 an = k == 0 ? xn : short_n;
+				vec3 o;
+				vec3 d;
+				float reach;
+				vec3 carried;
+				if (k < 2) {
+					int from = k == 0 ? first : 0;
+					if (emissives <= from) {
+						continue;
+					}
+					vec2 xi = k == 0 ? fract(noise.yx + vec2(0.5) + float(turn) * vec2(0.7548776662, 0.5698402910)) : vec2(rng(), rng());
+					int i;
+					vec3 l;
+					float dist;
+					carried = emissive_candidate(at, an, xi, rng(), from, emissives, i, l, dist);
+					if (dist <= 0.0) {
+						continue;
+					}
+					// As emissive_blocked.
+					reach = min(dist - 0.05, emissive_entry(at, l, f.emit_center[i].xyz, f.emit_x[i].xyz, f.emit_y[i].xyz, f.emit_z[i].xyz, 0.05) - 0.01);
+					o = at + an * 0.03 + l * reach;
+					d = -l;
+				} else {
+					mat2x3 sb = across(an);
+					float u = rng();
+					float phi = 6.2831853 * rng();
+					d = normalize(sb[0] * (sqrt(u) * cos(phi)) + sb[1] * (sqrt(u) * sin(phi)) + an * sqrt(max(0.0, 1.0 - u)));
+					o = at + an * 0.02;
+					reach = scene_exit(o, d);
+					if (reach > f.ambient.w) {
+						continue;
+					}
+					carried = background_light(d);
+					// From the sky's side, as the emissives'.
+					o += d * reach;
+					d = -d;
+				}
+				if (reach > 0.0 && !blocked(o, d, reach)) {
+					if (k == 0) {
+						direct = carried;
+					} else {
+						light.rgb += (k == 1 ? emissive_clamped(carried) : carried) * short_weight * (shorts / float(RAYS));
+					}
 				}
 			}
 			if (any(isnan(light)) || any(isinf(light))) {
@@ -4846,7 +4949,7 @@ void PhysXGIEffect::_read_debug_rays(RenderingDevice *p_rd, const Transform3D &p
 void PhysXGIEffect::_read_debug_cells(RenderingDevice *p_rd, const Vector3 &p_camera) {
 	const Vector<uint8_t> keys = p_rd->buffer_get_data(cache_keys);
 	const Vector<uint8_t> cells = p_rd->buffer_get_data(cache_cells);
-	if (keys.size() < CACHE_SLOTS * (int)sizeof(uint32_t) || cells.size() < CACHE_SLOTS * 24 * (int)sizeof(float)) {
+	if (keys.size() < CACHE_SLOTS * (int)sizeof(uint32_t) || cells.size() < CACHE_SLOTS * 28 * (int)sizeof(float)) {
 		return;
 	}
 	const uint32_t *k = reinterpret_cast<const uint32_t *>(keys.ptr());
@@ -4856,7 +4959,7 @@ void PhysXGIEffect::_read_debug_cells(RenderingDevice *p_rd, const Vector3 &p_ca
 		if ((k[i] & 1u) == 0) { // empty, or a freed slot
 			continue;
 		}
-		const float *cell = c + i * 24; // pos, normal, albedo, incoming, outgoing, cover
+		const float *cell = c + i * 28; // pos, normal, albedo, incoming, outgoing, cover, sources
 		const Vector3 position(cell[0], cell[1], cell[2]);
 		if (position.distance_squared_to(p_camera) > 40.0f * 40.0f) {
 			continue;
@@ -4996,7 +5099,7 @@ bool PhysXGIEffect::_ensure(RenderingDevice *p_rd) {
 		zeros.resize(CACHE_SLOTS * sizeof(uint32_t));
 		zeros.fill(0);
 		cache_keys = p_rd->storage_buffer_create(zeros.size(), zeros);
-		cache_cells = p_rd->storage_buffer_create(CACHE_SLOTS * 6 * 4 * sizeof(float));
+		cache_cells = p_rd->storage_buffer_create(CACHE_SLOTS * 7 * 4 * sizeof(float));
 		Vector<uint8_t> list;
 		list.resize(4 * sizeof(uint32_t) + BRIGHT_MAX * 12 * sizeof(float));
 		list.fill(0);
