@@ -2485,7 +2485,7 @@ layout(push_constant, std430) uniform Params {
 }
 pc;
 layout(set = 0, binding = 0) uniform sampler2D accum_tex;
-layout(set = 0, binding = 1) uniform sampler2D accum_depth_tex;
+layout(set = 0, binding = 1) uniform sampler2D guide_tex; // the trace's depth and view-space normal (PASS_CAP)
 layout(set = 0, binding = 2) uniform sampler2D depth_tex;
 layout(set = 0, binding = 3) uniform sampler2D normal_tex;
 layout(set = 0, binding = 6) uniform sampler2D color_tex;
@@ -2654,11 +2654,12 @@ void main() {
 	for (int y = -1; y <= 2; y++) {
 		for (int x = -1; x <= 2; x++) {
 			ivec2 t = clamp(base + ivec2(x, y), ivec2(0), f.sizes.zw - 1);
-			float tz = texelFetch(accum_depth_tex, t, 0).r;
+			vec4 g = texelFetch(guide_tex, t, 0);
+			float tz = g.x;
 			if (tz <= 0.0) {
 				continue;
 			}
-			vec3 tn = normalize(texelFetch(normal_tex, frame_pixel(t, f.sizes.zw), 0).xyz * 2.0 - 1.0);
+			vec3 tn = oct_decode(g.yz);
 			vec2 o = vec2(t) - tc;
 			float w = exp(-dot(o, o) * 0.5) * exp(-abs(tz - d) / (0.03 * d + 0.01)) * pow(max(dot(tn, n), 0.0), 8.0);
 			sum += texelFetch(accum_tex, t, 0) * w;
@@ -2671,7 +2672,7 @@ void main() {
 		for (int y = -1; y <= 2; y++) {
 			for (int x = -1; x <= 2; x++) {
 				ivec2 t = clamp(base + ivec2(x, y), ivec2(0), f.sizes.zw - 1);
-				float tz = texelFetch(accum_depth_tex, t, 0).r;
+				float tz = texelFetch(guide_tex, t, 0).x;
 				if (tz <= 0.0) {
 					continue;
 				}
@@ -4991,7 +4992,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	}
 
 	int32_t out[4] = { out_size.x, out_size.y, v.reflect_size.x, v.reflect_size.y };
-	_dispatch(rd, PASS_RESOLVE, { sampled(0, nearest_sampler, light_in), sampled(1, nearest_sampler, v.accum_depth[v.current]), sampled(2, nearest_sampler, depth), sampled(3, nearest_sampler, normal), sampled(6, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, ambient), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, reflection), sampled(7, nearest_sampler, reflections), sampled(8, nearest_sampler, v.reflect_depth[v.current]), sampled(12, mip_sampler, probe_atlas), sampled(13, nearest_sampler, shadow_mask), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, v.unlit[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer) }, out_size, out, sizeof(out));
+	_dispatch(rd, PASS_RESOLVE, { sampled(0, nearest_sampler, light_in), sampled(1, nearest_sampler, v.guide), sampled(2, nearest_sampler, depth), sampled(3, nearest_sampler, normal), sampled(6, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, ambient), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, reflection), sampled(7, nearest_sampler, reflections), sampled(8, nearest_sampler, v.reflect_depth[v.current]), sampled(12, mip_sampler, probe_atlas), sampled(13, nearest_sampler, shadow_mask), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, v.unlit[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer) }, out_size, out, sizeof(out));
 	if (s.reference) {
 		const int32_t ref[4] = { (int32_t)v.reference_samples, reference_add, out_size.x, out_size.y };
 		_dispatch(rd, PASS_REFERENCE, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, ambient), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, v.reference_sum), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map) }, out_size, ref, sizeof(ref));
