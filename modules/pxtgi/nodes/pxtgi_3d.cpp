@@ -2158,17 +2158,12 @@ void PXTGI3D::_publish() {
 	}
 	s.debug = debug == DEBUG_GI_ONLY ? 0 : debug;
 	s.debug_view = debug_view;
-	s.debug_point = debug_point;
 	s.history_serial = history_serial;
 	s.cache_reset = cache_reset;
 	s.multi_bounce = multi_bounce;
 	s.rays_per_texel = rays_per_texel;
-	s.history_length = history_length;
 	s.reference = path_traced_reference;
-	s.contact_shadows = contact_shadows;
 	s.emissive_lights = emissive_lights;
-	s.texel_size = texel_size;
-	s.gi_mode = gi_mode;
 	s.update_fraction = update_fraction;
 	s.filter_width = filter_width;
 	s.cache_history = cache_history;
@@ -2411,8 +2406,7 @@ void PXTGI3D::_publish() {
 	h = hash_murmur3_one_float(s.filter_width, h);
 	h = hash_murmur3_one_32(s.cache_history, h);
 	h = hash_murmur3_one_32(s.debug | (s.reflection_mode << 4) | (s.multi_bounce ? 256 : 0) | (s.rays_per_texel << 10), h);
-	h = hash_murmur3_one_32(s.history_length | (s.reference ? 1 << 16 : 0) | (s.texel_size << 20) | ((uint32_t)s.emissive_lights << 29), h);
-	h = hash_murmur3_one_32(s.gi_mode, h);
+	h = hash_murmur3_one_32((s.reference ? 1 : 0) | ((uint32_t)s.emissive_lights << 1), h);
 	h = hash_murmur3_one_32(s.update_fraction, h);
 	h = hash_murmur3_one_float(s.sun_direction.x + s.sun_direction.y * 3.1f + s.sun_direction.z * 7.3f + s.sun_color.get_luminance(), h);
 	for (int i = 0; i < s.spot_count; i++) {
@@ -2555,21 +2549,13 @@ PackedStringArray PXTGI3D::get_configuration_warnings() const {
 }
 
 void PXTGI3D::set_update_fraction(int p_value) {
-	// The fractions fast path tracing has tiles for.
+	// The fractions there are tiles for.
 	static const int fractions[] = { 1, 2, 3, 4, 6, 8, 9, 16 };
 	update_fraction = 1;
 	for (int f : fractions) {
 		if (f <= p_value) {
 			update_fraction = f;
 		}
-	}
-}
-
-void PXTGI3D::_validate_property(PropertyInfo &p_property) const {
-	// What only one GI mode uses.
-	const bool pt = gi_mode == 1;
-	if ((!pt && p_property.name == "update_fraction") || (pt && (p_property.name == "texel_size" || p_property.name == "history_length"))) {
-		p_property.usage = PROPERTY_USAGE_NO_EDITOR;
 	}
 }
 
@@ -2580,18 +2566,12 @@ void PXTGI3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_max_distance"), &PXTGI3D::get_max_distance);
 	ClassDB::bind_method(D_METHOD("set_world_ray_distance", "distance"), &PXTGI3D::set_world_ray_distance);
 	ClassDB::bind_method(D_METHOD("get_world_ray_distance"), &PXTGI3D::get_world_ray_distance);
-	ClassDB::bind_method(D_METHOD("set_gi_mode", "mode"), &PXTGI3D::set_gi_mode);
-	ClassDB::bind_method(D_METHOD("get_gi_mode"), &PXTGI3D::get_gi_mode);
 	ClassDB::bind_method(D_METHOD("set_update_fraction", "frames"), &PXTGI3D::set_update_fraction);
 	ClassDB::bind_method(D_METHOD("get_update_fraction"), &PXTGI3D::get_update_fraction);
 	ClassDB::bind_method(D_METHOD("set_rays_per_texel", "rays"), &PXTGI3D::set_rays_per_texel);
 	ClassDB::bind_method(D_METHOD("get_rays_per_texel"), &PXTGI3D::get_rays_per_texel);
-	ClassDB::bind_method(D_METHOD("set_history_length", "frames"), &PXTGI3D::set_history_length);
-	ClassDB::bind_method(D_METHOD("get_history_length"), &PXTGI3D::get_history_length);
 	ClassDB::bind_method(D_METHOD("set_emissive_lights", "count"), &PXTGI3D::set_emissive_lights);
 	ClassDB::bind_method(D_METHOD("get_emissive_lights"), &PXTGI3D::get_emissive_lights);
-	ClassDB::bind_method(D_METHOD("set_texel_size", "pixels"), &PXTGI3D::set_texel_size);
-	ClassDB::bind_method(D_METHOD("get_texel_size"), &PXTGI3D::get_texel_size);
 	ClassDB::bind_method(D_METHOD("set_filter_width", "width"), &PXTGI3D::set_filter_width);
 	ClassDB::bind_method(D_METHOD("get_filter_width"), &PXTGI3D::get_filter_width);
 	ClassDB::bind_method(D_METHOD("set_cache_history", "frames"), &PXTGI3D::set_cache_history);
@@ -2602,8 +2582,6 @@ void PXTGI3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_path_traced_reference"), &PXTGI3D::get_path_traced_reference);
 	ClassDB::bind_method(D_METHOD("set_traced_shadows", "enabled"), &PXTGI3D::set_traced_shadows);
 	ClassDB::bind_method(D_METHOD("get_traced_shadows"), &PXTGI3D::get_traced_shadows);
-	ClassDB::bind_method(D_METHOD("set_contact_shadows", "enabled"), &PXTGI3D::set_contact_shadows);
-	ClassDB::bind_method(D_METHOD("get_contact_shadows"), &PXTGI3D::get_contact_shadows);
 	ClassDB::bind_method(D_METHOD("set_reflection_mode", "mode"), &PXTGI3D::set_reflection_mode);
 	ClassDB::bind_method(D_METHOD("get_reflection_mode"), &PXTGI3D::get_reflection_mode);
 	ClassDB::bind_method(D_METHOD("set_reflection_roughness_cutoff", "roughness"), &PXTGI3D::set_reflection_roughness_cutoff);
@@ -2612,31 +2590,23 @@ void PXTGI3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_debug"), &PXTGI3D::get_debug);
 	ClassDB::bind_method(D_METHOD("set_debug_view", "view"), &PXTGI3D::set_debug_view);
 	ClassDB::bind_method(D_METHOD("get_debug_view"), &PXTGI3D::get_debug_view);
-	ClassDB::bind_method(D_METHOD("set_debug_point", "point"), &PXTGI3D::set_debug_point);
-	ClassDB::bind_method(D_METHOD("get_debug_point"), &PXTGI3D::get_debug_point);
-	ClassDB::bind_method(D_METHOD("get_debug_rays"), &PXTGI3D::get_debug_rays);
 	ClassDB::bind_method(D_METHOD("reset_history", "cache"), &PXTGI3D::reset_history, DEFVAL(false));
 	ClassDB::bind_method(D_METHOD("get_debug_stats"), &PXTGI3D::get_debug_stats);
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "intensity", PROPERTY_HINT_RANGE, "0,4,0.01,or_greater"), "set_intensity", "get_intensity");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "max_distance", PROPERTY_HINT_RANGE, "0.1,20,0.1,or_greater"), "set_max_distance", "get_max_distance");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "world_ray_distance", PROPERTY_HINT_RANGE, "1,100,0.5,or_greater,suffix:m"), "set_world_ray_distance", "get_world_ray_distance");
-	ADD_PROPERTY(PropertyInfo(Variant::INT, "gi_mode", PROPERTY_HINT_ENUM, "ReSTIR,Fast Path Tracing"), "set_gi_mode", "get_gi_mode");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "update_fraction", PROPERTY_HINT_ENUM, "All:1,1/2:2,1/3:3,1/4:4,1/6:6,1/8:8,1/9:9,1/16:16"), "set_update_fraction", "get_update_fraction");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "rays_per_texel", PROPERTY_HINT_RANGE, "1,128,1"), "set_rays_per_texel", "get_rays_per_texel");
-	ADD_PROPERTY(PropertyInfo(Variant::INT, "history_length", PROPERTY_HINT_RANGE, "0,128,1"), "set_history_length", "get_history_length");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "emissive_lights", PROPERTY_HINT_RANGE, "0,4,1"), "set_emissive_lights", "get_emissive_lights");
-	ADD_PROPERTY(PropertyInfo(Variant::INT, "texel_size", PROPERTY_HINT_ENUM, "1 px:1,2 px:2,4 px:4,8 px:8"), "set_texel_size", "get_texel_size");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "filter_width", PROPERTY_HINT_RANGE, "0,8,0.05"), "set_filter_width", "get_filter_width");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "multi_bounce"), "set_multi_bounce", "get_multi_bounce");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "cache_history", PROPERTY_HINT_RANGE, "1,256,1"), "set_cache_history", "get_cache_history");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "traced_shadows"), "set_traced_shadows", "get_traced_shadows");
-	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "contact_shadows"), "set_contact_shadows", "get_contact_shadows");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "reflection_mode", PROPERTY_HINT_ENUM, "Godot,Screen Space,Traced,Traced + Probes"), "set_reflection_mode", "get_reflection_mode");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "reflection_roughness_cutoff", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_reflection_roughness_cutoff", "get_reflection_roughness_cutoff");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "path_traced_reference"), "set_path_traced_reference", "get_path_traced_reference");
-	ADD_PROPERTY(PropertyInfo(Variant::INT, "debug", PROPERTY_HINT_ENUM, "Off,Last Frame,Round Trip,World Only,World Hits,World Position,GI Only,Shadow Mask"), "set_debug", "get_debug");
-	ADD_PROPERTY(PropertyInfo(Variant::INT, "debug_view", PROPERTY_HINT_ENUM, "Off,Rays,Cache,Stats"), "set_debug_view", "get_debug_view");
-	ADD_PROPERTY(PropertyInfo(Variant::VECTOR2, "debug_point"), "set_debug_point", "get_debug_point");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "debug", PROPERTY_HINT_ENUM, "Off:0,Last Frame:1,Round Trip:2,World Position:5,GI Only:6,Shadow Mask:7"), "set_debug", "get_debug");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "debug_view", PROPERTY_HINT_ENUM, "Off:0,Cache:2,Stats:3"), "set_debug_view", "get_debug_view");
 }
 
 Dictionary PXTGI3D::get_debug_stats() const {
@@ -2644,21 +2614,9 @@ Dictionary PXTGI3D::get_debug_stats() const {
 	const uint64_t serial = PhysXGIEffect::get_debug_stats(c);
 	Dictionary d;
 	d["frame"] = (int64_t)serial;
-	d["rays"] = c[0];
-	d["ray_hit_fraction"] = c[0] > 0 ? double(c[1]) / c[0] : 0.0;
-	d["nan_texels"] = c[2];
-	d["texels"] = c[3];
-	d["fresh_hit_fraction"] = c[3] > 0 ? c[4] / (10000.0 * c[3]) : 0.0;
-	d["accum_hit_fraction"] = c[3] > 0 ? c[5] / (10000.0 * c[3]) : 0.0;
-	d["history_texels"] = c[6];
-	d["history_hit_fraction"] = c[6] > 0 ? c[7] / (10000.0 * c[6]) : 0.0;
-	d["fresh_light"] = c[3] > 0 ? c[8] / (10000.0 * c[3]) : 0.0;
-	d["accum_light"] = c[3] > 0 ? c[9] / (10000.0 * c[3]) : 0.0;
-	d["fresh_texels_missing"] = c[10];
-	d["accum_texels_missing"] = c[11];
-	d["pixels"] = c[12];
-	d["resolved_hit_fraction"] = c[12] > 0 ? c[13] / (1000.0 * c[12]) : 0.0;
-	d["resolved_pixels_missing"] = c[14];
+	d["pixels"] = c[0];
+	d["resolved_hit_fraction"] = c[0] > 0 ? c[1] / (1000.0 * c[0]) : 0.0;
+	d["resolved_pixels_missing"] = c[2];
 	return d;
 }
 
@@ -2667,24 +2625,8 @@ void PXTGI3D::reset_history(bool p_cache) {
 	cache_reset = p_cache;
 }
 
-TypedArray<Dictionary> PXTGI3D::get_debug_rays() const {
-	LocalVector<PhysXGIEffect::DebugRay> rays;
-	PhysXGIEffect::get_debug_rays(rays);
-	TypedArray<Dictionary> out;
-	for (const PhysXGIEffect::DebugRay &ray : rays) {
-		Dictionary d;
-		d["from"] = ray.from;
-		d["to"] = ray.to;
-		d["kind"] = ray.kind;
-		d["light"] = ray.light;
-		out.push_back(d);
-	}
-	return out;
-}
-
 void PXTGI3D::set_debug_view(int p_value) {
-	debug_view = CLAMP(p_value, 0, 3);
-	debug_ray_history.clear();
+	debug_view = p_value == 2 || p_value == 3 ? p_value : 0;
 	if (debug_view == 0) {
 		_clear_debug();
 	}
@@ -2700,29 +2642,17 @@ void PXTGI3D::_clear_debug() {
 		RenderingServer::get_singleton()->free_rid(debug_canvas_item);
 		debug_canvas_item = RID();
 	}
-	debug_ray_history.clear();
 }
 
-// The debug views, drawn over everything (walls too, so a ray that goes through one shows). Rays: each of the debug
-// point's texel's rays over the last 16 frames, from its start to where it ended, colored by how it ended (green: hit a
-// surface on screen, yellow: hit a collision shape, cyan: left the scene, red: hit nothing within reach), its last fifth
-// in the light it brought back. Cache: each cell in use within 40 m, a small square facing its normal, in the light
-// leaving it; cells no ray has used for a second are drawn dim. In a running game they're drawn on the viewport's canvas
-// (exposure and glow would wash 3D lines out in a dark place); in the editor, as lines in the scene.
+// The cache view, drawn over everything (walls too): each cell in use within 40 m, a small square facing its normal, in
+// the light leaving it; cells no ray has used for a second are drawn dim. In a running game it's drawn on the viewport's
+// canvas (exposure and glow would wash 3D lines out in a dark place); in the editor, as lines in the scene.
 void PXTGI3D::_draw_debug() {
-	struct Segment {
-		Vector3 a, b;
-		Color color;
-	};
 	struct Quad {
 		Vector3 q[4];
 		Color color;
 	};
-	LocalVector<Segment> segments;
 	LocalVector<Quad> quads;
-	auto tone = [](const Color &p_light) {
-		return Color(p_light.r / (1.0f + p_light.r), p_light.g / (1.0f + p_light.g), p_light.b / (1.0f + p_light.b));
-	};
 	if (debug_view == 3) {
 		// The stats view draws nothing (get_debug_stats() reads it).
 		if (debug_lines.is_valid()) {
@@ -2733,34 +2663,7 @@ void PXTGI3D::_draw_debug() {
 		}
 		return;
 	}
-	if (debug_view == 1) {
-		LocalVector<PhysXGIEffect::DebugRay> rays;
-		const uint64_t serial = PhysXGIEffect::get_debug_rays(rays);
-		if (serial != debug_serial) {
-			debug_serial = serial;
-			for (const PhysXGIEffect::DebugRay &ray : rays) {
-				debug_ray_history.push_back(ray);
-			}
-			while (debug_ray_history.size() > 64) {
-				debug_ray_history.remove_at(0);
-			}
-		}
-		static const Color kinds[4] = { Color(0.2f, 1.0f, 0.2f), Color(1.0f, 0.9f, 0.1f), Color(0.1f, 0.9f, 1.0f), Color(1.0f, 0.15f, 0.1f) };
-		for (const PhysXGIEffect::DebugRay &ray : debug_ray_history) {
-			const Vector3 tail = ray.from.lerp(ray.to, 0.8f);
-			segments.push_back({ ray.from, tail, kinds[CLAMP(ray.kind, 0, 3)] });
-			segments.push_back({ tail, ray.to, tone(ray.light) });
-		}
-		if (!debug_ray_history.is_empty()) {
-			// The texel's surface point: a small white cross.
-			const Vector3 o = debug_ray_history[debug_ray_history.size() - 1].from;
-			for (int a = 0; a < 3; a++) {
-				Vector3 d;
-				d[a] = 0.05f;
-				segments.push_back({ o - d, o + d, Color(1, 1, 1) });
-			}
-		}
-	} else if (debug_view == 2) {
+	if (debug_view == 2) {
 		LocalVector<PhysXGIEffect::DebugCell> cells;
 		PhysXGIEffect::get_debug_cells(cells);
 		// Scaled so the brightest cells (the 95th percentile) are white: what matters is where light is, relative to the rest.
@@ -2793,27 +2696,6 @@ void PXTGI3D::_draw_debug() {
 			rs->canvas_item_set_z_index(debug_canvas_item, RSE::CANVAS_ITEM_Z_MAX);
 		}
 		rs->canvas_item_clear(debug_canvas_item);
-		// A point's place on the screen; a segment reaching behind the camera is cut at its near plane.
-		const Transform3D to_view = camera->get_camera_transform().affine_inverse();
-		const float near_z = -camera->get_near() - 0.01f;
-		auto clip = [&](Vector3 &r_a, Vector3 &r_b) {
-			const float za = to_view.xform(r_a).z;
-			const float zb = to_view.xform(r_b).z;
-			if (za > near_z && zb > near_z) {
-				return false;
-			}
-			if (za > near_z) {
-				r_a = r_a.lerp(r_b, (za - near_z) / (za - zb));
-			} else if (zb > near_z) {
-				r_b = r_b.lerp(r_a, (zb - near_z) / (zb - za));
-			}
-			return true;
-		};
-		for (Segment &seg : segments) {
-			if (clip(seg.a, seg.b)) {
-				rs->canvas_item_add_line(debug_canvas_item, camera->unproject_position(seg.a), camera->unproject_position(seg.b), seg.color, 2.0f);
-			}
-		}
 		// Cells as 4 pixel dots at their centers (squares their real size cover the view).
 		for (const Quad &quad : quads) {
 			const Vector3 center = (quad.q[0] + quad.q[2]) * 0.5f;
@@ -2840,15 +2722,6 @@ void PXTGI3D::_draw_debug() {
 		debug_mesh->set_global_transform(Transform3D());
 	}
 	debug_lines->clear_surfaces();
-	if (!segments.is_empty()) {
-		debug_lines->surface_begin(Mesh::PRIMITIVE_LINES);
-		for (const Segment &seg : segments) {
-			debug_lines->surface_set_color(seg.color);
-			debug_lines->surface_add_vertex(seg.a);
-			debug_lines->surface_add_vertex(seg.b);
-		}
-		debug_lines->surface_end();
-	}
 	if (!quads.is_empty()) {
 		debug_lines->surface_begin(Mesh::PRIMITIVE_TRIANGLES);
 		for (const Quad &quad : quads) {

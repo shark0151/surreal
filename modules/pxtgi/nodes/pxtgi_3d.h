@@ -66,29 +66,20 @@ class PXTGI3D : public Node3D {
 	static constexpr int DEBUG_SHADOW_MASK = 7; // the traced shadows (every light's multiplied), drawn as GI Only is
 	bool gi_only_drawn = false; // the viewport shows its GI buffer for the GI Only debug mode
 	int debug_view = 0;
-	Vector2 debug_point = Vector2(0.5f, 0.5f);
-	// The debug views' overlay (an internal child, drawn over everything): the last few frames' rays, or the cells.
+	// The cache view's overlay (an internal child, drawn over everything).
 	MeshInstance3D *debug_mesh = nullptr; // in the editor
 	Ref<ImmediateMesh> debug_lines;
 	RID debug_canvas_item; // in a running game: drawn on the viewport's canvas, away from exposure and glow
-	LocalVector<PhysXGIEffect::DebugRay> debug_ray_history;
-	uint64_t debug_serial = 0;
 	uint32_t history_serial = 0;
 	bool cache_reset = false;
 	bool multi_bounce = true;
 	bool path_traced_reference = false;
 	bool traced_shadows = true;
-	// The traced shadows also from the depth buffer, near where things touch: what has no collision shape (a hand, a
-	// prop without a body).
-	bool contact_shadows = false;
 	// The lights whose shadows this node has the renderer trace instead of mapping (their RenderingServer lights).
 	HashSet<RID> traced_shadow_lights;
-	int gi_mode = 1;
 	int update_fraction = 4;
 	int rays_per_texel = 4;
-	int history_length = 4;
 	int emissive_lights = 0;
-	int texel_size = 4;
 	float filter_width = 1.0f;
 	int cache_history = 32;
 	int reflection_mode = 2;
@@ -275,7 +266,6 @@ private:
 
 protected:
 	void _notification(int p_what);
-	void _validate_property(PropertyInfo &p_property) const;
 	static void _bind_methods();
 
 public:
@@ -287,21 +277,12 @@ public:
 	float get_max_distance() const { return max_distance; }
 	void set_world_ray_distance(float p_value) { world_ray_distance = MAX(p_value, 0.1f); }
 	float get_world_ray_distance() const { return world_ray_distance; }
-	void set_gi_mode(int p_value) {
-		gi_mode = CLAMP(p_value, 0, 1);
-		notify_property_list_changed();
-	}
-	int get_gi_mode() const { return gi_mode; }
 	void set_update_fraction(int p_value);
 	int get_update_fraction() const { return update_fraction; }
 	void set_rays_per_texel(int p_value) { rays_per_texel = CLAMP(p_value, 1, 128); }
 	int get_rays_per_texel() const { return rays_per_texel; }
-	void set_history_length(int p_value) { history_length = CLAMP(p_value, 0, 128); }
-	int get_history_length() const { return history_length; }
 	void set_emissive_lights(int p_value) { emissive_lights = CLAMP(p_value, 0, PhysXGIEffect::Snapshot::MAX_EMISSIVE_LIGHTS); }
 	int get_emissive_lights() const { return emissive_lights; }
-	void set_texel_size(int p_value) { texel_size = p_value <= 1 ? 1 : (p_value <= 2 ? 2 : (p_value <= 4 ? 4 : 8)); }
-	int get_texel_size() const { return texel_size; }
 	void set_filter_width(float p_value) { filter_width = CLAMP(p_value, 0.0f, 8.0f); }
 	float get_filter_width() const { return filter_width; }
 	void set_cache_history(int p_value) { cache_history = CLAMP(p_value, 1, 256); }
@@ -310,8 +291,6 @@ public:
 	bool get_multi_bounce() const { return multi_bounce; }
 	void set_path_traced_reference(bool p_value) { path_traced_reference = p_value; }
 	bool get_path_traced_reference() const { return path_traced_reference; }
-	void set_contact_shadows(bool p_value) { contact_shadows = p_value; }
-	bool get_contact_shadows() const { return contact_shadows; }
 	void set_traced_shadows(bool p_value) { traced_shadows = p_value; }
 	bool get_traced_shadows() const { return traced_shadows; }
 	void set_reflection_mode(int p_value) {
@@ -325,9 +304,6 @@ public:
 	int get_debug() const { return debug; }
 	void set_debug_view(int p_value);
 	int get_debug_view() const { return debug_view; }
-	void set_debug_point(const Vector2 &p_point) { debug_point = p_point.clamp(Vector2(), Vector2(1, 1)); }
-	Vector2 get_debug_point() const { return debug_point; }
-	TypedArray<Dictionary> get_debug_rays() const;
 	void reset_history(bool p_cache = false);
 	Dictionary get_debug_stats() const;
 };

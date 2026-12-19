@@ -51,30 +51,21 @@ class PhysXGIView : public RenderBufferCustomDataRD {
 	GDCLASS(PhysXGIView, RenderBufferCustomDataRD);
 
 public:
-	RID trace; // trace size: this frame's rays (premultiplied light, hit fraction)
-	RID accum[2]; // trace size: accumulated over frames, ping-ponged
-	RID accum_depth[2]; // trace size: the linear depth each accumulated texel was for
-	RID reservoir[3][2]; // trace size: the bounce hit each texel kept (ReSTIR GI), as the trace pass describes; ping-ponged
-	RID trace_rays; // trace size: this frame's rays' plain mean light (the debug views'), mean inverse hit distance
-	RID accum_info[2]; // trace size: frames the history holds, its rays' mean inverse hit distance; ping-ponged
-	RID light_change; // trace size: the kept bounce hits' light this frame against last frame's (PASS_RETRACE)
-	RID slow_raw; // trace size: the long history as PASS_TEMPORAL leaves it, before PASS_GUIDE has it follow the short one
-	RID aim; // trace size: the hit each texel's spatial reuse kept (w: 1), where next frame's trace aims a ray in four
-	RID slow[2]; // trace size: the long history (as accum, over more frames), kept near accum; ping-ponged
-	RID filtered[2]; // trace size: the edge-aware filter's passes, ping-ponged
-	RID guide; // trace size: what the spatial filter compares texels by (depth, view-space normal, reach)
+	RID accum[2]; // frame size: each pixel's last traced light, ping-ponged
+	RID accum_depth[2]; // frame size: the surface each pixel's light was for
+	RID filtered[2]; // frame size: the edge-aware filter's passes, ping-ponged
+	RID guide; // frame size: what the spatial filter compares pixels by (depth, view-space normal, reach)
 	RID reflect_trace; // half size: this frame's reflection rays (light, found)
 	RID reflect_accum[2]; // half size: accumulated, ping-ponged
 	RID reflect_depth[2];
 	RID reflect_filtered[2]; // half size: the accumulated reflections after each filter pass (for the resolve only)
 	RID unlit[2]; // frame size: which pixels showed an unlit material (1), written by the resolve; ping-ponged
 	RID reference_sum; // the GI buffer's size: PXTGI3D path_traced_reference's paths summed (light, first rays that hit)
-	// Fast path tracing (PXTGI3D gi_mode 1): frames rendered (whose turn it is to be traced), and each pixel's frames since
-	// its light (in accum) was traced; ping-ponged.
+	// Frames rendered (whose turn it is to be traced), and each pixel's frames since its light (in accum) was traced;
+	// ping-ponged.
 	uint32_t pt_frame = 0;
 	RID pt_age[2];
-	RID pt_nee[2]; // each pixel's light straight from the emissives (accum holds its rays'), traced with it
-	int gi_mode_for = -1; // the mode the history is for
+	RID pt_nee[2]; // a: each pixel's rays' mean 1 / hit distance, traced with it
 	RID shadow_raw; // frame size, a layer per soft light: the shadow pass's samples
 	RID shadow_sums; // frame size, a layer per soft light: the samples summed over the 7x7 pixels around
 	RID shadow_guide; // frame size: each pixel's depth and normal, packed for the shadow filter's taps
@@ -89,25 +80,23 @@ public:
 	Size2i reflect_size;
 	Size2i trace_size;
 	Size2i targets_for;
-	int texel_for = 0;
-	int mode_for = -1; // the GI mode the targets are for
 	int current = 0;
 	bool have_history = false;
 	uint32_t history_serial = 0; // PXTGI3D::reset_history's count when this view last dropped its history
 	Transform3D prev_cam_transform;
 	Projection prev_projection;
 
-	void ensure(RenderingDevice *p_rd, const Size2i &p_frame, int p_texel_size, int p_gi_mode);
+	void ensure(RenderingDevice *p_rd, const Size2i &p_frame);
 	void configure(RenderSceneBuffersRD *p_render_buffers) override {}
 	void free_data() override;
 	~PhysXGIView() { free_data(); }
 };
 
 // PXTGI's GPU side, computed before the opaque pass (PRE_OPAQUE) and written into Godot's per-pixel GI buffer, which
-// every Forward+ surface shader multiplies by its albedo (PXTGI3D stops Godot's own GI step from overwriting it). Rays
-// from the visible surfaces are marched against the depth buffer, a hit taking the light last frame's image showed
-// there; rays that leave the screen continue against the collision shapes, lit from a radiance cache. Accumulated over
-// frames, filtered along depth and normals, upsampled; plus traced reflections and directly sampled emissives.
+// every Forward+ surface shader multiplies by its albedo (PXTGI3D stops Godot's own GI step from overwriting it). The
+// visible pixels are path traced against the collision shapes, a share of them a frame, a hit taking the light last
+// frame's image showed there or else a radiance cache's; filtered along depth and normals. Plus traced reflections and
+// traced shadows, the emissives' direct light among them.
 class PhysXGIEffect : public CompositorEffect {
 	GDCLASS(PhysXGIEffect, CompositorEffect);
 
@@ -165,10 +154,7 @@ public:
 		float max_distance = 8.0f;
 		float world_distance = 30.0f; // how far a GI ray goes against the collision shapes
 		int rays_per_texel = 4;
-		int history_length = 4; // frames the bounce light takes to follow a change (steady, it's averaged over up to 32)
-		int texel_size = 4; // pixels across a GI texel
-		int gi_mode = 1; // 0: ReSTIR, 1: fast path tracing (PASS_PT_TRACE)
-		int update_fraction = 4; // fast path tracing: each pixel is traced every this many frames
+		int update_fraction = 4; // each pixel is traced every this many frames
 		float filter_width = 1.0f; // how far the spatial filter reaches, a multiple of its default (0: off)
 		int cache_history = 32; // the samples (one a frame) a radiance cache cell averages
 		// Emissive shapes sampled directly by every texel (the nearest to the camera): an oriented box each (center and
@@ -211,43 +197,25 @@ public:
 		// The shapes include triangle meshes: the tree has leaves of one shape, and the tracing passes walk it and the
 		// meshes' trees in one loop.
 		bool mesh_walk = false;
-		// The debug views drawn in the scene (PXTGI3D::debug_view): 0 off, 1 the rays of the texel at debug_point (a
-		// fraction of the screen), 2 the radiance cache's cells around the camera.
+		// The debug views (PXTGI3D::debug_view): 0 off, 2 the radiance cache's cells around the camera, 3 the stats.
 		int debug_view = 0;
-		Vector2 debug_point = Vector2(0.5f, 0.5f);
 		// Bumped by PXTGI3D::reset_history (a camera cut): every view drops its history; cache_reset also empties the
 		// radiance cache.
 		uint32_t history_serial = 0;
 		bool cache_reset = false;
 		bool reference = false; // PXTGI3D path_traced_reference: the GI buffer path traced instead
-		bool contact_shadows = false; // PXTGI3D contact_shadows: traced shadows also from what the depth buffer shows
 	};
 
-	// What the debug views draw. A ray of the texel at the debug point: where it started and ended (world space), how it
-	// ended, and the light it brought back (as the GI buffer holds it, before the albedo).
-	enum DebugRayKind {
-		DEBUG_RAY_SCREEN, // hit a surface on screen
-		DEBUG_RAY_WORLD, // hit a collision shape
-		DEBUG_RAY_ESCAPED, // hit nothing and left the scene: Godot's ambient light takes its share
-		DEBUG_RAY_LOST, // hit nothing within reach, still inside the scene: Godot's ambient light takes its share too
-	};
-	struct DebugRay {
-		Vector3 from;
-		Vector3 to;
-		int kind = DEBUG_RAY_SCREEN;
-		Color light;
-	};
-	// A radiance cache cell in use: where it is and faces, the light leaving it, and how many frames since a ray used it.
+	// What the cache view draws. A radiance cache cell in use: where it is and faces, the light leaving it, and how many frames since a ray used it.
 	struct DebugCell {
 		Vector3 position;
 		Vector3 normal;
 		Color light;
 		uint32_t idle = 0;
 	};
-	// The latest of each (serial: bumped each time they're read back).
-	static uint64_t get_debug_rays(LocalVector<DebugRay> &r_rays);
-	// The stats view (debug_view 3): the frame's counters, as PXTGI3D::get_debug_stats lists them.
-	static constexpr int STAT_COUNT = 16;
+	// The stats view (debug_view 3): the frame's counters, as PXTGI3D::get_debug_stats lists them. The latest (serial:
+	// bumped each time they're read back).
+	static constexpr int STAT_COUNT = 4;
 	static uint64_t get_debug_stats(uint32_t r_stats[STAT_COUNT]);
 	static uint64_t get_debug_cells(LocalVector<DebugCell> &r_cells);
 
@@ -256,33 +224,26 @@ private:
 	static std::atomic<int> settle; // frames still to draw before the GI has converged (the editor draws lazily)
 	static HashMap<ObjectID, Snapshot> settings; // per node
 	static HashMap<ObjectID, int> worlds; // nodes per world
-	static LocalVector<DebugRay> debug_rays;
-	static uint64_t debug_ray_serial;
 	static LocalVector<DebugCell> debug_cells;
 	static uint64_t debug_cell_serial;
 	static uint32_t debug_stats[STAT_COUNT];
 	static uint64_t debug_stat_serial;
 
 	enum Pass {
-		PASS_TRACE,
-		PASS_TEMPORAL,
 		PASS_ATROUS,
 		PASS_REFLECT,
 		PASS_REFLECT_TEMPORAL,
 		PASS_CACHE,
 		PASS_RESOLVE,
 		PASS_REFLECT_FILTER,
-		PASS_RESTIR_SPATIAL,
 		PASS_REFERENCE,
 		PASS_SHADOW,
 		PASS_SHADOW_FILTER,
-		PASS_GUIDE,
 		PASS_SHADOW_PREFILTER,
 		PASS_BRIGHT,
 		PASS_PT_TRACE,
 		PASS_CAP,
 		PASS_PT_HOLD,
-		PASS_RETRACE,
 		PASS_COUNT,
 	};
 	static constexpr uint32_t REFERENCE_PATHS = 4096; // per pixel, then the reference stops tracing
@@ -320,12 +281,10 @@ private:
 	RID cache_cells;
 	RID bright_cells; // the cache's sources, to aim bounce rays at by power (BRIGHT in the shaders)
 	uint32_t frame = 0;
-	RID debug_buffer; // the debug point's rays (always bound to the trace pass; read back only for the ray view)
 	RID stats_buffer; // the stats view's counters (always bound; cleared, filled and read back only for that view)
 	uint32_t debug_cells_read = 0; // the frame the cache view last read the cells back
 	uint32_t history_serial = 0; // the last PXTGI3D::reset_history seen
 
-	void _read_debug_rays(RenderingDevice *p_rd, const Transform3D &p_cam);
 	void _read_debug_cells(RenderingDevice *p_rd, const Vector3 &p_camera);
 
 	bool _ensure(RenderingDevice *p_rd);
