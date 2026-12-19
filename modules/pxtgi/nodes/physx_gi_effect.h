@@ -55,6 +55,7 @@ public:
 	RID accum_depth[2]; // frame size: the surface each pixel's light was for
 	RID filtered[2]; // frame size: the edge-aware filter's passes, ping-ponged
 	RID guide; // frame size: what the spatial filter compares pixels by (depth, view-space normal, reach)
+	RID fill_reach; // frame size: the reach of a pixel without light, filled by the spatial filter's first pass
 	RID reflect_trace; // half size: this frame's reflection rays (light, found)
 	RID reflect_accum[2]; // half size: accumulated, ping-ponged
 	RID reflect_depth[2];
@@ -185,10 +186,12 @@ public:
 		Vector3 traced_hi[MAX_TRACED];
 		// Boxes around the shapes that moved lately (where they've been, grown by their size): the cache cells inside
 		// average only their last few samples, so the light a body takes or gives back as it moves isn't left to fade.
+		// Each one's step: the most a shape in it moved in a frame lately (a held pixel's surface may have too).
 		static constexpr int MAX_MOVERS = 8;
 		int mover_count = 0;
 		Vector3 mover_lo[MAX_MOVERS];
 		Vector3 mover_hi[MAX_MOVERS];
+		float mover_step[MAX_MOVERS] = {};
 		int probe_count = 0;
 		Transform3D probe_to_local[MAX_PROBES];
 		Vector3 probe_core[MAX_PROBES];

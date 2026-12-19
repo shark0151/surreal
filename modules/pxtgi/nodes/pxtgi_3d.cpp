@@ -2267,12 +2267,20 @@ void PXTGI3D::_publish() {
 	// The movers' boxes: where each has been, grown by its size (the cells within that reach see its light change
 	// most), merged pairwise (the pair whose box grows least) down to as many as the shaders take.
 	LocalVector<AABB> boxes;
+	LocalVector<real_t> steps;
+	const uint32_t newest = mover_frame % MOVER_TRAIL;
 	for (const Mover &e : movers) {
 		AABB box = e.trail[0];
-		for (int k = 1; k < MOVER_TRAIL; k++) {
+		real_t step = 0.0f;
+		for (uint32_t k = 0; k < MOVER_TRAIL; k++) {
 			box.merge_with(e.trail[k]);
+			if (k != newest) { // the newest's next is the oldest
+				const AABB &next = e.trail[(k + 1) % MOVER_TRAIL];
+				step = MAX(step, MAX((next.position - e.trail[k].position).length(), (next.get_end() - e.trail[k].get_end()).length()));
+			}
 		}
 		boxes.push_back(box.grow(MIN(entry_bounds[e.entry].get_longest_axis_size(), 2.0f)));
+		steps.push_back(step);
 	}
 	while (boxes.size() > uint32_t(PhysXGIEffect::Snapshot::MAX_MOVERS)) {
 		uint32_t best_a = 0;
@@ -2290,11 +2298,14 @@ void PXTGI3D::_publish() {
 		}
 		boxes[best_a].merge_with(boxes[best_b]);
 		boxes.remove_at_unordered(best_b);
+		steps[best_a] = MAX(steps[best_a], steps[best_b]);
+		steps.remove_at_unordered(best_b);
 	}
 	s.mover_count = boxes.size();
 	for (uint32_t i = 0; i < boxes.size(); i++) {
 		s.mover_lo[i] = boxes[i].position;
 		s.mover_hi[i] = boxes[i].get_end();
+		s.mover_step[i] = steps[i];
 	}
 
 	// The sun: the brightest directional light Godot draws on surfaces (a hidden one, or a sky-only moon, isn't).

@@ -140,7 +140,7 @@ layout(set = 0, binding = 9, std140) uniform Frame {
 	// The lights' sizes, which Godot shades a surface with as well as its shadows: the omni lights' radii (0 and 1, four
 	// to a vec4), the spot lights' (2 and 3); x of 4: the sun's wrap (1 - cos of its angular size, 0: none).
 	vec4 light_size[5];
-	// Boxes around the shapes that moved lately (Snapshot::mover_lo / hi).
+	// Boxes around the shapes that moved lately (Snapshot::mover_lo / hi); lo's w: the most a shape in it moved in a frame.
 	vec4 mover_lo[8];
 	vec4 mover_hi[8];
 	ivec4 movers; // x: count, y: the samples a cache cell averages (cache_history)
@@ -312,10 +312,22 @@ ivec2 frame_pixel(ivec2 px, ivec2 size) {
 
 // Whether history texel t (linear depth z last frame) lies on the plane through world point w facing wn. Its center
 // is up to a texel away from w: on a surface seen edge-on, a depth comparison would fail there.
-bool on_history_plane(ivec2 t, float z, vec3 w, vec3 wn) {
+bool on_history_plane(ivec2 t, float z, vec3 w, vec3 wn, float slack) {
 	vec3 q = view_from_linear(vec2(frame_pixel(t, f.sizes.zw)), z, f.prev_proj_info);
 	vec3 pw = (f.world_to_prev_view * vec4(w, 1.0)).xyz;
-	return z > 0.0 && abs(dot(mat3(f.world_to_prev_view) * wn, q - pw)) < 0.02 + 0.01 * z;
+	return z > 0.0 && abs(dot(mat3(f.world_to_prev_view) * wn, q - pw)) < 0.02 + 0.01 * z + slack;
+}
+
+// Near a body that moved lately, the most it moved in a frame: a surface there may be that far off its plane of last
+// frame.
+float mover_step(vec3 w) {
+	float step = 0.0;
+	for (int i = 0; i < f.movers.x; i++) {
+		if (all(greaterThanEqual(w, f.mover_lo[i].xyz)) && all(lessThanEqual(w, f.mover_hi[i].xyz))) {
+			step = max(step, f.mover_lo[i].w);
+		}
+	}
+	return step;
 }
 
 // The faces of emissive i's box that glow toward x, one per axis at most (r_seen): each one's centre, half axes across
@@ -1931,7 +1943,8 @@ const char *SHADERS[14] = {
 	// changes slowly along a surface and is shared widely; a near wall's or a contact's isn't. A pair shares only within
 	// the shorter of their reaches, so a contact's shade doesn't spread onto the open floor around it, and the wide passes
 	// stop at a step in brightness (an emissive's shadow), which the first two have already cleaned of noise. PT's pixels
-	// too (their guide from PASS_CAP); one without light yet takes its neighbors', even with the filter off.
+	// too (their guide from PASS_CAP). One without light yet (a surface just uncovered) is filled by the first pass, even
+	// with the filter off, from its neighbors and the pixels traced this frame around it; the others filter it as theirs.
 	R"(
 #[compute]
 #version 450
@@ -1939,11 +1952,63 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 @COMMON@
 layout(push_constant, std430) uniform Params {
 	ivec4 step; // x: the tap spacing
+	ivec4 tile; // PT's tiles: their size, and the pixel of each traced this frame
 }
 pc;
 layout(set = 0, binding = 0) uniform sampler2D light_in;
 layout(set = 0, binding = 2) uniform sampler2D guide_tex; // depth (0: no surface), view-space normal (octahedral), reach
 layout(rgba16f, set = 0, binding = 4) uniform restrict writeonly image2D light_out;
+layout(r16f, set = 0, binding = 5) uniform restrict image2D fill_reach; // a pixel filled by the first pass: its reach (-1: none)
+
+const vec3 LUM = vec3(0.2126, 0.7152, 0.0722);
+
+// A pixel without light yet, filled from its neighbors and the pixels traced this frame around it (in tiles wider than
+// 2, beyond the neighbors) on its surface; with their reach, for the later passes.
+void fill(ivec2 px, vec3 pos, vec3 n, float tolerance, vec4 c) {
+	ivec2 base = px - (px - pc.tile.zw + pc.tile.xy) % pc.tile.xy;
+	vec2 fr = vec2(px - base) / vec2(pc.tile.xy);
+	vec4 sum = vec4(0.0);
+	float weights = 0.0;
+	float reaches = 0.0;
+	for (int k = 0; k < 13; k++) {
+		ivec2 q;
+		float w;
+		if (k < 9) {
+			ivec2 o = ivec2(k % 3 - 1, k / 3 - 1);
+			q = px + o;
+			w = k == 4 ? 0.0 : (o.x == 0 || o.y == 0 ? 0.125 : 0.0625);
+		} else {
+			ivec2 o = ivec2((k - 9) & 1, (k - 9) >> 1);
+			q = base + o * pc.tile.xy;
+			w = all(lessThanEqual(abs(q - px), ivec2(1))) ? 0.0 : 0.0625 * (o.x == 1 ? fr.x : 1.0 - fr.x) * (o.y == 1 ? fr.y : 1.0 - fr.y);
+		}
+		if (w <= 0.0 || any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, f.sizes.zw))) {
+			continue;
+		}
+		vec4 gq = texelFetch(guide_tex, q, 0);
+		if (gq.x <= 0.0 || gq.w < 0.0) {
+			continue;
+		}
+		vec3 d = view_from_linear(vec2(frame_pixel(q, f.sizes.zw)), gq.x, f.proj_info) - pos;
+		w *= exp(-abs(dot(n, d)) / tolerance) * pow(max(dot(n, oct_decode(gq.yz)), 0.0), 32.0);
+		if (w <= 1e-4) {
+			continue;
+		}
+		// Taps beyond the neighbors: nothing standing between them on screen, checked halfway.
+		if (k >= 9) {
+			ivec2 m = (px + q) / 2;
+			float zm = texelFetch(guide_tex, m, 0).x;
+			if (zm > 0.0 && dot(n, view_from_linear(vec2(frame_pixel(m, f.sizes.zw)), zm, f.proj_info) - pos) > 4.0 * tolerance) {
+				continue;
+			}
+		}
+		sum += texelFetch(light_in, q, 0) * w;
+		weights += w;
+		reaches += gq.w * w;
+	}
+	imageStore(fill_reach, px, vec4(weights > 0.0 ? reaches / weights : -1.0));
+	imageStore(light_out, px, weights > 0.0 ? sum / weights : c);
+}
 
 void main() {
 	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
@@ -1953,8 +2018,12 @@ void main() {
 	vec4 c = texelFetch(light_in, px, 0);
 	vec4 g = texelFetch(guide_tex, px, 0);
 	float z = g.x;
-	bool none = g.w < 0.0; // a PT pixel without light yet
-	float reach = abs(g.w);
+	// A PT pixel without light yet (reach < 0) is filled by the first pass, then filtered as the others are, with the
+	// reach of what filled it.
+	bool first = pc.step.x == 1;
+	float reach = g.w < 0.0 && !first ? imageLoad(fill_reach, px).r : g.w;
+	bool none = reach < 0.0;
+	reach = abs(reach);
 	float texel = abs(f.proj_info.x) * z * float(f.sizes.x) / float(f.sizes.z);
 	// This pass's taps are all beyond the reach.
 	if (z <= 0.0 || (!none && float(pc.step.x) * texel > 2.5 * reach)) {
@@ -1964,7 +2033,11 @@ void main() {
 	vec3 pos = view_from_linear(vec2(frame_pixel(px, f.sizes.zw)), z, f.proj_info);
 	vec3 n = oct_decode(g.yz);
 	float plane_tolerance = 0.02 + 0.01 * z;
-	float lum = dot(c.rgb, vec3(0.2126, 0.7152, 0.0722));
+	if (none && first) {
+		fill(px, pos, n, plane_tolerance, c);
+		return;
+	}
+	float lum = dot(c.rgb, LUM);
 	vec4 sum = none ? vec4(0.0) : c * 0.25;
 	float weights = none ? 0.0 : 0.25;
 	for (int k = 0; k < 9; k++) {
@@ -1974,11 +2047,12 @@ void main() {
 			continue;
 		}
 		vec4 gq = texelFetch(guide_tex, q, 0);
-		if (gq.x <= 0.0 || gq.w < 0.0) {
+		float rq = gq.w < 0.0 && !first ? imageLoad(fill_reach, q).r : gq.w;
+		if (gq.x <= 0.0 || rq < 0.0) {
 			continue;
 		}
 		vec3 d = view_from_linear(vec2(frame_pixel(q, f.sizes.zw)), gq.x, f.proj_info) - pos;
-		float r = min(reach, gq.w);
+		float r = min(reach, rq);
 		float w = (o.x == 0 || o.y == 0 ? 0.125 : 0.0625) * exp(-abs(dot(n, d)) / plane_tolerance - (none ? 0.0 : dot(d, d) / (2.0 * r * r)));
 		w *= pow(max(dot(n, oct_decode(gq.yz)), 0.0), 32.0);
 		if (w <= 1e-4) {
@@ -1995,7 +2069,7 @@ void main() {
 		}
 		vec4 cq = texelFetch(light_in, q, 0);
 		if (pc.step.x >= 4 && !none) {
-			float lq = dot(cq.rgb, vec3(0.2126, 0.7152, 0.0722));
+			float lq = dot(cq.rgb, LUM);
 			float rd = abs(lq - lum) / max(max(lq, lum), 1e-4);
 			w *= exp(-rd * rd * 8.0);
 		}
@@ -3819,8 +3893,10 @@ void main() {
 	if (pc.pt.w != 0) {
 		float expected;
 		vec2 pp = prev_pixel(p, expected);
+		float slack = 0.0;
 		if (pc.pt.z != 0) {
 			pp = vec2(fp) + 0.5 + texelFetch(velocity_tex, fp, 0).xy * vec2(f.sizes.xy); // moving bodies too
+			slack = mover_step(surface);
 		}
 		if (on_screen(pp)) {
 			// The nearest of the four pixels around where it was that held this surface and a light young enough to keep.
@@ -3839,7 +3915,7 @@ void main() {
 				}
 				float was = round(texelFetch(prev_age, t, 0).r * 255.0);
 				vec2 dn = texelFetch(prev_surface, t, 0).rg;
-				if (was >= 255.0 || mod(was, 128.0) + 1.0 >= float(max(pc.pt.y, 1)) || dn.y < 1.0 || dot(unpack_normal(dn.y), xn) < 0.9 || !on_history_plane(t, dn.x, surface, xn)) {
+				if (was >= 255.0 || mod(was, 128.0) + 1.0 >= float(max(pc.pt.y, 1)) || dn.y < 1.0 || dot(unpack_normal(dn.y), xn) < 0.9 || !on_history_plane(t, dn.x, surface, xn, slack)) {
 					continue;
 				}
 				nearest = w;
@@ -4145,7 +4221,7 @@ void PhysXGIView::free_data() {
 	if (rd == nullptr) {
 		return;
 	}
-	for (RID *r : { &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &filtered[0], &filtered[1], &guide, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &shadow_raw, &shadow_sums, &shadow_guide, &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1] }) {
+	for (RID *r : { &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &filtered[0], &filtered[1], &guide, &fill_reach, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &shadow_raw, &shadow_sums, &shadow_guide, &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1] }) {
 		if (r->is_valid()) {
 			rd->free_rid(*r);
 			*r = RID();
@@ -4177,6 +4253,8 @@ void PhysXGIView::ensure(RenderingDevice *p_rd, const Size2i &p_frame) {
 		pt_nee[i] = p_rd->texture_create(tf, RD::TextureView());
 	}
 	guide = p_rd->texture_create(tf, RD::TextureView());
+	tf.format = RD::DATA_FORMAT_R16_SFLOAT;
+	fill_reach = p_rd->texture_create(tf, RD::TextureView());
 	tf.format = RD::DATA_FORMAT_R8_UNORM;
 	for (int i = 0; i < 2; i++) {
 		pt_age[i] = p_rd->texture_create(tf, RD::TextureView());
@@ -4531,6 +4609,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			data.mover_lo[i][a] = s.mover_lo[i][a];
 			data.mover_hi[i][a] = s.mover_hi[i][a];
 		}
+		data.mover_lo[i][3] = s.mover_step[i];
 	}
 	data.probes[0] = s.probe_count;
 	if (s.debug_view == 3) {
@@ -4770,8 +4849,8 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		// Off, one still fills the pixels without light.
 		light_in = v.filtered[1];
 		for (int i = 0; i < (s.filter_width > 0.0f ? 4 : 1); i++) {
-			const int32_t step[4] = { 1 << i, 0, 0, 0 };
-			_dispatch(rd, PASS_ATROUS, { sampled(0, nearest_sampler, light_in), sampled(2, nearest_sampler, v.guide), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.filtered[i & 1]) }, v.trace_size, step, sizeof(step));
+			const int32_t step[8] = { 1 << i, 0, 0, 0, pt[4], pt[5], pt[6], pt[7] };
+			_dispatch(rd, PASS_ATROUS, { sampled(0, nearest_sampler, light_in), sampled(2, nearest_sampler, v.guide), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.filtered[i & 1]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.fill_reach) }, v.trace_size, step, sizeof(step));
 			light_in = v.filtered[i & 1];
 		}
 	}
