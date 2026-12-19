@@ -51,11 +51,11 @@ class PhysXGIView : public RenderBufferCustomDataRD {
 	GDCLASS(PhysXGIView, RenderBufferCustomDataRD);
 
 public:
-	RID accum[2]; // frame size: each pixel's last traced light, ping-ponged
-	RID accum_depth[2]; // frame size: the surface each pixel's light was for
-	RID filtered[2]; // frame size: the edge-aware filter's passes, ping-ponged
-	RID guide; // frame size: what the spatial filter compares pixels by (depth, view-space normal, reach)
-	RID fill_reach; // frame size: the reach of a pixel without light, filled by the spatial filter's first pass
+	RID accum[2]; // trace size: each pixel's last traced light, ping-ponged
+	RID accum_depth[2]; // trace size: the surface each pixel's light was for
+	RID filtered[2]; // trace size: the edge-aware filter's passes, ping-ponged
+	RID guide; // trace size: what the spatial filter compares pixels by (depth, view-space normal, reach)
+	RID fill_reach; // trace size: the reach of a pixel without light, filled by the spatial filter's first pass
 	RID reflect_trace; // half size: this frame's reflection rays (light, found)
 	RID reflect_accum[2]; // half size: accumulated, ping-ponged
 	RID reflect_depth[2];
@@ -79,15 +79,16 @@ public:
 	uint32_t reference_samples = 0; // paths a pixel summed so far
 	uint32_t reference_key = 0; // the view, shapes and lights they were for
 	Size2i reflect_size;
-	Size2i trace_size;
+	Size2i trace_size; // the frame's, or half or a quarter of it each way (Settings::trace_resolution)
 	Size2i targets_for;
+	int trace_shift = 0;
 	int current = 0;
 	bool have_history = false;
 	uint32_t history_serial = 0; // PXTGI3D::reset_history's count when this view last dropped its history
 	Transform3D prev_cam_transform;
 	Projection prev_projection;
 
-	void ensure(RenderingDevice *p_rd, const Size2i &p_frame);
+	void ensure(RenderingDevice *p_rd, const Size2i &p_frame, int p_trace_shift);
 	void configure(RenderSceneBuffersRD *p_render_buffers) override {}
 	void free_data() override;
 	~PhysXGIView() { free_data(); }
@@ -154,8 +155,9 @@ public:
 		float intensity = 1.0f;
 		float max_distance = 8.0f;
 		float world_distance = 30.0f; // how far a GI ray goes against the collision shapes
-		int rays_per_texel = 4;
+		int rays_per_texel = 25;
 		int update_fraction = 4; // each pixel is traced every this many frames
+		int trace_resolution = 2; // the GI's pixels: 0 the frame's, 1 half as many each way, 2 a quarter
 		float filter_width = 1.0f; // how far the spatial filter reaches, a multiple of its default (0: off)
 		int cache_history = 32; // the samples (one a frame) a radiance cache cell averages
 		// Emissive shapes sampled directly by every texel (the nearest to the camera): an oriented box each (center and

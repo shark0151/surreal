@@ -4227,13 +4227,14 @@ void PhysXGIView::free_data() {
 	shadow_layer_lights.clear();
 }
 
-void PhysXGIView::ensure(RenderingDevice *p_rd, const Size2i &p_frame) {
-	if (p_frame == targets_for && filtered[0].is_valid()) {
+void PhysXGIView::ensure(RenderingDevice *p_rd, const Size2i &p_frame, int p_trace_shift) {
+	if (p_frame == targets_for && p_trace_shift == trace_shift && filtered[0].is_valid()) {
 		return;
 	}
 	free_data();
 	targets_for = p_frame;
-	trace_size = p_frame;
+	trace_shift = p_trace_shift;
+	trace_size = Size2i(MAX(p_frame.x >> p_trace_shift, 1), MAX(p_frame.y >> p_trace_shift, 1));
 	RD::TextureFormat tf;
 	tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
 	// Copy-to, so they can be cleared below.
@@ -4369,7 +4370,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		buffers->set_custom_data(view_scope, view);
 	}
 	PhysXGIView &v = *view.ptr();
-	v.ensure(rd, size);
+	v.ensure(rd, size, s.trace_resolution);
 	// A camera cut (PXTGI3D::reset_history): this view starts over, and once for all views, the cache too if asked.
 	if (v.history_serial != s.history_serial) {
 		v.history_serial = s.history_serial;
