@@ -85,7 +85,6 @@ class PXTGI3D : public Node3D {
 	HashSet<RID> traced_shadow_lights;
 	int gi_mode = 1;
 	int update_fraction = 4;
-	int blur_radius = 4;
 	int rays_per_texel = 4;
 	int history_length = 4;
 	int emissive_lights = 0;
@@ -283,8 +282,6 @@ public:
 	int get_gi_mode() const { return gi_mode; }
 	void set_update_fraction(int p_value);
 	int get_update_fraction() const { return update_fraction; }
-	void set_blur_radius(int p_value) { blur_radius = CLAMP(p_value, 0, 16); }
-	int get_blur_radius() const { return blur_radius; }
 	void set_rays_per_texel(int p_value) { rays_per_texel = CLAMP(p_value, 1, 128); }
 	int get_rays_per_texel() const { return rays_per_texel; }
 	void set_history_length(int p_value) { history_length = CLAMP(p_value, 0, 128); }

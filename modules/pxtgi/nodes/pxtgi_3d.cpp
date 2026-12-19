@@ -2135,7 +2135,6 @@ void PXTGI3D::_publish() {
 	s.texel_size = texel_size;
 	s.gi_mode = gi_mode;
 	s.update_fraction = update_fraction;
-	s.blur_radius = blur_radius;
 	s.filter_width = filter_width;
 	s.reflection_mode = reflection_mode;
 	s.reflection_cutoff = reflection_cutoff;
@@ -2345,7 +2344,6 @@ void PXTGI3D::_publish() {
 	h = hash_murmur3_one_32(s.history_length | (s.reference ? 1 << 16 : 0) | (s.texel_size << 20) | ((uint32_t)s.emissive_lights << 29), h);
 	h = hash_murmur3_one_32(s.gi_mode, h);
 	h = hash_murmur3_one_32(s.update_fraction, h);
-	h = hash_murmur3_one_32(s.blur_radius, h);
 	h = hash_murmur3_one_float(s.sun_direction.x + s.sun_direction.y * 3.1f + s.sun_direction.z * 7.3f + s.sun_color.get_luminance(), h);
 	for (int i = 0; i < s.spot_count; i++) {
 		h = hash_murmur3_one_float(s.spot_position[i].x + s.spot_direction[i].y * 3.1f + s.spot_direction[i].z * 7.3f + s.spot_color[i].get_luminance(), h);
@@ -2500,7 +2498,7 @@ void PXTGI3D::set_update_fraction(int p_value) {
 void PXTGI3D::_validate_property(PropertyInfo &p_property) const {
 	// What only one GI mode uses.
 	const bool pt = gi_mode == 1;
-	if ((!pt && (p_property.name == "update_fraction" || p_property.name == "blur_radius")) || (pt && (p_property.name == "texel_size" || p_property.name == "filter_width" || p_property.name == "history_length"))) {
+	if ((!pt && p_property.name == "update_fraction") || (pt && (p_property.name == "texel_size" || p_property.name == "history_length"))) {
 		p_property.usage = PROPERTY_USAGE_NO_EDITOR;
 	}
 }
@@ -2516,8 +2514,6 @@ void PXTGI3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_gi_mode"), &PXTGI3D::get_gi_mode);
 	ClassDB::bind_method(D_METHOD("set_update_fraction", "frames"), &PXTGI3D::set_update_fraction);
 	ClassDB::bind_method(D_METHOD("get_update_fraction"), &PXTGI3D::get_update_fraction);
-	ClassDB::bind_method(D_METHOD("set_blur_radius", "pixels"), &PXTGI3D::set_blur_radius);
-	ClassDB::bind_method(D_METHOD("get_blur_radius"), &PXTGI3D::get_blur_radius);
 	ClassDB::bind_method(D_METHOD("set_rays_per_texel", "rays"), &PXTGI3D::set_rays_per_texel);
 	ClassDB::bind_method(D_METHOD("get_rays_per_texel"), &PXTGI3D::get_rays_per_texel);
 	ClassDB::bind_method(D_METHOD("set_history_length", "frames"), &PXTGI3D::set_history_length);
@@ -2554,7 +2550,6 @@ void PXTGI3D::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "world_ray_distance", PROPERTY_HINT_RANGE, "1,100,0.5,or_greater,suffix:m"), "set_world_ray_distance", "get_world_ray_distance");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "gi_mode", PROPERTY_HINT_ENUM, "ReSTIR,Fast Path Tracing"), "set_gi_mode", "get_gi_mode");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "update_fraction", PROPERTY_HINT_ENUM, "All:1,1/2:2,1/3:3,1/4:4,1/6:6,1/8:8,1/9:9,1/16:16"), "set_update_fraction", "get_update_fraction");
-	ADD_PROPERTY(PropertyInfo(Variant::INT, "blur_radius", PROPERTY_HINT_RANGE, "0,16,1,suffix:px"), "set_blur_radius", "get_blur_radius");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "rays_per_texel", PROPERTY_HINT_RANGE, "1,128,1"), "set_rays_per_texel", "get_rays_per_texel");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "history_length", PROPERTY_HINT_RANGE, "0,128,1"), "set_history_length", "get_history_length");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "emissive_lights", PROPERTY_HINT_RANGE, "0,4,1"), "set_emissive_lights", "get_emissive_lights");
