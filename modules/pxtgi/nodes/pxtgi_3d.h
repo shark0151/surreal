@@ -90,6 +90,7 @@ class PXTGI3D : public Node3D {
 	int emissive_lights = 0;
 	int texel_size = 4;
 	float filter_width = 1.0f;
+	int cache_history = 32;
 	int reflection_mode = 2;
 	float reflection_cutoff = 0.5f;
 	ObjectID attached_world;
@@ -234,6 +235,17 @@ class PXTGI3D : public Node3D {
 	int published_count = 0;
 	uint64_t primitives_version = 0;
 	int moves_since_build = 0;
+	// The shapes that moved lately, each with its bounds over the last MOVER_TRAIL frames; dropped MOVER_KEEP frames
+	// after it last moved.
+	static constexpr int MOVER_TRAIL = 8;
+	static constexpr int MOVER_KEEP = 16;
+	struct Mover {
+		int entry = -1;
+		AABB trail[MOVER_TRAIL];
+		int still = 0; // frames since it last moved
+	};
+	LocalVector<Mover> movers;
+	uint32_t mover_frame = 0;
 
 	void _rescan();
 	bool _shape_frame(int p_index, Transform3D &r_to_world, float &r_type, Vector3 &r_extents) const;
@@ -292,6 +304,8 @@ public:
 	int get_texel_size() const { return texel_size; }
 	void set_filter_width(float p_value) { filter_width = CLAMP(p_value, 0.0f, 8.0f); }
 	float get_filter_width() const { return filter_width; }
+	void set_cache_history(int p_value) { cache_history = CLAMP(p_value, 1, 256); }
+	int get_cache_history() const { return cache_history; }
 	void set_multi_bounce(bool p_value) { multi_bounce = p_value; }
 	bool get_multi_bounce() const { return multi_bounce; }
 	void set_path_traced_reference(bool p_value) { path_traced_reference = p_value; }

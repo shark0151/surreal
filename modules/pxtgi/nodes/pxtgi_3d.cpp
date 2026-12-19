@@ -1922,6 +1922,10 @@ void PXTGI3D::_update_primitives(PhysXGIEffect::Snapshot &r_snapshot) {
 		_rescan();
 		rebuild = shape_signature != before;
 	}
+	if (rebuild) {
+		movers.clear(); // the shapes are numbered anew
+	}
+	LocalVector<Pair<int, AABB>> moved; // the shapes that moved this frame, and their bounds before
 	// The traced meshes in this frame's pose, in place in their part of the geometry (its own upload); a mesh not drawn
 	// keeps its last pose, and its shape goes untraced.
 	bool skinned = false;
@@ -1997,6 +2001,7 @@ void PXTGI3D::_update_primitives(PhysXGIEffect::Snapshot &r_snapshot) {
 			entry_valid[i] = valid;
 			if (valid && memcmp(scratch, &entry_floats[i * PF], sizeof(scratch)) != 0) {
 				memcpy(&entry_floats[i * PF], scratch, sizeof(scratch));
+				moved.push_back({ i, entry_bounds[i] });
 				entry_bounds[i] = bounds;
 				changed.push_back(i);
 			}
@@ -2010,9 +2015,39 @@ void PXTGI3D::_update_primitives(PhysXGIEffect::Snapshot &r_snapshot) {
 	// A traced mesh's record stays the same as it moves (its triangles are in world space): only its bounds change.
 	for (int i = 0; i < n; i++) {
 		if (shapes[i].traced >= 0 && entry_valid[i] && entry_bounds[i] != shapes[i].local_bounds) {
+			moved.push_back({ i, entry_bounds[i] });
 			entry_bounds[i] = shapes[i].local_bounds;
 			changed.push_back(i);
 		}
+	}
+	// The movers: where each shape that moved has been the last frames.
+	const uint32_t at = ++mover_frame % MOVER_TRAIL;
+	for (const Pair<int, AABB> &m : moved) {
+		Mover *found = nullptr;
+		for (Mover &e : movers) {
+			if (e.entry == m.first) {
+				found = &e;
+				break;
+			}
+		}
+		if (found == nullptr) {
+			movers.push_back(Mover());
+			found = &movers[movers.size() - 1];
+			found->entry = m.first;
+			for (AABB &b : found->trail) {
+				b = m.second; // where it was before
+			}
+		}
+		found->still = -1;
+	}
+	for (uint32_t k = 0; k < movers.size();) {
+		Mover &e = movers[k];
+		if (++e.still > MOVER_KEEP || e.entry >= n || !entry_valid[e.entry]) {
+			movers.remove_at_unordered(k);
+			continue;
+		}
+		e.trail[at] = entry_bounds[e.entry];
+		k++;
 	}
 	// A refit keeps the grouping of the last build: as a pile tumbles, its boxes loosen and overlap and every ray walks
 	// more of the tree (a collapsing pile doubled the trace). Rebuilt every quarter second of motion.
@@ -2136,6 +2171,7 @@ void PXTGI3D::_publish() {
 	s.gi_mode = gi_mode;
 	s.update_fraction = update_fraction;
 	s.filter_width = filter_width;
+	s.cache_history = cache_history;
 	s.reflection_mode = reflection_mode;
 	s.reflection_cutoff = reflection_cutoff;
 
@@ -2231,6 +2267,39 @@ void PXTGI3D::_publish() {
 			s.traced_hi[s.traced_count] = box.get_end();
 			s.traced_count++;
 		}
+	}
+
+	// The movers' boxes: where each has been, grown by its size (the cells within that reach see its light change
+	// most), merged pairwise (the pair whose box grows least) down to as many as the shaders take.
+	LocalVector<AABB> boxes;
+	for (const Mover &e : movers) {
+		AABB box = e.trail[0];
+		for (int k = 1; k < MOVER_TRAIL; k++) {
+			box.merge_with(e.trail[k]);
+		}
+		boxes.push_back(box.grow(MIN(entry_bounds[e.entry].get_longest_axis_size(), 2.0f)));
+	}
+	while (boxes.size() > uint32_t(PhysXGIEffect::Snapshot::MAX_MOVERS)) {
+		uint32_t best_a = 0;
+		uint32_t best_b = 1;
+		real_t best = Math::INF;
+		for (uint32_t a = 0; a < boxes.size(); a++) {
+			for (uint32_t b = a + 1; b < boxes.size(); b++) {
+				const real_t growth = boxes[a].merge(boxes[b]).get_volume() - boxes[a].get_volume() - boxes[b].get_volume();
+				if (growth < best) {
+					best = growth;
+					best_a = a;
+					best_b = b;
+				}
+			}
+		}
+		boxes[best_a].merge_with(boxes[best_b]);
+		boxes.remove_at_unordered(best_b);
+	}
+	s.mover_count = boxes.size();
+	for (uint32_t i = 0; i < boxes.size(); i++) {
+		s.mover_lo[i] = boxes[i].position;
+		s.mover_hi[i] = boxes[i].get_end();
 	}
 
 	// The sun: the brightest directional light Godot draws on surfaces (a hidden one, or a sky-only moon, isn't).
@@ -2340,6 +2409,7 @@ void PXTGI3D::_publish() {
 	h = hash_murmur3_one_float(s.max_distance, h);
 	h = hash_murmur3_one_float(s.world_distance, h);
 	h = hash_murmur3_one_float(s.filter_width, h);
+	h = hash_murmur3_one_32(s.cache_history, h);
 	h = hash_murmur3_one_32(s.debug | (s.reflection_mode << 4) | (s.multi_bounce ? 256 : 0) | (s.rays_per_texel << 10), h);
 	h = hash_murmur3_one_32(s.history_length | (s.reference ? 1 << 16 : 0) | (s.texel_size << 20) | ((uint32_t)s.emissive_lights << 29), h);
 	h = hash_murmur3_one_32(s.gi_mode, h);
@@ -2524,6 +2594,8 @@ void PXTGI3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_texel_size"), &PXTGI3D::get_texel_size);
 	ClassDB::bind_method(D_METHOD("set_filter_width", "width"), &PXTGI3D::set_filter_width);
 	ClassDB::bind_method(D_METHOD("get_filter_width"), &PXTGI3D::get_filter_width);
+	ClassDB::bind_method(D_METHOD("set_cache_history", "frames"), &PXTGI3D::set_cache_history);
+	ClassDB::bind_method(D_METHOD("get_cache_history"), &PXTGI3D::get_cache_history);
 	ClassDB::bind_method(D_METHOD("set_multi_bounce", "enabled"), &PXTGI3D::set_multi_bounce);
 	ClassDB::bind_method(D_METHOD("get_multi_bounce"), &PXTGI3D::get_multi_bounce);
 	ClassDB::bind_method(D_METHOD("set_path_traced_reference", "enabled"), &PXTGI3D::set_path_traced_reference);
@@ -2556,6 +2628,7 @@ void PXTGI3D::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "texel_size", PROPERTY_HINT_ENUM, "1 px:1,2 px:2,4 px:4,8 px:8"), "set_texel_size", "get_texel_size");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "filter_width", PROPERTY_HINT_RANGE, "0,8,0.05"), "set_filter_width", "get_filter_width");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "multi_bounce"), "set_multi_bounce", "get_multi_bounce");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "cache_history", PROPERTY_HINT_RANGE, "1,256,1"), "set_cache_history", "get_cache_history");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "traced_shadows"), "set_traced_shadows", "get_traced_shadows");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "contact_shadows"), "set_contact_shadows", "get_contact_shadows");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "reflection_mode", PROPERTY_HINT_ENUM, "Godot,Screen Space,Traced,Traced + Probes"), "set_reflection_mode", "get_reflection_mode");

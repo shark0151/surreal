@@ -170,6 +170,7 @@ public:
 		int gi_mode = 1; // 0: ReSTIR, 1: fast path tracing (PASS_PT_TRACE)
 		int update_fraction = 4; // fast path tracing: each pixel is traced every this many frames
 		float filter_width = 1.0f; // how far the spatial filter reaches, a multiple of its default (0: off)
+		int cache_history = 32; // the samples (one a frame) a radiance cache cell averages
 		// Emissive shapes sampled directly by every texel (the nearest to the camera): an oriented box each (center and
 		// three half axes, world space) and the light its surface gives off.
 		static constexpr int MAX_EMISSIVES = 64;
@@ -196,6 +197,12 @@ public:
 		int traced_count = 0;
 		Vector3 traced_lo[MAX_TRACED];
 		Vector3 traced_hi[MAX_TRACED];
+		// Boxes around the shapes that moved lately (where they've been, grown by their size): the cache cells inside
+		// average only their last few samples, so the light a body takes or gives back as it moves isn't left to fade.
+		static constexpr int MAX_MOVERS = 8;
+		int mover_count = 0;
+		Vector3 mover_lo[MAX_MOVERS];
+		Vector3 mover_hi[MAX_MOVERS];
 		int probe_count = 0;
 		Transform3D probe_to_local[MAX_PROBES];
 		Vector3 probe_core[MAX_PROBES];

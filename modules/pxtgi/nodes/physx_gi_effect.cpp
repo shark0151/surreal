@@ -143,6 +143,10 @@ layout(set = 0, binding = 9, std140) uniform Frame {
 	// The lights' sizes, which Godot shades a surface with as well as its shadows: the omni lights' radii (0 and 1, four
 	// to a vec4), the spot lights' (2 and 3); x of 4: the sun's wrap (1 - cos of its angular size, 0: none).
 	vec4 light_size[5];
+	// Boxes around the shapes that moved lately (Snapshot::mover_lo / hi).
+	vec4 mover_lo[8];
+	vec4 mover_hi[8];
+	ivec4 movers; // x: count, y: the samples a cache cell averages (cache_history)
 }
 f;
 
@@ -2915,7 +2919,7 @@ void main() {
 	// cell's running mean, and the light leaving the cell is its albedo times that plus its direct light. With PT, the
 	// emissives' light (a point sampled on one, with a shadow ray) and the sky's are kept apart from the bounce. A cell no
 	// pixel's ray has used for a while is freed. Last frame's image is read as the GI rays read it: not where it shows
-	// a glossy surface (a highlight there is thousands of times a wall's light, and a cell keeps it for 32 frames).
+	// a glossy surface (a highlight there is thousands of times a wall's light, and a cell keeps it for many frames).
 	R"(
 #[compute]
 #version 450
@@ -3000,9 +3004,15 @@ void main() {
 			arriving += e;
 		}
 	}
-	// A cell averages its last 32 samples. The frame the light sources change (a lamp switched off, an emitter gone) it
-	// starts over, then averages only its last 4 for a while: the light bounced between cells settles quickly.
-	float samples = min((light_restart() ? 0.0 : cell.normal.w) + 1.0, f.reflect.w < 60.0 ? 4.0 : 32.0);
+	// A cell averages its last cache_history samples. The frame the light sources change (a lamp switched off, an
+	// emitter gone) it starts over, then averages only its last 4 for a while: the light bounced between cells settles
+	// quickly. So does one near a body that moved lately, whose light changes as the body covers or uncovers it.
+	bool near_mover = false;
+	for (int i = 0; i < f.movers.x; i++) {
+		near_mover = near_mover || (all(greaterThanEqual(cell.pos.xyz, f.mover_lo[i].xyz)) && all(lessThanEqual(cell.pos.xyz, f.mover_hi[i].xyz)));
+	}
+	float window = f.reflect.w < 60.0 || near_mover ? 4.0 : 1e9;
+	float samples = min((light_restart() ? 0.0 : cell.normal.w) + 1.0, min(window, float(max(f.movers.y, 1))));
 	vec3 incoming = mix(cell.incoming.rgb, arriving, 1.0 / samples);
 	if (any(isnan(incoming))) {
 		incoming = vec3(0.0);
@@ -4816,6 +4826,9 @@ struct FrameData {
 	float shadow_light_size[2][4];
 	int32_t shadow_lights[4];
 	float light_size[5][4];
+	float mover_lo[8][4];
+	float mover_hi[8][4];
+	int32_t movers[4];
 };
 
 // Fast path tracing's tiles of update_fraction pixels (1, 2, 3, 4, 6, 8, 9 or 16), whose pixels take turns, one traced a
@@ -5491,6 +5504,14 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		for (int a = 0; a < 3; a++) {
 			data.traced_lo[i][a] = s.traced_lo[i][a];
 			data.traced_hi[i][a] = s.traced_hi[i][a];
+		}
+	}
+	data.movers[0] = s.mover_count;
+	data.movers[1] = s.cache_history;
+	for (int i = 0; i < s.mover_count; i++) {
+		for (int a = 0; a < 3; a++) {
+			data.mover_lo[i][a] = s.mover_lo[i][a];
+			data.mover_hi[i][a] = s.mover_hi[i][a];
 		}
 	}
 	data.probes[0] = s.probe_count;

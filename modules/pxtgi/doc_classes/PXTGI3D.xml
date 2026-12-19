@@ -39,6 +39,9 @@
 		</method>
 	</methods>
 	<members>
+		<member name="cache_history" type="int" setter="set_cache_history" getter="get_cache_history" default="32">
+			How many frames of light each cell of the radiance cache ([member multi_bounce]) averages: one ray a frame each, the newest weighing [code]1/cache_history[/code] (a running mean, so a change fades out rather than ending: 37% of it is left after this many frames, 10% after 2.3 times as many). Longer is steadier, shorter follows a change in the light sooner. Cells near a body that moved lately, and every cell for a second after the light sources change, average their last 4 only (or fewer, if this is less), so a moving character's light and shadow on the cache aren't left to fade out behind it.
+		</member>
 		<member name="contact_shadows" type="bool" setter="set_contact_shadows" getter="get_contact_shadows" default="false">
 			If [code]true[/code], the traced shadows ([member traced_shadows]) also come from a short screen-space march where something nearly touches a surface: the shadows of what has no collision shape (a hand, a prop without a body). Where what the screen shows has a shape, the trace against the shapes decides.
 		</member>
