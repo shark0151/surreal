@@ -4655,18 +4655,19 @@ void main() {
 	if (pc.cap.x != 0) {
 		vec4 nee = texelFetch(nee_tex, px, 0);
 		light.rgb += nee.rgb;
-		// The filter's guide, as PASS_GUIDE's; a pixel without light yet has its reach negative.
+		// The filter's guide, as PASS_GUIDE's; a pixel without light yet has reach -1 (-0 when the reach is 0 wouldn't
+		// read as negative).
 		vec3 gp = view_from_pixel(vec2(fp), depth, f.proj_info, f.clip.x, f.clip.y);
 		vec3 gn = normalize(texelFetch(normal_tex, fp, 0).xyz * 2.0 - 1.0);
 		float reach = float(pc.cap.y) / 1000.0 * min(1.0 / max(nee.a, 0.02), 50.0);
-		imageStore(guide_out, px, depth > 0.0 ? vec4(-gp.z, oct_encode(gn), age >= 255.0 ? -reach : reach) : vec4(0.0));
+		imageStore(guide_out, px, depth > 0.0 ? vec4(-gp.z, oct_encode(gn), age >= 255.0 ? -1.0 : reach) : vec4(0.0));
 	}
 	imageStore(light_out, px, light);
 }
 )",
-	// PASS_PT_HOLD (gi_mode 1): each pixel not traced this frame keeps the light of its last trace, from where its surface
-	// was last frame (a moving body's by the motion vectors), until it's update_fraction frames old; past that, or with
-	// none (a surface just uncovered), it has none and the spatial filter fills it from around.
+	// PASS_PT_HOLD (gi_mode 1): each pixel not traced this frame keeps the light of a recent trace, from where its surface
+	// was last frame (a moving body's by the motion vectors), under update_fraction frames old; with none (a surface just
+	// uncovered), it has none and the spatial filter fills it from around.
 	R"(
 #[compute]
 #version 450
@@ -4725,11 +4726,13 @@ void main() {
 			pp = vec2(fp) + 0.5 + texelFetch(velocity_tex, fp, 0).xy * vec2(f.sizes.xy); // moving bodies too
 		}
 		if (on_screen(pp)) {
-			// The nearest of the four pixels around where it was that held this surface and a light.
+			// The nearest of the four pixels around where it was that held this surface and a light young enough to keep.
+			// One of the four was traced last frame: the nearest alone, carried a pixel a frame by the motion, can miss its
+			// tile's turn every frame and age out (half the pixels, moving an odd number of rows a frame).
 			vec2 tc = vec2(px) + (pp - vec2(fp) - 0.5) * vec2(f.sizes.zw) / vec2(f.sizes.xy);
 			ivec2 base = ivec2(floor(tc));
 			vec2 fr = tc - vec2(base);
-			float nearest = 0.0;
+			float nearest = -1.0;
 			for (int k = 0; k < 4; k++) {
 				ivec2 o = ivec2(k & 1, k >> 1);
 				ivec2 t = base + o;
@@ -4739,7 +4742,7 @@ void main() {
 				}
 				float was = round(texelFetch(prev_age, t, 0).r * 255.0);
 				vec2 dn = texelFetch(prev_surface, t, 0).rg;
-				if (was >= 255.0 || dn.y < 1.0 || dot(unpack_normal(dn.y), xn) < 0.9 || !on_history_plane(t, dn.x, surface, xn)) {
+				if (was >= 255.0 || mod(was, 128.0) + 1.0 >= float(max(pc.pt.y, 1)) || dn.y < 1.0 || dot(unpack_normal(dn.y), xn) < 0.9 || !on_history_plane(t, dn.x, surface, xn)) {
 					continue;
 				}
 				nearest = w;
@@ -4749,12 +4752,6 @@ void main() {
 				age = was - glow + 1.0;
 			}
 		}
-	}
-	if (age >= float(max(pc.pt.y, 1))) {
-		light = vec4(0.0);
-		nee = vec4(0.0);
-		age = 255.0;
-		glow = 0.0;
 	}
 	imageStore(light_out, px, light);
 	imageStore(nee_out, px, nee);
