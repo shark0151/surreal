@@ -147,6 +147,9 @@ layout(set = 0, binding = 9, std140) uniform Frame {
 	vec4 mover_lo[8];
 	vec4 mover_hi[8];
 	ivec4 movers; // x: count, y: the samples a cache cell averages (cache_history)
+	// Fast Path Tracing's emissives (those not lit as lights), their direct light in one shadow layer: x the layer (-1:
+	// none), y what its samples' weights are scaled by (to fit the filter's half floats).
+	vec4 nee;
 }
 f;
 
@@ -3292,6 +3295,15 @@ void main() {
 		imageStore(ambient_buffer, px, vec4(vec3(gi.a), 1.0));
 		return;
 	}
+	// Fast Path Tracing's other emissives: their exact light here, times the share of it the shared layer finds reaching.
+	float reaching = f.nee.x >= 0.0 ? texelFetch(shadow_mask, ivec3(fp, int(f.nee.x)), 0).r : 0.0;
+	if (reaching > 0.0) {
+		vec3 xw = (f.view_to_world * vec4(p + n * (0.001 + 0.0003 * d), 1.0)).xyz;
+		vec3 nw = normalize(mat3(f.view_to_world) * n);
+		for (int i = int(f.shadow_lights.w); i < int(f.reflect.z); i++) {
+			gi.rgb += emissive_light_exact(xw, nw, i) * reaching;
+		}
+	}
 	// The emissives lit as lights: their exact light here, times their shadow at this pixel.
 	if (max(max(emissive_shadow.x, emissive_shadow.y), max(emissive_shadow.z, emissive_shadow.w)) > 0.0) {
 		vec3 xw = (f.view_to_world * vec4(p + n * (0.001 + 0.0003 * d), 1.0)).xyz;
@@ -3784,9 +3796,24 @@ void main() {
 		// Out of its range or cone the light gives nothing there: lit or not makes no difference.
 		bool reached = lp.w <= 0.0 || (dist < lp.w && (ld.w < -1.5 || dot(-to / max(dist, 1e-4), ld.xyz) > ld.w - 0.01));
 		vec3 l = to / max(dist, 1e-4);
-		bool emissive = i < f.shadow_lights.w;
+		bool pooled = float(i) == f.nee.x; // Fast Path Tracing's emissives, all in this one layer
+		bool emissive = i < f.shadow_lights.w || pooled;
+		int e = i; // the emissive sampled
 		float weight = 1.0;
-		if (emissive) {
+		if (pooled) {
+			// One of them (picked by its share) and a point on it, weighted by the light it gives x unshadowed: the
+			// filter's mean is then the share of their light that reaches x.
+			vec3 xi = light_xi(px, i);
+			vec3 dir;
+			float d;
+			vec3 carried = emissive_candidate(x, xn, xi.xy, xi.z, f.shadow_lights.w, int(f.reflect.z), e, dir, d);
+			reached = d > 0.0;
+			if (reached) {
+				l = dir;
+				dist = d;
+				weight = dot(carried, vec3(0.2126, 0.7152, 0.0722)) * f.nee.y;
+			}
+		} else if (emissive) {
 			// An emissive lit as a light: a point on the faces x sees, picked over their solid angle; weighted by the
 			// cosine at x, so the samples count as its light arrives. The ray stops at its box, as emissive_blocked's does.
 			vec3 dir;
@@ -3814,7 +3841,7 @@ void main() {
 			dist = length(picked);
 			l = picked / max(dist, 1e-4);
 		}
-		float reach = emissive ? min(dist - 0.05, emissive_entry(x, l, f.emit_center[i].xyz, f.emit_x[i].xyz, f.emit_y[i].xyz, f.emit_z[i].xyz, 0.05) - 0.01) : (lp.w <= 0.0 ? scene_exit(x, l) : dist - 0.01);
+		float reach = emissive ? min(dist - 0.05, emissive_entry(x, l, f.emit_center[e].xyz, f.emit_x[e].xyz, f.emit_y[e].xyz, f.emit_z[e].xyz, 0.05) - 0.01) : (lp.w <= 0.0 ? scene_exit(x, l) : dist - 0.01);
 		float lit = 1.0;
 		float blocker = 0.0;
 		if (emissive && !reached) {
@@ -3862,6 +3889,11 @@ void main() {
 			}
 		}
 		if (i < soft) {
+			// The shared layer's blocker as the width of the penumbra it casts: its emissives differ in size and distance.
+			if (pooled && blocker > 0.0) {
+				float size = length(vec3(length(f.emit_x[e].xyz), length(f.emit_y[e].xyz), length(f.emit_z[e].xyz)));
+				blocker = 2.0 * size * blocker / max(dist - blocker, 0.05 * dist);
+			}
 			imageStore(raw_img, ivec3(px, i), vec4(blocker, weight, 0.0, 0.0));
 		} else {
 			imageStore(mask_img, ivec3(px, i), vec4(lit));
@@ -3949,6 +3981,7 @@ void main() {
 		float size = f.shadow_light_size[s >> 2][s & 3];
 		vec2 own = texelFetch(raw_tex, ivec3(px, s), 0).rg;
 		bool kept = (pc.history.x & (1 << s)) != 0;
+		bool pooled = float(s) == f.nee.x; // its blockers are stored as their penumbra's width (and its light is several)
 		bool sun = lp.w <= 0.0;
 		vec3 lc = lp.xyz;
 		float to_light = 0.0;
@@ -3960,10 +3993,10 @@ void main() {
 		// How far past the surface's horizon the light's centre can be with some of it still above, or for a sun as far
 		// as Godot's light shading wraps around it (1 - the cosine of its angular size), further from 60 degrees on.
 		float below = sun ? max(size / sqrt(1.0 + size * size), 2.0 * size * size / (1.0 + size * size)) : min(size / max(to_light, 1e-4), 1.0);
-		float result = nl > -below ? 1.0 : 0.0;
+		float result = pooled || nl > -below ? 1.0 : 0.0;
 		vec2 stored = vec2(result, -p.z);
 		// Facing away from all of it, or out of its reach, a surface gets none of its light whatever the shadow.
-		bool reaches = nl > -below && (sun || to_light < lp.w);
+		bool reaches = pooled || (nl > -below && (sun || to_light < lp.w));
 		if (reaches && pc.history.z >= 0) {
 			// The reference: this pixel's own samples summed over the frames, nothing borrowed from around.
 			vec2 sum = kept && pc.history.z > 0 ? texelFetch(prev_history, ivec3(px, s), 0).rg : vec2(0.0);
@@ -4040,7 +4073,7 @@ void main() {
 			} else {
 				// Averaged over an eighth of the penumbra's width: wider rounds off its sharp inner edge. At least two
 				// pixels each way, stretched or not: closer, the taps share them.
-				radius = min(found > 0.0 ? 0.125 * penumbra_width(t_sum / found, size, sun, to_light) : 0.0, 32.0 * pixel);
+				radius = min(found > 0.0 ? 0.125 * (pooled ? t_sum / found : penumbra_width(t_sum / found, size, sun, to_light)) : 0.0, 32.0 * pixel);
 				vec3 reach_along = along_v * max(radius * stretch, 2.0 * pixel);
 				vec3 reach_side = side_v * max(radius, 2.0 * pixel);
 				area = 3.14159265 * (max(radius * stretch, 2.0 * pixel) / pixel + 3.5) * (max(radius, 2.0 * pixel) / pixel + 3.5);
@@ -4383,10 +4416,10 @@ void main() {
 	// PASS_PT_TRACE (gi_mode 1, fast path tracing): a pixel of each tile of update_fraction pixels, path traced from its
 	// surface with rays_per_texel rays against the collision shapes (the tile's pixels take turns, one a frame). A hit's
 	// light is read as the trace pass's world hits read it (last frame's image where it shows, else the radiance cache).
-	// A ray in four, by chance, goes to a cell of the bright list. The emissives' glow comes from a point sampled on one
-	// (with a shadow ray), kept apart in nee_out: the rays leave it out. A hit off screen closer than its cell is across
-	// traces its own direct light, taking only the bounce from the cells. nee_out's alpha: how near what the rays hit is,
-	// for the filter's reach.
+	// A ray in four, by chance, goes to a cell of the bright list. The rays leave the emissives' glow out: their direct
+	// light is the traced shadows' (PASS_SHADOW's shared layer). A hit off screen closer than its cell is across traces
+	// its own direct light, taking only the bounce from the cells. nee_out's alpha: how near what the rays hit is, for the
+	// filter's reach.
 	R"(
 #[compute]
 #version 450
@@ -4427,7 +4460,6 @@ void main() {
 	ivec2 fp = frame_pixel(px, f.sizes.zw);
 	float depth = texelFetch(depth_tex, fp, 0).r;
 	vec4 light = vec4(0.0);
-	vec3 direct = vec3(0.0);
 	bool glow = false;
 	float inv_dist = 0.0; // the rays' mean 1 / hit distance (a miss: 0), for the filter's reach
 	if (depth > 0.0) {
@@ -4498,29 +4530,24 @@ void main() {
 			}
 			light /= float(RAYS);
 			inv_dist /= float(RAYS);
-			// The emissives' glow (the rays leave it out): a point on one of them and a shadow ray, the points stratified
-			// over the block as the rays are. More points a pixel hardly lessen the noise: the rays' bounce light is most of it.
+			// For a short hit, as a bounce: the emissives' light (all of them, lit as lights too: no shading of Godot's
+			// there) and the sky's, a ray each. One shadow ray site: a second would grow the pass past what it can afford.
 			int emissives = int(f.reflect.z);
-			int first = int(f.shadow_lights.w);
-			// Then for a short hit, as a bounce: the emissives' (all of them, lit as lights too: no shading of Godot's there)
-			// and the sky's, a ray each. One shadow ray site: a second would grow the pass past what it can afford.
-			for (int k = 0; k < (shorts > 0.0 ? 3 : 1); k++) {
-				vec3 at = k == 0 ? x : short_pos;
-				vec3 an = k == 0 ? xn : short_n;
+			for (int k = 1; k < (shorts > 0.0 ? 3 : 1); k++) {
+				vec3 at = short_pos;
+				vec3 an = short_n;
 				vec3 o;
 				vec3 d;
 				float reach;
 				vec3 carried;
-				if (k < 2) {
-					int from = k == 0 ? first : 0;
-					if (emissives <= from) {
+				if (k == 1) {
+					if (emissives <= 0) {
 						continue;
 					}
-					vec2 xi = k == 0 ? fract(noise.yx + vec2(0.5) + float(turn) * vec2(0.7548776662, 0.5698402910)) : vec2(rng(), rng());
 					int i;
 					vec3 l;
 					float dist;
-					carried = emissive_candidate(at, an, xi, rng(), from, emissives, i, l, dist);
+					carried = emissive_candidate(at, an, vec2(rng(), rng()), rng(), 0, emissives, i, l, dist);
 					if (dist <= 0.0) {
 						continue;
 					}
@@ -4544,31 +4571,24 @@ void main() {
 					d = -d;
 				}
 				if (reach > 0.0 && !blocked(o, d, reach)) {
-					if (k == 0) {
-						direct = carried;
-					} else {
-						light.rgb += (k == 1 ? emissive_clamped(carried) : carried) * short_weight * (shorts / float(RAYS));
-					}
+					light.rgb += (k == 1 ? emissive_clamped(carried) : carried) * short_weight * (shorts / float(RAYS));
 				}
 			}
 			if (any(isnan(light)) || any(isinf(light))) {
 				light = vec4(0.0);
 			}
-			if (any(isnan(direct)) || any(isinf(direct))) {
-				direct = vec3(0.0);
-			}
 		}
 	}
 	imageStore(light_out, px, light);
-	imageStore(nee_out, px, vec4(direct, inv_dist));
+	imageStore(nee_out, px, vec4(0.0, 0.0, 0.0, inv_dist));
 	imageStore(age_out, px, vec4(glow ? 128.0 / 255.0 : 0.0));
 }
 )",
 	// PASS_CAP: each texel's light at most CAP_TIMES the median of its 8 neighbors on its surface (or a quarter of their
 	// mean, if more): a texel whose rays found a small bright spot can't flash out of what's around it, also where most
 	// around found little and a few found a lot (whose spread would let it through), while ordinary noise passes. Also
-	// PT's pixels, by their light per hit, except those whose rays saw an emitter's glow; their emissives' sampled light is
-	// added after, uncapped, and their guide for the spatial filter (PASS_ATROUS) written.
+	// PT's pixels, by their light per hit, except those whose rays saw an emitter's glow; and their guide for the spatial
+	// filter (PASS_ATROUS) written.
 	R"(
 #[compute]
 #version 450
@@ -4579,7 +4599,7 @@ layout(set = 0, binding = 1) uniform sampler2D normal_tex;
 layout(set = 0, binding = 2) uniform sampler2D light_tex;
 layout(rgba16f, set = 0, binding = 3) uniform restrict writeonly image2D light_out;
 layout(set = 0, binding = 4) uniform sampler2D age_tex; // PT's (pc.cap.x != 0): 128 and up, the light took an emitter's glow
-layout(set = 0, binding = 5) uniform sampler2D nee_tex; // PT's: the light straight from the emissives, added uncapped (a: the rays' mean 1 / hit distance)
+layout(set = 0, binding = 5) uniform sampler2D nee_tex; // PT's: a, the rays' mean 1 / hit distance
 layout(rgba16f, set = 0, binding = 6) uniform restrict writeonly image2D guide_out; // PT's: as PASS_GUIDE's
 layout(push_constant, std430) uniform Params {
 	ivec4 cap; // x: PT's pixels (age_tex is theirs), y: PT's filter reach per meter of hit distance, in thousandths
@@ -4664,7 +4684,6 @@ void main() {
 	}
 	if (pc.cap.x != 0) {
 		vec4 nee = texelFetch(nee_tex, px, 0);
-		light.rgb += nee.rgb;
 		// The filter's guide, as PASS_GUIDE's; a pixel without light yet has reach -1 (-0 when the reach is 0 wouldn't
 		// read as negative).
 		vec3 gp = view_from_pixel(vec2(fp), depth, f.proj_info, f.clip.x, f.clip.y);
@@ -4688,7 +4707,7 @@ layout(set = 0, binding = 1) uniform sampler2D normal_tex;
 layout(rgba16f, set = 0, binding = 3) uniform restrict writeonly image2D light_out;
 layout(rg32f, set = 0, binding = 4) uniform restrict writeonly image2D surface_out; // linear depth (0: none), normal (packed)
 layout(r8, set = 0, binding = 5) uniform restrict writeonly image2D age_out; // frames since traced / 255 (1: no light), +128 with an emitter's glow
-layout(rgba16f, set = 0, binding = 6) uniform restrict writeonly image2D nee_out; // the light straight from the emissives
+layout(rgba16f, set = 0, binding = 6) uniform restrict writeonly image2D nee_out; // a: the rays' mean 1 / hit distance
 layout(set = 0, binding = 7) uniform sampler2D prev_light;
 layout(set = 0, binding = 11) uniform sampler2D prev_nee;
 layout(set = 0, binding = 8) uniform sampler2D prev_surface;
@@ -4829,6 +4848,7 @@ struct FrameData {
 	float mover_lo[8][4];
 	float mover_hi[8][4];
 	int32_t movers[4];
+	float nee[4];
 };
 
 // Fast path tracing's tiles of update_fraction pixels (1, 2, 3, 4, 6, 8, 9 or 16), whose pixels take turns, one traced a
@@ -5569,6 +5589,33 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	}
 	shadow_count = emissive_lights;
 	soft_count = emissive_lights;
+	// Fast Path Tracing: the other emissives' direct light, sampled by every pixel each frame in a layer they share and
+	// filtered as a soft light's; the resolve adds their exact light times it. The filter takes the light to be the
+	// brightest of them (its size and place).
+	data.nee[0] = -1.0f;
+	if (s.gi_mode == 1 && s.emissive_count > emissive_lights) {
+		const int e = emissive_lights;
+		data.shadow_light_pos[e][0] = s.emissive_center[e].x;
+		data.shadow_light_pos[e][1] = s.emissive_center[e].y;
+		data.shadow_light_pos[e][2] = s.emissive_center[e].z;
+		data.shadow_light_pos[e][3] = 1e9f;
+		data.shadow_light_dir[e][3] = -2.0f;
+		data.shadow_light_size[e / 4][e % 4] = Vector3(s.emissive_axis[e][0].length(), s.emissive_axis[e][1].length(), s.emissive_axis[e][2].length()).length();
+		// A sample's light is at most about twice its emissive's glow over its share: the weights scaled by the largest.
+		const float skipped = e > 0 ? data.emit_cdf[(e - 1) / 4][(e - 1) % 4] : 0.0f;
+		float scale = 0.0f;
+		for (int i = e; i < s.emissive_count; i++) {
+			const float share = s.emissive_pick[i] / MAX(1.0f - skipped, 1e-6f);
+			if (share > 0.0f) {
+				scale = MAX(scale, (0.2126f * data.emit_color[i][0] + 0.7152f * data.emit_color[i][1] + 0.0722f * data.emit_color[i][2]) / share);
+			}
+		}
+		data.nee[0] = (float)e;
+		data.nee[1] = scale > 0.0f ? 1.0f / scale : 0.0f;
+		soft_lights.push_back(uint64_t(1) << 62);
+		shadow_count++;
+		soft_count++;
+	}
 	{
 		RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
 		const RenderDataRD *render_data = Object::cast_to<RenderDataRD>(p_render_data);
@@ -5598,7 +5645,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		LocalVector<RID> traced;
 		int soft_traced = 0;
 		for (const Pair<float, RID> &l : lights) {
-			if ((int)traced.size() + emissive_lights == MAX_TRACED_SHADOWS) {
+			if ((int)traced.size() + shadow_count == MAX_TRACED_SHADOWS) {
 				light_storage->light_set_traced_shadow_layer(light_storage->light_instance_get_base_light(l.second), -1);
 			} else if (light_size(l.second) > 0.0f) {
 				traced.insert(soft_traced++, l.second);
