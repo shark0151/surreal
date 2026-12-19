@@ -1941,10 +1941,11 @@ const char *SHADERS[14] = {
 	// same surface (the same plane, facing the same way), within a reach set by how far what lights the texel is: a
 	// fraction of its rays' harmonic mean hit distance, as an irradiance cache sizes a record's reach. Light from far away
 	// changes slowly along a surface and is shared widely; a near wall's or a contact's isn't. A pair shares only within
-	// the shorter of their reaches, so a contact's shade doesn't spread onto the open floor around it, and the wide passes
-	// stop at a step in brightness (an emissive's shadow), which the first two have already cleaned of noise. PT's pixels
-	// too (their guide from PASS_CAP). One without light yet (a surface just uncovered) is filled by the first pass, even
-	// with the filter off, from its neighbors and the pixels traced this frame around it; the others filter it as theirs.
+	// the shorter of their reaches, so a contact's shade doesn't spread onto the open floor around it. No stop at a
+	// step in brightness: against the path-traced reference it kept noise and held no edge the geometry tests miss.
+	// PT's pixels too (their guide from PASS_CAP). One without light yet (a surface just uncovered) is filled by the
+	// first pass, even with the filter off, from its neighbors and the pixels traced this frame around it; the others
+	// filter it as theirs.
 	R"(
 #[compute]
 #version 450
@@ -1959,8 +1960,6 @@ layout(set = 0, binding = 0) uniform sampler2D light_in;
 layout(set = 0, binding = 2) uniform sampler2D guide_tex; // depth (0: no surface), view-space normal (octahedral), reach
 layout(rgba16f, set = 0, binding = 4) uniform restrict writeonly image2D light_out;
 layout(r16f, set = 0, binding = 5) uniform restrict image2D fill_reach; // a pixel filled by the first pass: its reach (-1: none)
-
-const vec3 LUM = vec3(0.2126, 0.7152, 0.0722);
 
 // A pixel without light yet, filled from its neighbors and the pixels traced this frame around it (in tiles wider than
 // 2, beyond the neighbors) on its surface; with their reach, for the later passes.
@@ -2037,7 +2036,6 @@ void main() {
 		fill(px, pos, n, plane_tolerance, c);
 		return;
 	}
-	float lum = dot(c.rgb, LUM);
 	vec4 sum = none ? vec4(0.0) : c * 0.25;
 	float weights = none ? 0.0 : 0.25;
 	for (int k = 0; k < 9; k++) {
@@ -2068,11 +2066,6 @@ void main() {
 			}
 		}
 		vec4 cq = texelFetch(light_in, q, 0);
-		if (pc.step.x >= 4 && !none) {
-			float lq = dot(cq.rgb, LUM);
-			float rd = abs(lq - lum) / max(max(lq, lum), 1e-4);
-			w *= exp(-rd * rd * 8.0);
-		}
 		sum += cq * w;
 		weights += w;
 	}
