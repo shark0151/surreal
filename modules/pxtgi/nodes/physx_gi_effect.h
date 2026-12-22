@@ -279,7 +279,10 @@ private:
 
 	// The radiance cache: surface patches the off-screen rays hit, hashed by position (cells growing with distance from
 	// the camera) and facing; each holds the light leaving it, bounce light included, refined a ray per frame.
-	static constexpr int CACHE_SLOTS = 1 << 17;
+	static constexpr int CACHE_SLOTS = 1 << 17; // the shaders' CACHE_N
+	static constexpr int CACHE_LOOKUP_SIZE = 1 << 21; // the lookup table's entries (the shaders' CACHE_LOOKUP_MASK + 1)
+	// cache_keys' uints: the slots' keys and lookup entries, the freed slots' stack, its counters, the lookup table.
+	static constexpr int CACHE_KEYS_SIZE = 3 * CACHE_SLOTS + 4 + CACHE_LOOKUP_SIZE;
 	static constexpr int BRIGHT_MAX = 4096; // the bright list's size (the shaders' BRIGHT_MAX)
 	static constexpr int CACHE_ROW = 512; // the update pass walks the slots as a CACHE_ROW wide grid
 	RID cache_keys;

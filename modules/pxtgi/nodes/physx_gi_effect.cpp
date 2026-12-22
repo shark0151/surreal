@@ -1099,10 +1099,12 @@ float scene_exit(vec3 x, vec3 d) {
 	return max(min(min(far_t.x, far_t.y), far_t.z), 0.0) + 1.0;
 }
 
-// The radiance cache. A slot's key is a fingerprint of its cell (odd; 0: empty, CACHE_FREED: a cell was freed there,
-// which a search for another key must step past, not stop at); its cell holds where it was first hit
-// (w: the frame a pixel's ray last used it), its normal (w: refinements so far), its albedo, the bounce light arriving
-// (a running mean, as the GI buffer holds it) and the light leaving it.
+// The radiance cache. A cell's hash picks its entry in the lookup table, which holds its slot (low 17 bits) and a
+// fingerprint of its key (high 15; 0: empty): found in one read, no search. A hash another cell holds has no cell.
+// Before the table, cache_keys holds each slot's key (odd; 0: free) and lookup entry, the freed slots' stack and its
+// counters. A slot's cell holds where it was first hit (w: the frame a pixel's ray last used it), its normal
+// (w: refinements so far), its albedo, the bounce light arriving (a running mean, as the GI buffer holds it) and the
+// light leaving it.
 layout(std430, set = 0, binding = 6) restrict buffer CacheKeys {
 	uint k[];
 }
@@ -1120,7 +1122,14 @@ layout(std430, set = 0, binding = 7) restrict buffer CacheCells {
 	Cell c[];
 }
 cells;
-const uint CACHE_FREED = 2u;
+const uint CACHE_N = 131072u; // CACHE_SLOTS
+const uint CACHE_ENTRY = CACHE_N; // each slot's lookup entry
+const uint CACHE_STACK = 2u * CACHE_N; // the freed slots
+const uint CACHE_TOP = 3u * CACHE_N; // how many are on the stack
+const uint CACHE_FRESH = CACHE_TOP + 1u; // the first slot never used yet
+const uint CACHE_LOOKUP = CACHE_TOP + 4u;
+const uint CACHE_LOOKUP_MASK = (1u << 21u) - 1u; // CACHE_LOOKUP_SIZE - 1
+const uint CACHE_BUSY = 0xffffffffu; // an entry being claimed
 // Whether the world_light being worked out is for a pixel's ray: the cells it reads stay alive.
 bool reading_for_pixels = false;
 // Whether the last world_light took an emitter's glow: light, not a bounce (PT's cap leaves it alone).
@@ -1152,49 +1161,70 @@ uint cache_level(vec3 x) {
 	return uint(clamp(floor(log2(max(dist, 1.0) / 8.0)) + 1.0, 0.0, 5.0));
 }
 
-// The slot of the cell holding x (facing n), claiming an empty one when asked; -1 when the table is full there.
+uint cache_facing(vec3 n) {
+	vec3 a = abs(n);
+	return a.x > a.y && a.x > a.z ? (n.x > 0.0 ? 0u : 1u) : (a.y > a.z ? (n.y > 0.0 ? 2u : 3u) : (n.z > 0.0 ? 4u : 5u));
+}
+
+// A cell's lookup entry and key.
+void cache_hash(ivec3 cell, uint facing, uint level, out uint r_entry, out uint r_key) {
+	uint h = hash_u(uint(cell.x) + hash_u(uint(cell.y) + hash_u(uint(cell.z) + hash_u(facing * 8u + level))));
+	r_entry = CACHE_LOOKUP + (h & CACHE_LOOKUP_MASK);
+	r_key = hash_u(h ^ 0x9e3779b9u) | 1u;
+}
+
+// The fingerprint an entry holds for key: 1 to 0x7ffe, never an empty or busy entry's.
+uint cache_print(uint key) {
+	return (key >> 17u) % 0x7ffeu + 1u;
+}
+
+// A free slot for a new cell, a freed one first; -1 when every slot holds one. Only the cache pass frees them.
+int cache_alloc() {
+	uint top = atomicAdd(cache_keys.k[CACHE_TOP], 0xffffffffu);
+	if (int(top) > 0) {
+		return int(cache_keys.k[CACHE_STACK + top - 1u]);
+	}
+	atomicAdd(cache_keys.k[CACHE_TOP], 1u);
+	if (cache_keys.k[CACHE_FRESH] >= CACHE_N) {
+		return -1;
+	}
+	uint fresh = atomicAdd(cache_keys.k[CACHE_FRESH], 1u);
+	return fresh < CACHE_N ? int(fresh) : -1;
+}
+
+// Frees slot's cell (the cache pass): its entry empties, the slot goes on the stack.
+void cache_free(uint slot) {
+	uint key = cache_keys.k[slot];
+	cache_keys.k[slot] = 0u;
+	atomicCompSwap(cache_keys.k[cache_keys.k[CACHE_ENTRY + slot]], (cache_print(key) << 17u) | slot, 0u);
+	cache_keys.k[CACHE_STACK + atomicAdd(cache_keys.k[CACHE_TOP], 1u)] = slot;
+}
+
+// The slot of the cell holding x (facing n), claiming one when asked; -1 when there's none (another cell holds its
+// entry, every slot is used).
 int cache_slot(vec3 x, vec3 n, bool claim, out bool claimed) {
 	claimed = false;
 	uint level = cache_level(x);
-	ivec3 cell = ivec3(floor(x / (0.25 * float(1u << level))));
-	vec3 a = abs(n);
-	uint facing = a.x > a.y && a.x > a.z ? (n.x > 0.0 ? 0u : 1u) : (a.y > a.z ? (n.y > 0.0 ? 2u : 3u) : (n.z > 0.0 ? 4u : 5u));
-	uint h = hash_u(uint(cell.x) + hash_u(uint(cell.y) + hash_u(uint(cell.z) + hash_u(facing * 8u + level))));
-	uint key = hash_u(h ^ 0x9e3779b9u) | 1u;
-	int freed = -1; // the first freed slot passed, reused when claiming
-	for (uint i = 0u; i < 8u; i++) {
-		uint slot = (h + i) & f.cache.y;
-		uint was = cache_keys.k[slot];
-		if (was == key) {
-			return int(slot);
-		}
-		if (was == CACHE_FREED) {
-			freed = freed < 0 ? int(slot) : freed;
-			continue;
-		}
-		if (was == 0u) {
-			if (!claim) {
-				return -1;
-			}
-			if (freed >= 0 && atomicCompSwap(cache_keys.k[freed], CACHE_FREED, key) == CACHE_FREED) {
-				claimed = true;
-				return freed;
-			}
-			was = atomicCompSwap(cache_keys.k[slot], 0u, key);
-			if (was == 0u) {
-				claimed = true;
-				return int(slot);
-			}
-			if (was == key) {
-				return int(slot);
-			}
-		}
+	uint e, key;
+	cache_hash(ivec3(floor(x / (0.25 * float(1u << level)))), cache_facing(n), level, e, key);
+	uint was = cache_keys.k[e];
+	uint print = cache_print(key);
+	if (was >> 17u == print) {
+		return int(was & (CACHE_N - 1u));
 	}
-	if (claim && freed >= 0 && atomicCompSwap(cache_keys.k[freed], CACHE_FREED, key) == CACHE_FREED) {
-		claimed = true;
-		return freed;
+	if (!claim || was != 0u || atomicCompSwap(cache_keys.k[e], 0u, CACHE_BUSY) != 0u) {
+		return -1;
 	}
-	return -1;
+	int slot = cache_alloc();
+	if (slot < 0) {
+		atomicExchange(cache_keys.k[e], 0u);
+		return -1;
+	}
+	cache_keys.k[slot] = key;
+	cache_keys.k[CACHE_ENTRY + uint(slot)] = e;
+	atomicExchange(cache_keys.k[e], (print << 17u) | uint(slot));
+	claimed = true;
+	return slot;
 }
 
 // The light arriving at x (facing n), the light leaving it, or the bounce alone (what), blended from the eight refined cells
@@ -1209,32 +1239,22 @@ vec3 smooth_cache(vec3 x, vec3 n, int what) {
 	vec3 c = x / (0.25 * float(1u << level)) - 0.5;
 	ivec3 base = ivec3(floor(c));
 	vec3 t = c - vec3(base);
-	vec3 a = abs(n);
-	uint facing = a.x > a.y && a.x > a.z ? (n.x > 0.0 ? 0u : 1u) : (a.y > a.z ? (n.y > 0.0 ? 2u : 3u) : (n.z > 0.0 ? 4u : 5u));
+	uint facing = cache_facing(n);
 	vec4 sum = vec4(0.0);
 	for (int i = 0; i < 8; i++) {
 		ivec3 o = ivec3(i & 1, (i >> 1) & 1, i >> 2);
-		ivec3 cell = base + o;
-		uint h = hash_u(uint(cell.x) + hash_u(uint(cell.y) + hash_u(uint(cell.z) + hash_u(facing * 8u + level))));
-		uint key = hash_u(h ^ 0x9e3779b9u) | 1u;
-		for (uint j = 0u; j < 8u; j++) {
-			uint slot = (h + j) & f.cache.y;
-			uint was = cache_keys.k[slot];
-			if (was == key) {
-				if (cells.c[slot].normal.w > 0.5) {
-					if (reading_for_pixels) {
-						cells.c[slot].pos.w = uintBitsToFloat(f.cache.x);
-					}
-					vec3 w3 = mix(1.0 - t, t, vec3(o));
-					float w = w3.x * w3.y * w3.z;
-					vec3 c = what == CACHE_LEAVING ? cells.c[slot].outgoing.rgb : cells.c[slot].incoming.rgb + (what == CACHE_ARRIVING ? cells.c[slot].sources.rgb : vec3(0.0));
-					sum += vec4(c * w, w);
-				}
-				break;
+		uint e, key;
+		cache_hash(base + o, facing, level, e, key);
+		uint was = cache_keys.k[e];
+		uint slot = was & (CACHE_N - 1u);
+		if (was >> 17u == cache_print(key) && cells.c[slot].normal.w > 0.5) {
+			if (reading_for_pixels) {
+				cells.c[slot].pos.w = uintBitsToFloat(f.cache.x);
 			}
-			if (was == 0u) {
-				break;
-			}
+			vec3 w3 = mix(1.0 - t, t, vec3(o));
+			float w = w3.x * w3.y * w3.z;
+			vec3 c = what == CACHE_LEAVING ? cells.c[slot].outgoing.rgb : cells.c[slot].incoming.rgb + (what == CACHE_ARRIVING ? cells.c[slot].sources.rgb : vec3(0.0));
+			sum += vec4(c * w, w);
 		}
 	}
 	return sum.w > 1e-4 ? sum.rgb / sum.w : vec3(0.0);
@@ -2353,7 +2373,7 @@ void main() {
 	}
 	Cell cell = cells.c[slot];
 	if (f.cache.x - floatBitsToUint(cell.pos.w) > 600u) {
-		cache_keys.k[slot] = CACHE_FREED;
+		cache_free(slot);
 		return;
 	}
 	vec3 n = normalize(cell.normal.xyz);
@@ -2366,7 +2386,7 @@ void main() {
 		vec3 ay = f.emit_y[i].xyz;
 		vec3 az = f.emit_z[i].xyz;
 		if (abs(dot(d, ax)) < dot(ax, ax) && abs(dot(d, ay)) < dot(ay, ay) && abs(dot(d, az)) < dot(az, az)) {
-			cache_keys.k[slot] = CACHE_FREED;
+			cache_free(slot);
 			return;
 		}
 	}
@@ -4196,7 +4216,7 @@ bool PhysXGIEffect::_ensure(RenderingDevice *p_rd) {
 	data_buffer = p_rd->uniform_buffer_create(sizeof(FrameData));
 	{
 		Vector<uint8_t> zeros;
-		zeros.resize(CACHE_SLOTS * sizeof(uint32_t));
+		zeros.resize(CACHE_KEYS_SIZE * sizeof(uint32_t));
 		zeros.fill(0);
 		cache_keys = p_rd->storage_buffer_create(zeros.size(), zeros);
 		cache_cells = p_rd->storage_buffer_create(CACHE_SLOTS * 7 * 4 * sizeof(float));
@@ -4385,7 +4405,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	if (history_serial != s.history_serial) {
 		history_serial = s.history_serial;
 		if (s.cache_reset && cache_keys.is_valid()) {
-			rd->buffer_clear(cache_keys, 0, CACHE_SLOTS * sizeof(uint32_t));
+			rd->buffer_clear(cache_keys, 0, CACHE_KEYS_SIZE * sizeof(uint32_t));
 		}
 	}
 	// No last frame yet (the first, or the first since the buffers were remade at a new size): Godot's image is a new
