@@ -2309,9 +2309,24 @@ void main() {
 		if (on_screen(pp)) {
 			// As in the diffuse history: the texel's own center, moved by its point's motion.
 			vec2 uv = (vec2(px) + 0.5 + (pp - vec2(fp) - 0.5) * vec2(pc.size.xy) / vec2(f.sizes.xy)) / vec2(pc.size.xy);
-			float was = texture(prev_depth_tex, uv).r;
-			vec4 was_light = texture(prev_accum, uv);
-			if (abs(was - expected) < 0.05 * expected && !any(isnan(was_light))) {
+			// Only those of the four texels around uv that held this surface: blended blindly, what's behind an edge gets
+			// onto it while the camera moves.
+			vec2 at = uv * vec2(pc.size.xy) - 0.5;
+			ivec2 first = ivec2(floor(at));
+			vec2 ft = at - vec2(first);
+			vec4 was_light = vec4(0.0);
+			float taken = 0.0;
+			for (int k = 0; k < 4; k++) {
+				ivec2 q = first + ivec2(k & 1, k >> 1);
+				if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, pc.size.xy)) || abs(texelFetch(prev_depth_tex, q, 0).r - expected) >= 0.05 * expected) {
+					continue;
+				}
+				float w = ((k & 1) != 0 ? ft.x : 1.0 - ft.x) * ((k >> 1) != 0 ? ft.y : 1.0 - ft.y);
+				was_light += texelFetch(prev_accum, q, 0) * w;
+				taken += w;
+			}
+			was_light /= max(taken, 1e-6);
+			if (taken > 0.01 && !any(isnan(was_light))) {
 				// The history is reprojected by the surface, but a reflection moves across it as the camera moves: it's
 				// clamped to what this frame's rays around the texel found, as TAA does, tightly on a mirror (its rays
 				// barely vary), looser on rougher surfaces, whose rays are noisy.
