@@ -2434,11 +2434,11 @@ void main() {
 	float window = f.reflect.w < 60.0 || near_mover ? 4.0 : 1e9;
 	float samples = min((light_restart() ? 0.0 : cell.normal.w) + 1.0, min(window, float(max(f.movers.y, 1))));
 	vec3 incoming = mix(cell.incoming.rgb, arriving, 1.0 / samples);
-	if (any(isnan(incoming))) {
+	if (any(isnan(incoming)) || any(isinf(incoming))) {
 		incoming = vec3(0.0);
 	}
 	vec3 sources = mix(cell.sources.rgb, sources_now, 1.0 / samples);
-	if (any(isnan(sources))) {
+	if (any(isnan(sources)) || any(isinf(sources))) {
 		sources = vec3(0.0);
 	}
 	cells.c[slot].sources = vec4(sources, 0.0);
@@ -4220,6 +4220,8 @@ bool PhysXGIEffect::_ensure(RenderingDevice *p_rd) {
 		zeros.fill(0);
 		cache_keys = p_rd->storage_buffer_create(zeros.size(), zeros);
 		cache_cells = p_rd->storage_buffer_create(CACHE_SLOTS * 7 * 4 * sizeof(float));
+		// Vulkan hands memory back as it was: a ray reading a just-claimed cell must not take old contents for light.
+		p_rd->buffer_clear(cache_cells, 0, CACHE_SLOTS * 7 * 4 * sizeof(float));
 		Vector<uint8_t> list;
 		list.resize(4 * sizeof(uint32_t) + BRIGHT_MAX * 12 * sizeof(float));
 		list.fill(0);
@@ -4406,6 +4408,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		history_serial = s.history_serial;
 		if (s.cache_reset && cache_keys.is_valid()) {
 			rd->buffer_clear(cache_keys, 0, CACHE_KEYS_SIZE * sizeof(uint32_t));
+			rd->buffer_clear(cache_cells, 0, CACHE_SLOTS * 7 * 4 * sizeof(float));
 		}
 	}
 	// No last frame yet (the first, or the first since the buffers were remade at a new size): Godot's image is a new
