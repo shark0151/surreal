@@ -2390,8 +2390,13 @@ void main() {
 	vec3 sources_now = vec3(0.0);
 	if (hit >= 0) {
 		arriving = world_light(origin + dir * far, wn, hit, depth_tex, color_tex, false, false, false);
-	} else if (escapes(origin, dir, f.ambient.w)) {
-		sources_now = background_light(dir);
+	} else {
+		// Past the GI's reach the sky's only an any-hit test away: a shallow ray in a wide world (a door's light) leaves
+		// the scene's box far out.
+		float exit = scene_exit(origin, dir);
+		if (exit <= f.ambient.w || !blocked(origin + dir * f.ambient.w, dir, exit - f.ambient.w)) {
+			sources_now = background_light(dir);
+		}
 	}
 	if (emissives > 0) {
 		uint h = hash_u(slot ^ 0x27d4eb2du);
