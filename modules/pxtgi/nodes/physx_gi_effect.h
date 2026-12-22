@@ -84,6 +84,7 @@ public:
 	int trace_shift = 0;
 	int current = 0;
 	bool have_history = false;
+	bool have_reflect_history = false; // false while reflection_mode is 0: its passes don't run
 	uint32_t history_serial = 0; // PXTGI3D::reset_history's count when this view last dropped its history
 	Transform3D prev_cam_transform;
 	Projection prev_projection;
