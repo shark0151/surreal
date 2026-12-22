@@ -2602,9 +2602,26 @@ void main() {
 	float rough = clamp(decode_roughness(nr.w), 0.0, 1.0);
 	// Only surfaces smooth enough to have taken reflection rays gather them.
 	if (int(f.reflect.x) != 0 && rough <= f.reflect.y) {
-		vec2 rc = (vec2(fp) + 0.5) * vec2(pc.out_size.zw) / vec2(f.sizes.xy) - 0.5;
+		// This pixel in reflection texels: texel t was traced at frame pixel frame_pixel(t).
+		vec2 rc = vec2(fp) * vec2(pc.out_size.zw) / vec2(f.sizes.xy) - 0.5;
 		ivec2 rb = ivec2(floor(rc));
-		float spread = 0.35 + 4.0 * sqrt(rough);
+		// A mirror whose normal turns fast (curved chrome, a normal map) can't be shown by one ray per 2 x 2 pixels: each
+		// block shows its own reflection. Where the nearest texels on this surface (near its tangent plane, so not an
+		// object in front) face far from this pixel, they're blended softly instead.
+		float nearest_dot = 1.0;
+		for (int y = 0; y <= 1; y++) {
+			for (int x = 0; x <= 1; x++) {
+				ivec2 tp = frame_pixel(clamp(rb + ivec2(x, y), ivec2(0), pc.out_size.zw - 1), pc.out_size.zw);
+				float t_depth = texelFetch(depth_tex, tp, 0).r;
+				if (t_depth <= 0.0 || abs(dot(view_from_pixel(vec2(tp), t_depth, f.proj_info, f.clip.x, f.clip.y) - p, n)) > 0.02 * d + 0.02) {
+					continue;
+				}
+				nearest_dot = min(nearest_dot, dot(normalize(texelFetch(normal_tex, tp, 0).xyz * 2.0 - 1.0), n));
+			}
+		}
+		float curved = (1.0 - smoothstep(0.08, 0.2, rough)) * smoothstep(0.995, 0.96, nearest_dot);
+		float spread = mix(0.35 + 4.0 * sqrt(rough), 1.0, curved);
+		float facing_power = mix(32.0, 4.0, curved);
 		vec4 rsum = vec4(0.0);
 		float rweights = 0.0;
 		for (int y = -1; y <= 2; y++) {
@@ -2614,9 +2631,15 @@ void main() {
 				if (tz <= 0.0) {
 					continue;
 				}
-				vec3 tn = normalize(texelFetch(normal_tex, frame_pixel(t, pc.out_size.zw), 0).xyz * 2.0 - 1.0);
+				vec4 tnr = texelFetch(normal_tex, frame_pixel(t, pc.out_size.zw), 0);
+				// Past the cutoff a texel traced nothing: taken as a miss, it lets the sky through in specks where a
+				// roughness texture crosses the cutoff.
+				if (decode_roughness(tnr.w) > f.reflect.y) {
+					continue;
+				}
+				vec3 tn = normalize(tnr.xyz * 2.0 - 1.0);
 				vec2 o = vec2(t) - rc;
-				float w = exp(-dot(o, o) / (2.0 * spread * spread)) * exp(-abs(tz - d) / (0.03 * d + 0.01)) * pow(max(dot(tn, n), 0.0), 32.0);
+				float w = exp(-dot(o, o) / (2.0 * spread * spread)) * exp(-abs(tz - d) / (0.03 * d + 0.01)) * pow(max(dot(tn, n), 0.0), facing_power);
 				// Weighted down by brightness too: a lone bright texel among dim ones is a glint, not the surface.
 				vec4 rt = texelFetch(reflect_tex, t, 0);
 				w /= 1.0 + dot(rt.rgb, vec3(0.2126, 0.7152, 0.0722));
@@ -2672,7 +2695,8 @@ void main() {
 		return;
 	}
 
-	vec2 tc = (vec2(fp) + 0.5) * vec2(f.sizes.zw) / vec2(f.sizes.xy) - 0.5;
+	// This pixel in trace texels, as above.
+	vec2 tc = vec2(fp) * vec2(f.sizes.zw) / vec2(f.sizes.xy) - 0.5;
 	ivec2 base = ivec2(floor(tc));
 	vec4 sum = vec4(0.0);
 	float weights = 0.0;
