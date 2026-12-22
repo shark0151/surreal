@@ -68,6 +68,15 @@
 #define RB_SCOPE_TRACED_SHADOWS SNAME("rb_traced_shadows")
 #define RB_TRACED_SHADOW_MASK SNAME("mask")
 
+// The front layer: the nearest lit see-through surface per pixel, for a compositor effect to light. The effect asks for
+// it by making REFLECTION (RGBA16F, alpha: how much applies); the depth pre-pass then draws DEPTH (0: none, not tested
+// against the opaque depth) and NORMAL_ROUGHNESS, and the transparent pass reads REFLECTION where its depth is DEPTH's.
+// Nothing is drawn or read on a frame without such a surface (front_layer_surfaces 0).
+#define RB_SCOPE_FRONT_LAYER SNAME("rb_front_layer")
+#define RB_FRONT_DEPTH SNAME("depth")
+#define RB_FRONT_NORMAL_ROUGHNESS SNAME("normal_roughness")
+#define RB_FRONT_REFLECTION SNAME("reflection")
+
 class RenderSceneBuffersRD : public RenderSceneBuffers {
 	GDCLASS(RenderSceneBuffersRD, RenderSceneBuffers);
 
@@ -190,6 +199,9 @@ protected:
 	static void _bind_methods();
 
 public:
+	uint32_t front_layer_surfaces = 0; // what the front layer drew this frame (see RB_SCOPE_FRONT_LAYER)
+	Rect2i front_layer_rect; // the internal size's pixels they may cover (their bounds on screen)
+
 	RenderSceneBuffersRD();
 	virtual ~RenderSceneBuffersRD();
 

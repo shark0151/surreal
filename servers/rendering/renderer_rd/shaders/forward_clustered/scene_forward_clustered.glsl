@@ -1945,6 +1945,24 @@ void fragment_shader(in SceneData scene_data) {
 	}
 #else
 
+	// The front layer's reflection, on the surface it holds: over the sky's rather than SDFGI's, as the opaque surfaces'
+	// is (what its rays find nothing along shows the sky).
+	bool front_layer = false;
+	vec4 front_reflection = vec4(0.0);
+	vec3 sky_specular_light = indirect_specular_light;
+#ifndef USE_MULTIVIEW
+	if (sc_use_forward_gi()) {
+		float front_z = texelFetch(sampler2D(front_depth_buffer, SAMPLER_NEAREST_CLAMP), ivec2(gl_FragCoord.xy), 0).r;
+		if (front_z > 0.0) {
+			vec4 front_view = inv_projection_matrix * vec4(0.0, 0.0, front_z, 1.0);
+			if (abs(front_view.z / front_view.w - vertex.z) < 0.01 - 0.002 * vertex.z) {
+				front_layer = true;
+				front_reflection = textureLod(sampler2D(front_reflection_buffer, SAMPLER_LINEAR_CLAMP), screen_uv, 0.0);
+			}
+		}
+	}
+#endif
+
 	if (sc_use_forward_gi() && bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_SDFGI)) { //has lightmap capture
 
 		//make vertex orientation the world one, but still align to camera
@@ -2050,6 +2068,10 @@ void fragment_shader(in SceneData scene_data) {
 
 		indirect_specular_light = spec_accum.rgb;
 		ambient_light = amb_accum.rgb;
+	}
+
+	if (front_layer) {
+		indirect_specular_light = mix(sky_specular_light, front_reflection.rgb, front_reflection.a);
 	}
 
 	if (!sc_use_forward_gi() && bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_GI_BUFFERS)) { //use GI buffers

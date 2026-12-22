@@ -60,6 +60,11 @@ public:
 	RID reflect_accum[2]; // half size: accumulated, ping-ponged
 	RID reflect_depth[2];
 	RID reflect_filtered[2]; // half size: the accumulated reflections after each filter pass (for the resolve only)
+	// The same for the front layer (RB_SCOPE_FRONT_LAYER): the nearest lit see-through surface.
+	RID front_reflect_trace;
+	RID front_reflect_accum[2];
+	RID front_reflect_depth[2];
+	RID front_reflect_filtered[2];
 	RID unlit[2]; // frame size: which pixels showed an unlit material (1), written by the resolve; ping-ponged
 	RID reference_sum; // the GI buffer's size: PXTGI3D path_traced_reference's paths summed (light, first rays that hit)
 	// Frames rendered (whose turn it is to be traced), and each pixel's frames since its light (in accum) was traced;
@@ -86,6 +91,8 @@ public:
 	int current = 0;
 	bool have_history = false;
 	bool have_reflect_history = false; // false while reflection_mode is 0: its passes don't run
+	bool have_front_history = false;
+	Rect2i front_region; // the reflection texels the front layer's passes covered last
 	uint32_t history_serial = 0; // PXTGI3D::reset_history's count when this view last dropped its history
 	Transform3D prev_cam_transform;
 	Projection prev_projection;

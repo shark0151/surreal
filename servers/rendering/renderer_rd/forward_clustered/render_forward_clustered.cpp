@@ -324,6 +324,13 @@ void RenderForwardClustered::update() {
 
 /// RENDERING ///
 
+// The front layer (RB_SCOPE_FRONT_LAYER) takes the lit see-through surfaces that blend over what's behind them and
+// write depth.
+bool RenderForwardClustered::_front_layer_takes(const GeometryInstanceSurfaceDataCache *p_surface) {
+	const SceneShaderForwardClustered::ShaderData *s = p_surface->shader;
+	return (p_surface->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA) && !s->unshaded && s->depth_draw != SceneShaderForwardClustered::ShaderData::DEPTH_DRAW_DISABLED && s->depth_test != SceneShaderForwardClustered::ShaderData::DEPTH_TEST_DISABLED && (s->blend_mode == SceneShaderForwardClustered::ShaderData::BLEND_MODE_MIX || s->blend_mode == SceneShaderForwardClustered::ShaderData::BLEND_MODE_PREMULTIPLIED_ALPHA) && !(p_surface->owner->base_flags & INSTANCE_DATA_FLAG_PARTICLES) && p_surface->owner->instance_count > 0;
+}
+
 template <RenderForwardClustered::PassMode p_pass_mode, uint32_t p_color_pass_flags>
 void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p_draw_list, RenderingDevice::FramebufferFormatID p_framebuffer_Format, RenderListParameters *p_params, uint32_t p_from_element, uint32_t p_to_element) {
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
@@ -372,6 +379,10 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 		}
 
 		if (surf->owner->instance_count == 0) {
+			continue;
+		}
+
+		if (p_params->front_layer && !_front_layer_takes(surf)) {
 			continue;
 		}
 
@@ -2279,6 +2290,61 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		}
 	}
 
+	if (rb.is_valid()) {
+		rb->front_layer_surfaces = 0;
+	}
+	if (rb_data.is_valid() && !use_msaa && !is_multiview && rb->has_texture(RB_SCOPE_FRONT_LAYER, RB_FRONT_REFLECTION)) {
+		// Their bounds on screen, so the effect lights only there: the whole frame once one reaches behind the camera.
+		const Projection view_projection = p_render_data->scene_data->cam_projection * Projection(p_render_data->scene_data->cam_transform.affine_inverse());
+		const Size2 size = rb->get_internal_size();
+		Rect2 bounds;
+		bool whole = false;
+		const GeometryInstanceForwardClustered *last = nullptr;
+		for (const GeometryInstanceSurfaceDataCache *surf : render_list[RENDER_LIST_ALPHA].elements) {
+			if (!_front_layer_takes(surf)) {
+				continue;
+			}
+			rb->front_layer_surfaces++;
+			if (whole || surf->owner == last) {
+				continue;
+			}
+			last = surf->owner;
+			for (int i = 0; i < 8; i++) {
+				const Vector3 corner = surf->owner->transformed_aabb.get_endpoint(i);
+				const Vector4 clip = view_projection.xform(Vector4(corner.x, corner.y, corner.z, 1.0));
+				if (clip.w <= 1e-4) {
+					whole = true;
+					break;
+				}
+				const Vector2 pixel((clip.x / clip.w * 0.5 + 0.5) * size.x, (-clip.y / clip.w * 0.5 + 0.5) * size.y);
+				if (rb->front_layer_surfaces == 1 && i == 0) {
+					bounds = Rect2(pixel, Size2());
+				} else {
+					bounds.expand_to(pixel);
+				}
+			}
+		}
+		const Rect2i frame(Point2i(), rb->get_internal_size());
+		rb->front_layer_rect = whole ? frame : Rect2i(bounds.position.floor(), (bounds.size + Size2(1, 1)).ceil()).grow(16).intersection(frame);
+		if (!rb->front_layer_rect.has_area()) {
+			rb->front_layer_surfaces = 0;
+		}
+	}
+	if (rb_data.is_valid() && rb->front_layer_surfaces > 0) {
+		RENDER_TIMESTAMP("Render Front Layer");
+		RD::get_singleton()->draw_command_begin_label("Render Front Layer");
+		if (!rb->has_texture(RB_SCOPE_FRONT_LAYER, RB_FRONT_DEPTH)) {
+			rb->create_texture_from_format(RB_SCOPE_FRONT_LAYER, RB_FRONT_DEPTH, RD::get_singleton()->texture_get_format(rb->get_depth_texture()));
+			rb->create_texture(RB_SCOPE_FRONT_LAYER, RB_FRONT_NORMAL_ROUGHNESS, rb_data->get_normal_roughness_format(), rb_data->get_normal_roughness_usage_bits(false, false, rb->get_can_be_storage()));
+		}
+		RID front_fb = FramebufferCacheRD::get_singleton()->get_cache(rb->get_texture(RB_SCOPE_FRONT_LAYER, RB_FRONT_NORMAL_ROUGHNESS), rb->get_texture(RB_SCOPE_FRONT_LAYER, RB_FRONT_DEPTH));
+		RID rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, nullptr, false, RID(), samplers, depth_prepass_uniform_buffer_index);
+		RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, PASS_MODE_DEPTH_NORMAL_ROUGHNESS, 0, true, p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, 1, 0, base_specialization, true);
+		render_list_params.front_layer = true;
+		_render_list_with_draw_list(&render_list_params, front_fb, RD::DRAW_CLEAR_ALL, { Color(0, 0, 0, 0) }, 0.0f, 0u, p_render_data->render_region);
+		RD::get_singleton()->draw_command_end_label();
+	}
+
 	{
 		if (ce_pre_opaque_resolved_color) {
 			// We haven't rendered color data yet so...
@@ -2543,7 +2609,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	uint32_t transparent_pass_uniform_buffer_index = _setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, false);
 
-	rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, transparent_pass_uniform_buffer_index, true);
+	rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, transparent_pass_uniform_buffer_index, true, true);
 
 	{
 		uint32_t transparent_color_pass_flags = (color_pass_flags | uint32_t(COLOR_PASS_FLAG_TRANSPARENT)) & ~uint32_t(COLOR_PASS_FLAG_SEPARATE_SPECULAR);
@@ -3516,7 +3582,7 @@ void RenderForwardClustered::_update_render_base_uniform_set() {
 	}
 }
 
-RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index, bool p_use_directional_shadow_atlas) {
+RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index, bool p_use_directional_shadow_atlas, bool p_use_front_layer) {
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
 
@@ -3924,6 +3990,21 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 			mask = rb->get_texture(RB_SCOPE_TRACED_SHADOWS, RB_TRACED_SHADOW_MASK);
 		}
 		u.append_id(mask.is_valid() ? mask : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_WHITE));
+		uniforms.push_back(u);
+	}
+	{
+		// The front layer's depth and reflection (see RB_SCOPE_FRONT_LAYER), for the transparent pass only: the front
+		// layer's own pass draws into the depth.
+		const bool front = p_use_front_layer && rb_data.is_valid() && !is_multiview && rb->front_layer_surfaces > 0;
+		RD::Uniform u;
+		u.binding = 40;
+		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+		u.append_id(front ? rb->get_texture(RB_SCOPE_FRONT_LAYER, RB_FRONT_DEPTH) : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
+		uniforms.push_back(u);
+		u = RD::Uniform();
+		u.binding = 41;
+		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+		u.append_id(front ? rb->get_texture(RB_SCOPE_FRONT_LAYER, RB_FRONT_REFLECTION) : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
 		uniforms.push_back(u);
 	}
 #ifdef MODULE_TEXTURE_STREAMING_ENABLED

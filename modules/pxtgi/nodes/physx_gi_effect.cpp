@@ -2112,7 +2112,7 @@ void main() {
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 @COMMON@
 layout(push_constant, std430) uniform Params {
-	ivec4 size;
+	ivec4 size; // xy: the reflection texture's, zw: the first texel this dispatch covers
 }
 pc;
 layout(set = 0, binding = 0) uniform sampler2D depth_tex;
@@ -2120,6 +2120,9 @@ layout(set = 0, binding = 1) uniform sampler2D normal_tex;
 layout(set = 0, binding = 2) uniform sampler2D color_tex;
 layout(rgba16f, set = 0, binding = 3) uniform restrict writeonly image2D dst;
 layout(set = 0, binding = 12) uniform sampler2DArray probe_atlas;
+// The surfaces the rays leave from: the opaque ones (depth_tex, normal_tex) or the front layer's.
+layout(set = 0, binding = 13) uniform sampler2D surface_depth_tex;
+layout(set = 0, binding = 14) uniform sampler2D surface_normal_tex;
 
 #define PROBE_SOURCES
 bool probe_source(vec3 x, vec3 n, int hit, out vec3 seen);
@@ -2170,13 +2173,13 @@ bool probe_source(vec3 x, vec3 n, int hit, out vec3 seen) {
 }
 
 void main() {
-	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 px = ivec2(gl_GlobalInvocationID.xy) + pc.size.zw;
 	if (any(greaterThanEqual(px, pc.size.xy))) {
 		return;
 	}
 	ivec2 fp = frame_pixel(px, pc.size.xy);
-	float depth = texelFetch(depth_tex, fp, 0).r;
-	vec4 nr = texelFetch(normal_tex, fp, 0);
+	float depth = texelFetch(surface_depth_tex, fp, 0).r;
+	vec4 nr = texelFetch(surface_normal_tex, fp, 0);
 	float rough = decode_roughness(nr.w);
 	if (depth <= 0.0 || int(f.reflect.x) == 0 || rough > f.reflect.y) {
 		imageStore(dst, px, vec4(0.0));
@@ -2283,6 +2286,8 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 @COMMON@
 layout(push_constant, std430) uniform Params {
 	ivec4 size; // xy: the reflection texture, z: there is history, w: velocity_tex is valid
+	ivec4 region; // xy: the first texel this dispatch covers
+	ivec4 prev_region; // the texels last frame's covered (xy to zw): the history holds nothing else
 }
 pc;
 layout(set = 0, binding = 0) uniform sampler2D trace_tex;
@@ -2295,14 +2300,14 @@ layout(r32f, set = 0, binding = 6) uniform restrict writeonly image2D accum_dept
 layout(set = 0, binding = 14) uniform sampler2D velocity_tex;
 
 void main() {
-	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 px = ivec2(gl_GlobalInvocationID.xy) + pc.region.xy;
 	if (any(greaterThanEqual(px, pc.size.xy))) {
 		return;
 	}
 	ivec2 fp = frame_pixel(px, pc.size.xy);
 	float depth = texelFetch(depth_tex, fp, 0).r;
+	// No surface: only the depth, which every read of the light checks first.
 	if (depth <= 0.0) {
-		imageStore(accum, px, vec4(0.0));
 		imageStore(accum_depth, px, vec4(0.0));
 		return;
 	}
@@ -2328,7 +2333,7 @@ void main() {
 			float taken = 0.0;
 			for (int k = 0; k < 4; k++) {
 				ivec2 q = first + ivec2(k & 1, k >> 1);
-				if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, pc.size.xy)) || abs(texelFetch(prev_depth_tex, q, 0).r - expected) >= 0.05 * expected) {
+				if (any(lessThan(q, pc.prev_region.xy)) || any(greaterThanEqual(q, pc.prev_region.zw)) || abs(texelFetch(prev_depth_tex, q, 0).r - expected) >= 0.05 * expected) {
 					continue;
 				}
 				float w = ((k & 1) != 0 ? ft.x : 1.0 - ft.x) * ((k >> 1) != 0 ? ft.y : 1.0 - ft.y);
@@ -2532,6 +2537,8 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 @COMMON@
 layout(push_constant, std430) uniform Params {
 	ivec4 out_size;
+	ivec4 mode; // x: 1 for the front layer (RB_SCOPE_FRONT_LAYER): its reflection only, into reflection_buffer; yz: the
+	            // first pixel this dispatch covers
 }
 pc;
 layout(set = 0, binding = 0) uniform sampler2D accum_tex;
@@ -2595,23 +2602,29 @@ vec3 probe_reflection(vec3 w, vec3 r, float rough, out float r_weight) {
 }
 
 void main() {
-	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 px = ivec2(gl_GlobalInvocationID.xy) + pc.mode.yz;
 	if (any(greaterThanEqual(px, pc.out_size.xy))) {
 		return;
 	}
 	ivec2 fp = frame_pixel(px, pc.out_size.xy);
 	float depth = texelFetch(depth_tex, fp, 0).r;
 	float nw = texelFetch(normal_tex, fp, 0).w;
+	bool front = pc.mode.x == 1;
+	// The front layer's: read only where it has a surface.
 	if (depth <= 0.0) {
-		imageStore(unlit_out, fp, vec4(0.0));
-		imageStore(ambient_buffer, px, vec4(0.0));
-		imageStore(reflection_buffer, px, vec4(0.0));
+		if (!front) {
+			imageStore(unlit_out, fp, vec4(0.0));
+			imageStore(ambient_buffer, px, vec4(0.0));
+			imageStore(reflection_buffer, px, vec4(0.0));
+		}
 		return;
 	}
 	vec3 p = view_from_pixel(vec2(fp), depth, f.proj_info, f.clip.x, f.clip.y);
-	// An emissive's pixels: half (only a read landing on one is refused).
-	bool glow_pixel = emissive_at((f.view_to_world * vec4(p, 1.0)).xyz) >= 0;
-	imageStore(unlit_out, fp, vec4(unlit_pixel(nw) || decode_roughness(nw) < 0.35 ? 1.0 : (glow_pixel ? 0.5 : 0.0)));
+	if (!front) {
+		// An emissive's pixels: half (only a read landing on one is refused).
+		bool glow_pixel = emissive_at((f.view_to_world * vec4(p, 1.0)).xyz) >= 0;
+		imageStore(unlit_out, fp, vec4(unlit_pixel(nw) || decode_roughness(nw) < 0.35 ? 1.0 : (glow_pixel ? 0.5 : 0.0)));
+	}
 	vec4 nr = texelFetch(normal_tex, fp, 0);
 	vec3 n = normalize(nr.xyz * 2.0 - 1.0);
 	float d = -p.z;
@@ -2697,6 +2710,9 @@ void main() {
 		}
 	}
 	imageStore(reflection_buffer, px, round_hits(reflection));
+	if (front) {
+		return;
+	}
 
 	int debug = int(f.misc.w);
 	if (debug == 7 && f.shadow_lights.x > 0) {
@@ -2810,6 +2826,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 @COMMON@
 layout(push_constant, std430) uniform Params {
 	ivec4 step; // x: the tap spacing, zw: the reflection texture's size
+	ivec4 region; // xy: the first texel this dispatch covers
 }
 pc;
 layout(set = 0, binding = 0) uniform sampler2D light_in;
@@ -2818,7 +2835,7 @@ layout(set = 0, binding = 2) uniform sampler2D normal_tex;
 layout(rgba16f, set = 0, binding = 3) uniform restrict writeonly image2D light_out;
 
 void main() {
-	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 px = ivec2(gl_GlobalInvocationID.xy) + pc.region.xy;
 	ivec2 size = pc.step.zw;
 	if (any(greaterThanEqual(px, size))) {
 		return;
@@ -2830,8 +2847,12 @@ void main() {
 	float rough = clamp(decode_roughness(nr.w), 0.0, 1.0);
 	// The reach in texels a roughness spreads a reflection over: none for a mirror.
 	float reach = 16.0 * rough;
+	// No surface: nothing reads it (every read checks the depth).
+	if (z <= 0.0) {
+		return;
+	}
 	// Nothing to do for a mirror, nor past the roughness cutoff (no traced reflection there).
-	if (z <= 0.0 || reach < 0.3 || rough > f.reflect.y) {
+	if (reach < 0.3 || rough > f.reflect.y) {
 		imageStore(light_out, px, round_hits(c));
 		return;
 	}
@@ -4343,7 +4364,7 @@ void PhysXGIView::free_data() {
 	if (rd == nullptr) {
 		return;
 	}
-	for (RID *r : { &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &filtered[0], &filtered[1], &guide, &fill_reach, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &shadow_raw, &shadow_sums, &shadow_guide, &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1], &pt_older[0], &pt_older[1] }) {
+	for (RID *r : { &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &filtered[0], &filtered[1], &guide, &fill_reach, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &front_reflect_trace, &front_reflect_accum[0], &front_reflect_accum[1], &front_reflect_depth[0], &front_reflect_depth[1], &front_reflect_filtered[0], &front_reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &shadow_raw, &shadow_sums, &shadow_guide, &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1], &pt_older[0], &pt_older[1] }) {
 		if (r->is_valid()) {
 			rd->free_rid(*r);
 			*r = RID();
@@ -4351,6 +4372,7 @@ void PhysXGIView::free_data() {
 	}
 	targets_for = Size2i();
 	have_history = false;
+	have_front_history = false;
 	reference_samples = 0;
 	shadow_layers = 0;
 	shadow_layer_lights.clear();
@@ -4395,15 +4417,19 @@ void PhysXGIView::ensure(RenderingDevice *p_rd, const Size2i &p_frame, int p_tra
 	tf.format = RD::DATA_FORMAT_R32_SFLOAT;
 	for (int i = 0; i < 2; i++) {
 		reflect_depth[i] = p_rd->texture_create(tf, RD::TextureView());
+		front_reflect_depth[i] = p_rd->texture_create(tf, RD::TextureView());
 	}
 	tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
 	reflect_trace = p_rd->texture_create(tf, RD::TextureView());
+	front_reflect_trace = p_rd->texture_create(tf, RD::TextureView());
 	for (int i = 0; i < 2; i++) {
 		reflect_filtered[i] = p_rd->texture_create(tf, RD::TextureView());
+		front_reflect_filtered[i] = p_rd->texture_create(tf, RD::TextureView());
 	}
 	tf.format = RD::DATA_FORMAT_R32G32B32A32_SFLOAT; // a history: full floats, as above
 	for (int i = 0; i < 2; i++) {
 		reflect_accum[i] = p_rd->texture_create(tf, RD::TextureView());
+		front_reflect_accum[i] = p_rd->texture_create(tf, RD::TextureView());
 	}
 	tf.format = RD::DATA_FORMAT_R8_UNORM;
 	tf.width = p_frame.x;
@@ -4413,7 +4439,7 @@ void PhysXGIView::ensure(RenderingDevice *p_rd, const Size2i &p_frame, int p_tra
 	}
 	// A new texture's memory isn't cleared on every driver (Vulkan hands back what was there, D3D12 mostly zeros): start
 	// them all black, so nothing a pass reads before it's been written (a neighbor, the other history) is garbage.
-	for (const RID &r : { accum[0], accum[1], accum_depth[0], accum_depth[1], filtered[0], filtered[1], guide, reflect_trace, reflect_accum[0], reflect_accum[1], reflect_depth[0], reflect_depth[1], reflect_filtered[0], reflect_filtered[1], unlit[0], unlit[1], pt_age[0], pt_age[1], pt_nee[0], pt_nee[1], pt_older[0], pt_older[1] }) {
+	for (const RID &r : { accum[0], accum[1], accum_depth[0], accum_depth[1], filtered[0], filtered[1], guide, reflect_trace, reflect_accum[0], reflect_accum[1], reflect_depth[0], reflect_depth[1], reflect_filtered[0], reflect_filtered[1], front_reflect_trace, front_reflect_accum[0], front_reflect_accum[1], front_reflect_depth[0], front_reflect_depth[1], front_reflect_filtered[0], front_reflect_filtered[1], unlit[0], unlit[1], pt_age[0], pt_age[1], pt_nee[0], pt_nee[1], pt_older[0], pt_older[1] }) {
 		if (r.is_valid()) {
 			p_rd->texture_clear(r, Color(0, 0, 0, 0), 0, 1, 0, 1);
 		}
@@ -4991,15 +5017,14 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	if (s.reflection_mode == 0) {
 		v.have_reflect_history = false;
 	} else {
-		int32_t reflect_params[4] = { v.reflect_size.x, v.reflect_size.y, 0, 0 };
-		_dispatch(rd, PASS_REFLECT, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.reflect_trace), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(12, linear_sampler, probe_atlas) }, v.reflect_size, reflect_params, sizeof(reflect_params));
-		reflect_params[2] = v.have_history && v.have_reflect_history ? 1 : 0;
+		const int32_t reflect_params[4] = { v.reflect_size.x, v.reflect_size.y, 0, 0 };
+		_dispatch(rd, PASS_REFLECT, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.reflect_trace), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(12, linear_sampler, probe_atlas), sampled(13, nearest_sampler, depth), sampled(14, nearest_sampler, normal) }, v.reflect_size, reflect_params, sizeof(reflect_params));
+		const int32_t temporal_params[12] = { v.reflect_size.x, v.reflect_size.y, v.have_history && v.have_reflect_history ? 1 : 0, velocity.is_valid() ? 1 : 0, 0, 0, 0, 0, 0, 0, v.reflect_size.x, v.reflect_size.y };
 		v.have_reflect_history = true;
-		reflect_params[3] = velocity.is_valid() ? 1 : 0;
-		_dispatch(rd, PASS_REFLECT_TEMPORAL, { sampled(0, nearest_sampler, v.reflect_trace), sampled(1, linear_sampler, v.reflect_accum[prev]), sampled(2, nearest_sampler, v.reflect_depth[prev]), sampled(3, nearest_sampler, depth), sampled(4, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.reflect_accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, v.reflect_depth[v.current]), sampled(14, nearest_sampler, velocity.is_valid() ? velocity : depth) }, v.reflect_size, reflect_params, sizeof(reflect_params));
+		_dispatch(rd, PASS_REFLECT_TEMPORAL, { sampled(0, nearest_sampler, v.reflect_trace), sampled(1, linear_sampler, v.reflect_accum[prev]), sampled(2, nearest_sampler, v.reflect_depth[prev]), sampled(3, nearest_sampler, depth), sampled(4, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.reflect_accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, v.reflect_depth[v.current]), sampled(14, nearest_sampler, velocity.is_valid() ? velocity : depth) }, v.reflect_size, temporal_params, sizeof(temporal_params));
 		// Two filter passes, the taps 1 and 2 texels apart, into their own textures (the history stays unfiltered).
 		for (int i = 0; i < 2; i++) {
-			int32_t step[4] = { 1 << i, 0, v.reflect_size.x, v.reflect_size.y };
+			int32_t step[8] = { 1 << i, 0, v.reflect_size.x, v.reflect_size.y, 0, 0, 0, 0 };
 			_dispatch(rd, PASS_REFLECT_FILTER, { sampled(0, nearest_sampler, reflections), sampled(1, nearest_sampler, v.reflect_depth[v.current]), sampled(2, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.reflect_filtered[i]) }, v.reflect_size, step, sizeof(step));
 			reflections = v.reflect_filtered[i];
 		}
@@ -5126,8 +5151,52 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		v.shadow_layer_lights = soft_lights;
 	}
 
-	int32_t out[4] = { out_size.x, out_size.y, v.reflect_size.x, v.reflect_size.y };
+	int32_t out[8] = { out_size.x, out_size.y, v.reflect_size.x, v.reflect_size.y, 0, 0, 0, 0 };
 	_dispatch(rd, PASS_RESOLVE, { sampled(0, nearest_sampler, light_in), sampled(1, nearest_sampler, v.guide), sampled(2, nearest_sampler, depth), sampled(3, nearest_sampler, normal), sampled(6, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, ambient), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, reflection), sampled(7, nearest_sampler, reflections), sampled(8, nearest_sampler, v.reflect_depth[v.current]), sampled(12, mip_sampler, probe_atlas), sampled(13, nearest_sampler, shadow_mask), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, v.unlit[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer) }, out_size, out, sizeof(out));
+
+	// The front layer (RB_SCOPE_FRONT_LAYER): the nearest lit see-through surface's reflection, traced as the opaque
+	// surfaces' are, for the transparent pass. Asked for by making its reflection texture; Godot draws it from then on.
+	const bool front_wanted = s.reflection_mode != 0 && buffers->get_view_count() == 1 && buffers->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED;
+	if (!front_wanted) {
+		if (buffers->has_texture(RB_SCOPE_FRONT_LAYER, RB_FRONT_REFLECTION)) {
+			buffers->clear_context(RB_SCOPE_FRONT_LAYER);
+		}
+		v.have_front_history = false;
+	} else if (!buffers->has_texture(RB_SCOPE_FRONT_LAYER, RB_FRONT_REFLECTION)) {
+		const RID made = buffers->create_texture(RB_SCOPE_FRONT_LAYER, RB_FRONT_REFLECTION, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT, RD::TEXTURE_SAMPLES_1, out_size);
+		rd->texture_clear(made, Color(0, 0, 0, 0), 0, 1, 0, 1);
+		v.have_front_history = false;
+	} else if (buffers->front_layer_surfaces == 0) {
+		v.have_front_history = false;
+	} else {
+		const RID front_depth = buffers->get_texture(RB_SCOPE_FRONT_LAYER, RB_FRONT_DEPTH);
+		const RID front_normal = buffers->get_texture(RB_SCOPE_FRONT_LAYER, RB_FRONT_NORMAL_ROUGHNESS);
+		const RID front_reflection = buffers->get_texture(RB_SCOPE_FRONT_LAYER, RB_FRONT_REFLECTION);
+		// Only where its surfaces may be on screen: in reflection texels (a texel shows the frame pixel within one of
+		// twice it), and in the GI buffer's pixels.
+		const Rect2i rect = buffers->front_layer_rect;
+		const Point2i r0 = (rect.position / 2 - Point2i(1, 1)).max(Point2i());
+		const Point2i r1 = ((rect.get_end() + Point2i(1, 1)) / 2 + Point2i(1, 1)).min(v.reflect_size);
+		const Rect2i region(r0, r1 - r0);
+		const Point2i o0 = (rect.position * out_size / size - Point2i(1, 1)).max(Point2i());
+		const Point2i o1 = (rect.get_end() * out_size / size + Point2i(2, 2)).min(out_size);
+		const int32_t front_params[4] = { v.reflect_size.x, v.reflect_size.y, region.position.x, region.position.y };
+		_dispatch(rd, PASS_REFLECT, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.front_reflect_trace), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(12, linear_sampler, probe_atlas), sampled(13, nearest_sampler, front_depth), sampled(14, nearest_sampler, front_normal) }, region.size, front_params, sizeof(front_params));
+		// Reprojected by the camera alone: the motion vectors are the opaque surfaces' behind.
+		const Rect2i was = v.front_region;
+		const int32_t temporal_params[12] = { v.reflect_size.x, v.reflect_size.y, v.have_history && v.have_front_history ? 1 : 0, 0, region.position.x, region.position.y, 0, 0, was.position.x, was.position.y, was.get_end().x, was.get_end().y };
+		v.have_front_history = true;
+		v.front_region = region;
+		_dispatch(rd, PASS_REFLECT_TEMPORAL, { sampled(0, nearest_sampler, v.front_reflect_trace), sampled(1, linear_sampler, v.front_reflect_accum[prev]), sampled(2, nearest_sampler, v.front_reflect_depth[prev]), sampled(3, nearest_sampler, front_depth), sampled(4, nearest_sampler, front_normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.front_reflect_accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, v.front_reflect_depth[v.current]), sampled(14, nearest_sampler, depth) }, region.size, temporal_params, sizeof(temporal_params));
+		RID front_reflections = v.front_reflect_accum[v.current];
+		for (int i = 0; i < 2; i++) {
+			int32_t step[8] = { 1 << i, 0, v.reflect_size.x, v.reflect_size.y, region.position.x, region.position.y, 0, 0 };
+			_dispatch(rd, PASS_REFLECT_FILTER, { sampled(0, nearest_sampler, front_reflections), sampled(1, nearest_sampler, v.front_reflect_depth[v.current]), sampled(2, nearest_sampler, front_normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.front_reflect_filtered[i]) }, region.size, step, sizeof(step));
+			front_reflections = v.front_reflect_filtered[i];
+		}
+		const int32_t front_out[8] = { out_size.x, out_size.y, v.reflect_size.x, v.reflect_size.y, 1, o0.x, o0.y, 0 };
+		_dispatch(rd, PASS_RESOLVE, { sampled(0, nearest_sampler, light_in), sampled(1, nearest_sampler, v.guide), sampled(2, nearest_sampler, front_depth), sampled(3, nearest_sampler, front_normal), sampled(6, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, ambient), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, front_reflection), sampled(7, nearest_sampler, front_reflections), sampled(8, nearest_sampler, v.front_reflect_depth[v.current]), sampled(12, mip_sampler, probe_atlas), sampled(13, nearest_sampler, shadow_mask), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, v.unlit[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer) }, o1 - o0, front_out, sizeof(front_out));
+	}
 	if (s.reference) {
 		const int32_t ref[4] = { (int32_t)v.reference_samples, reference_add, out_size.x, out_size.y };
 		_dispatch(rd, PASS_REFERENCE, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, ambient), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, v.reference_sum), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map) }, out_size, ref, sizeof(ref));

@@ -503,6 +503,10 @@ float traced_shadow_sample(uint p_bits, vec2 p_screen_uv) {
 }
 #endif
 
+// The front layer (RB_SCOPE_FRONT_LAYER): the nearest lit see-through surface's depth (0: none) and its reflection.
+layout(set = 1, binding = 40) uniform texture2D front_depth_buffer;
+layout(set = 1, binding = 41) uniform texture2D front_reflection_buffer;
+
 #endif
 
 vec4 normal_roughness_compatibility(vec4 p_normal_roughness) {
