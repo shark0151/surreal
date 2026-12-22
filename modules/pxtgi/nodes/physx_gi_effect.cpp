@@ -310,6 +310,16 @@ ivec2 frame_pixel(ivec2 px, ivec2 size) {
 	return ivec2((vec2(px) + 0.5) * vec2(f.sizes.xy) / vec2(size));
 }
 
+// A hit share rounded to the nearest half float before it's stored in one: the store may round down, and a closed
+// room's 0.9999999 (a mean of ones) turns into 0.9995, Godot filling the rest with the sky's light.
+vec4 round_hits(vec4 c) {
+	if (c.a >= 0.25) {
+		float steps = c.a >= 0.5 ? 2048.0 : 4096.0;
+		c.a = floor(c.a * steps + 0.5) / steps;
+	}
+	return c;
+}
+
 // Whether history texel t (linear depth z last frame) lies on the plane through world point w facing wn. Its center
 // is up to a texel away from w: on a surface seen edge-on, a depth comparison would fail there.
 bool on_history_plane(ivec2 t, float z, vec3 w, vec3 wn, float slack) {
@@ -2026,7 +2036,7 @@ void fill(ivec2 px, vec3 pos, vec3 n, float tolerance, vec4 c) {
 		reaches += gq.w * w;
 	}
 	imageStore(fill_reach, px, vec4(weights > 0.0 ? reaches / weights : -1.0));
-	imageStore(light_out, px, weights > 0.0 ? sum / weights : c);
+	imageStore(light_out, px, round_hits(weights > 0.0 ? sum / weights : c));
 }
 
 void main() {
@@ -2046,7 +2056,7 @@ void main() {
 	float texel = abs(f.proj_info.x) * z * float(f.sizes.x) / float(f.sizes.z);
 	// This pass's taps are all beyond the reach.
 	if (z <= 0.0 || (!none && float(pc.step.x) * texel > 2.5 * reach)) {
-		imageStore(light_out, px, c);
+		imageStore(light_out, px, round_hits(c));
 		return;
 	}
 	vec3 pos = view_from_linear(vec2(frame_pixel(px, f.sizes.zw)), z, f.proj_info);
@@ -2089,7 +2099,7 @@ void main() {
 		sum += cq * w;
 		weights += w;
 	}
-	imageStore(light_out, px, weights > 0.0 ? sum / weights : c);
+	imageStore(light_out, px, round_hits(weights > 0.0 ? sum / weights : c));
 }
 )",
 	// PASS_REFLECT: one reflection ray per texel at half size, the view mirrored about a normal drawn from the surface's
@@ -2686,7 +2696,7 @@ void main() {
 			}
 		}
 	}
-	imageStore(reflection_buffer, px, reflection);
+	imageStore(reflection_buffer, px, round_hits(reflection));
 
 	int debug = int(f.misc.w);
 	if (debug == 7 && f.shadow_lights.x > 0) {
@@ -2786,7 +2796,7 @@ void main() {
 			atomicAdd(stats.s[2], 1u);
 		}
 	}
-	imageStore(ambient_buffer, px, vec4(light * f.misc.z, alpha));
+	imageStore(ambient_buffer, px, round_hits(vec4(light * f.misc.z, alpha)));
 }
 )",
 	// PASS_REFLECT_FILTER: one pass of an edge-avoiding a-trous filter over the accumulated reflections (5x5 taps, spaced
@@ -2822,7 +2832,7 @@ void main() {
 	float reach = 16.0 * rough;
 	// Nothing to do for a mirror, nor past the roughness cutoff (no traced reflection there).
 	if (z <= 0.0 || reach < 0.3 || rough > f.reflect.y) {
-		imageStore(light_out, px, c);
+		imageStore(light_out, px, round_hits(c));
 		return;
 	}
 	vec3 pos = view_from_linear(fpc, z, f.proj_info);
@@ -2857,7 +2867,7 @@ void main() {
 			weights += w;
 		}
 	}
-	imageStore(light_out, px, weights > 1e-6 ? sum / weights : c);
+	imageStore(light_out, px, round_hits(weights > 1e-6 ? sum / weights : c));
 }
 )",
 	// PASS_REFERENCE (PXTGI3D path_traced_reference): the GI buffer path traced against the collision shapes alone (no
@@ -3032,7 +3042,7 @@ void main() {
 	if (alpha < 1e-3 && max(gi.r, max(gi.g, gi.b)) > 0.0) {
 		alpha = 1e-3;
 	}
-	imageStore(ambient_buffer, px, vec4(alpha > 0.0 ? gi.rgb / alpha * f.misc.z : vec3(0.0), alpha));
+	imageStore(ambient_buffer, px, round_hits(vec4(alpha > 0.0 ? gi.rgb / alpha * f.misc.z : vec3(0.0), alpha)));
 }
 )",
 	// PASS_SHADOW: per pixel and light, whether the light reaches the surface (1) or not (0), as a shadow map would
@@ -3786,7 +3796,7 @@ void main() {
 			}
 		}
 	}
-	imageStore(light_out, px, light);
+	imageStore(light_out, px, round_hits(light));
 	imageStore(nee_out, px, vec4(0.0, 0.0, 0.0, inv_dist));
 	imageStore(age_out, px, vec4(glow ? 128.0 / 255.0 : 0.0));
 }
@@ -3891,7 +3901,7 @@ void main() {
 	vec3 gn = normalize(texelFetch(normal_tex, fp, 0).xyz * 2.0 - 1.0);
 	float reach = float(pc.cap.x) / 1000.0 * min(1.0 / max(nee.a, 0.02), 50.0);
 	imageStore(guide_out, px, depth > 0.0 ? vec4(-gp.z, oct_encode(gn), age >= 255.0 ? -1.0 : reach) : vec4(0.0));
-	imageStore(light_out, px, light);
+	imageStore(light_out, px, round_hits(light));
 }
 )",
 	// PASS_PT_HOLD: each pixel not traced this frame keeps the light of a recent trace, from where its surface
@@ -3984,7 +3994,7 @@ void main() {
 			}
 		}
 	}
-	imageStore(light_out, px, light);
+	imageStore(light_out, px, round_hits(light));
 	imageStore(nee_out, px, nee);
 	imageStore(age_out, px, vec4((age + glow) / 255.0));
 }
