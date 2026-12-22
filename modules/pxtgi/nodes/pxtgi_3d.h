@@ -60,7 +60,7 @@ class PXTGI3D : public Node3D {
 
 	float intensity = 1.0f;
 	float max_distance = 8.0f;
-	float world_ray_distance = 30.0f;
+	float world_ray_distance = 60.0f;
 	int debug = 0;
 	static constexpr int DEBUG_GI_ONLY = 6;
 	static constexpr int DEBUG_SHADOW_MASK = 7; // the traced shadows (every light's multiplied), drawn as GI Only is

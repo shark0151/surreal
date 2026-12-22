@@ -79,7 +79,7 @@
 		<member name="update_fraction" type="int" setter="set_update_fraction" getter="get_update_fraction" default="4">
 			The share of the pixels traced each frame, as how many frames it takes them all: [code]1[/code] (all, every frame), [code]2[/code], [code]3[/code], [code]4[/code], [code]6[/code], [code]8[/code], [code]9[/code] or [code]16[/code] (other values take the next lower of these). The pixels of each tile of that many take turns in an ordered-dither order; the others keep the light of their last trace, from where their surface was last frame, no older than that many frames. Fewer a frame costs less, so more rays a pixel for the same time, but a change in the bounce light takes up to that many frames to show everywhere (a light or emissive switched on or off: the same frame, every pixel being traced then). A pixel whose rays bounced off a small bright spot (not an emitter seen directly) is held to a few times its neighbors' light, and the spatial filter ([member filter_width]) smooths them. Nothing is blended over frames.
 		</member>
-		<member name="world_ray_distance" type="float" setter="set_world_ray_distance" getter="get_world_ray_distance" default="30.0">
+		<member name="world_ray_distance" type="float" setter="set_world_ray_distance" getter="get_world_ray_distance" default="60.0">
 			How far, in meters, rays go against the collision shapes. Shorter is cheaper in large, cluttered scenes, but light from surfaces further than this is not bounced (it falls back to the environment's ambient light). Indoor scenes may look darker if this is shorter than the room.
 		</member>
 	</members>

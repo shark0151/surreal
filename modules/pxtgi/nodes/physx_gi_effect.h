@@ -154,7 +154,7 @@ public:
 		float spot_size[MAX_SPOTS] = {};
 		float intensity = 1.0f;
 		float max_distance = 8.0f;
-		float world_distance = 30.0f; // how far a GI ray goes against the collision shapes
+		float world_distance = 60.0f; // how far a GI ray goes against the collision shapes
 		int rays_per_texel = 25;
 		int update_fraction = 4; // each pixel is traced every this many frames
 		int trace_resolution = 2; // the GI's pixels: 0 the frame's, 1 half as many each way, 2 a quarter
