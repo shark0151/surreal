@@ -1067,12 +1067,12 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 	}
 
 	// Else the GI volume, from an effect providing the GI.
-	bool using_gi_volume = !using_sdfgi && p_settings.gi_volume != nullptr && RendererSceneRenderRD::get_singleton()->environment_get_volumetric_fog_gi_inject(p_settings.env) > 0.0001;
+	bool using_gi_volume = !using_sdfgi && p_settings.gi_volume != nullptr;
 
 	if (using_gi_volume) {
 		bool same = fog->gi_volume_uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(fog->gi_volume_uniform_set);
 		for (int i = 0; i < RenderSceneBuffersRD::GI_VOLUME_LEVELS; i++) {
-			same = same && fog->gi_volume_textures[i] == p_settings.gi_volume->light[i];
+			same = same && fog->gi_volume_textures[i * 2] == p_settings.gi_volume->light[i] && fog->gi_volume_textures[i * 2 + 1] == p_settings.gi_volume->shadow[i];
 		}
 		if (!same) {
 			if (fog->gi_volume_uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(fog->gi_volume_uniform_set)) {
@@ -1082,12 +1082,18 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 			RD::Uniform u;
 			u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
 			u.binding = 0;
+			RD::Uniform shadow;
+			shadow.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+			shadow.binding = 2;
 			for (int i = 0; i < RenderSceneBuffersRD::GI_VOLUME_LEVELS; i++) {
 				u.append_id(p_settings.gi_volume->light[i]);
-				fog->gi_volume_textures[i] = p_settings.gi_volume->light[i];
+				shadow.append_id(p_settings.gi_volume->shadow[i]);
+				fog->gi_volume_textures[i * 2] = p_settings.gi_volume->light[i];
+				fog->gi_volume_textures[i * 2 + 1] = p_settings.gi_volume->shadow[i];
 			}
 			uniforms.push_back(u);
 			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 1, material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED)));
+			uniforms.push_back(shadow);
 			fog->gi_volume_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, volumetric_fog.process_shader.version_get_shader(volumetric_fog.process_shader_version, _get_fog_process_variant(VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_GI_VOLUME)), 1);
 		}
 	}
@@ -1205,7 +1211,7 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 	params.gi_volume_origin[0] = p_cam_transform.origin.x;
 	params.gi_volume_origin[1] = p_cam_transform.origin.y;
 	params.gi_volume_origin[2] = p_cam_transform.origin.z;
-	params.gi_volume_origin[3] = 0.0f;
+	params.gi_volume_shadow_channels = using_gi_volume ? p_settings.gi_volume->shadow_channels : 0;
 
 	RD::get_singleton()->draw_command_begin_label("Render Volumetric Fog");
 

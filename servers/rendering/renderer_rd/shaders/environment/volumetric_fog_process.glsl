@@ -194,14 +194,59 @@ layout(set = 0, binding = 15, std140) uniform Params {
 
 	vec4 gi_volume_lo[3]; // RenderSceneBuffersRD::gi_volume's
 	vec4 gi_volume_hi[3];
-	vec4 gi_volume_origin; // xyz: the camera's position
+	vec3 gi_volume_origin; // the camera's position
+	uint gi_volume_shadow_channels;
 }
 params;
 
 #ifdef ENABLE_GI_VOLUME
-// The GI volume an effect providing the GI keeps (RenderSceneBuffersRD::gi_volume) on set 1: its light, a level each.
+// The GI volume an effect providing the GI keeps (RenderSceneBuffersRD::gi_volume) on set 1: its light and traced
+// shadows, a level each.
 layout(set = 1, binding = 0) uniform texture3D gi_volume_light[3];
 layout(set = 1, binding = 1) uniform sampler gi_volume_sampler; // linear, repeat
+layout(set = 1, binding = 2) uniform texture3D gi_volume_shadow[3];
+
+// How much of world point p's result level i gives (the finest level holding p, blended into the next over its last
+// two probes), and where p is in its textures.
+float gi_volume_level(int i, vec3 p, out vec3 uvw) {
+	float inv_spacing = params.gi_volume_lo[i].w;
+	vec3 from_lo = (p - params.gi_volume_lo[i].xyz) * inv_spacing;
+	vec3 to_hi = (params.gi_volume_hi[i].xyz - p) * inv_spacing;
+	uvw = p * inv_spacing / vec3(textureSize(sampler3D(gi_volume_light[i], gi_volume_sampler), 0));
+	return clamp(min(min(min(from_lo.x, from_lo.y), from_lo.z), min(min(to_hi.x, to_hi.y), to_hi.z)) - 1.0, 0.0, 1.0);
+}
+
+// At world point p, the volume's mean light (rgb, none where it has none) and the share of a traced shadow light's
+// light reaching it (a, all where it has none). p_bits: the light's traced_shadow.
+vec4 gi_volume_at(vec3 p, uint p_bits) {
+	uint channel = p_bits != 0u ? (params.gi_volume_shadow_channels >> (4u * ((p_bits & 0xFFu) - 1u))) & 0xFu : 0u;
+	float left = 1.0;
+	vec4 sum = vec4(0.0);
+	for (int i = 0; i < 3 && left > 0.0; i++) {
+		if (params.gi_volume_hi[i].w < 0.5) {
+			break;
+		}
+		vec3 uvw;
+		float w = gi_volume_level(i, p, uvw);
+		if (w <= 0.0) {
+			continue;
+		}
+		vec4 light = textureLod(sampler3D(gi_volume_light[i], gi_volume_sampler), uvw, 0.0);
+		if (light.a < 1e-3) {
+			continue;
+		}
+		float lit = channel != 0u ? textureLod(sampler3D(gi_volume_shadow[i], gi_volume_sampler), uvw, 0.0)[channel - 1u] : light.a;
+		w *= smoothstep(0.0, 0.25, light.a);
+		sum += vec4(light.rgb, lit) / light.a * w * left;
+		left *= 1.0 - w;
+	}
+	return sum + vec4(0.0, 0.0, 0.0, left);
+}
+
+// The share of a traced shadow light's light reaching world point p, its opacity applied (all where the volume has none).
+float gi_volume_lit(vec3 p, uint p_bits) {
+	return mix(1.0, gi_volume_at(p, p_bits).a, float((p_bits >> 8u) & 0xFFu) / 255.0);
+}
 #endif
 #ifndef MODE_COPY
 layout(set = 0, binding = 16) uniform texture3D prev_density_texture;
@@ -405,6 +450,9 @@ void main() {
 	//compute directional lights
 
 	if (total_density > 0.00005) {
+#ifdef ENABLE_GI_VOLUME
+		vec3 gi_volume_p = mat3(params.cam_rotation) * view_pos + params.gi_volume_origin;
+#endif
 		for (uint i = 0; i < params.directional_light_count; i++) {
 			if (directional_lights.data[i].volumetric_fog_energy > 0.001) {
 				vec3 shadow_attenuation = vec3(1.0);
@@ -445,6 +493,11 @@ void main() {
 
 					shadow_attenuation = mix(vec3(1.0 - directional_lights.data[i].shadow_opacity), vec3(1.0), shadow);
 				}
+#ifdef ENABLE_GI_VOLUME
+				if (directional_lights.data[i].traced_shadow != 0u) {
+					shadow_attenuation = vec3(gi_volume_lit(gi_volume_p, directional_lights.data[i].traced_shadow));
+				}
+#endif
 
 				total_light += shadow_attenuation * directional_lights.data[i].color * directional_lights.data[i].energy * henyey_greenstein(dot(safe_normalize(view_pos), safe_normalize(directional_lights.data[i].direction)), params.phase_g) * directional_lights.data[i].volumetric_fog_energy;
 			}
@@ -532,6 +585,11 @@ void main() {
 
 							shadow_attenuation = mix(1.0 - omni_lights.data[light_index].shadow_opacity, 1.0, exp(min(0.0, (pos.z - depth)) / omni_lights.data[light_index].inv_radius * INV_FOG_FADE));
 						}
+#ifdef ENABLE_GI_VOLUME
+						if (omni_lights.data[light_index].traced_shadow != 0u) {
+							shadow_attenuation = gi_volume_lit(gi_volume_p, omni_lights.data[light_index].traced_shadow);
+						}
+#endif
 						total_light += light * attenuation * shadow_attenuation * henyey_greenstein(dot(safe_normalize(light_pos - view_pos), safe_normalize(view_pos)), params.phase_g) * omni_lights.data[light_index].volumetric_fog_energy;
 					}
 				}
@@ -597,6 +655,11 @@ void main() {
 
 							shadow_attenuation = mix(1.0 - spot_lights.data[light_index].shadow_opacity, 1.0, exp(min(0.0, (pos.z - depth)) / spot_lights.data[light_index].inv_radius * INV_FOG_FADE));
 						}
+#ifdef ENABLE_GI_VOLUME
+						if (spot_lights.data[light_index].traced_shadow != 0u) {
+							shadow_attenuation = gi_volume_lit(gi_volume_p, spot_lights.data[light_index].traced_shadow);
+						}
+#endif
 						total_light += light * attenuation * shadow_attenuation * henyey_greenstein(dot(safe_normalize(light_rel_vec), safe_normalize(view_pos)), params.phase_g) * spot_lights.data[light_index].volumetric_fog_energy;
 					}
 				}
@@ -809,32 +872,8 @@ void main() {
 #endif
 
 #ifdef ENABLE_GI_VOLUME
-		// The finest level holding the point, blended into the next over its last two probes.
-		{
-			vec3 p = world_pos + params.gi_volume_origin.xyz;
-			float left = 1.0;
-			vec3 sum = vec3(0.0);
-			for (int i = 0; i < 3 && left > 0.0; i++) {
-				if (params.gi_volume_hi[i].w < 0.5) {
-					break;
-				}
-				float inv_spacing = params.gi_volume_lo[i].w;
-				vec3 from_lo = (p - params.gi_volume_lo[i].xyz) * inv_spacing;
-				vec3 to_hi = (params.gi_volume_hi[i].xyz - p) * inv_spacing;
-				float w = clamp(min(min(min(from_lo.x, from_lo.y), from_lo.z), min(min(to_hi.x, to_hi.y), to_hi.z)) - 1.0, 0.0, 1.0);
-				if (w <= 0.0) {
-					continue;
-				}
-				vec3 uvw = p * inv_spacing / vec3(textureSize(sampler3D(gi_volume_light[i], gi_volume_sampler), 0));
-				vec4 light = textureLod(sampler3D(gi_volume_light[i], gi_volume_sampler), uvw, 0.0);
-				if (light.a < 1e-3) {
-					continue;
-				}
-				w *= smoothstep(0.0, 0.25, light.a);
-				sum += light.rgb / light.a * w * left;
-				left *= 1.0 - w;
-			}
-			total_light += sum * params.gi_inject;
+		if (params.gi_inject > 0.0001) {
+			total_light += gi_volume_at(gi_volume_p, 0u).rgb * params.gi_inject;
 		}
 #endif
 	}

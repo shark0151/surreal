@@ -775,6 +775,7 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 			scene_state.ubo.gi_volume_hi[i][j] = gi_volume ? rd->gi_volume.hi[i][j] : 0.0f;
 		}
 	}
+	scene_state.ubo.gi_volume_shadow_channels = gi_volume ? rd->gi_volume.shadow_channels : 0;
 
 	if (rd.is_valid()) {
 		if (rd->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED) {
@@ -3614,7 +3615,7 @@ bool RenderForwardClustered::_gi_volume_in_use(const RenderDataRD *p_render_data
 		return false;
 	}
 	for (int i = 0; i < RenderSceneBuffersRD::GI_VOLUME_LEVELS; i++) {
-		if (!RD::get_singleton()->texture_is_valid(volume.light[i]) || !RD::get_singleton()->texture_is_valid(volume.direction[i])) {
+		if (!RD::get_singleton()->texture_is_valid(volume.light[i]) || !RD::get_singleton()->texture_is_valid(volume.direction[i]) || !RD::get_singleton()->texture_is_valid(volume.shadow[i])) {
 			return false;
 		}
 	}
@@ -4040,13 +4041,18 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		RD::Uniform direction;
 		direction.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
 		direction.binding = 43;
+		RD::Uniform shadow;
+		shadow.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+		shadow.binding = 44;
 		const RID black = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_3D_BLACK);
 		for (int i = 0; i < RenderSceneBuffersRD::GI_VOLUME_LEVELS; i++) {
 			light.append_id(gi_volume ? rb->gi_volume.light[i] : black);
 			direction.append_id(gi_volume ? rb->gi_volume.direction[i] : black);
+			shadow.append_id(gi_volume ? rb->gi_volume.shadow[i] : black);
 		}
 		uniforms.push_back(light);
 		uniforms.push_back(direction);
+		uniforms.push_back(shadow);
 	}
 	{
 		// The front layer's depth and reflection (see RB_SCOPE_FRONT_LAYER), for the transparent pass only: the front

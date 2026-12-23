@@ -335,6 +335,8 @@ private:
 
 			float gi_volume_lo[RenderSceneBuffersRD::GI_VOLUME_LEVELS][4]; // RenderSceneBuffersRD::gi_volume's
 			float gi_volume_hi[RenderSceneBuffersRD::GI_VOLUME_LEVELS][4];
+			uint32_t gi_volume_shadow_channels;
+			uint32_t gi_volume_pad[3];
 		};
 
 		struct PushConstantUbershader {

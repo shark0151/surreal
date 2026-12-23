@@ -103,6 +103,7 @@ public:
 	RID volume_probes;
 	RID volume_light[VOLUME_LEVELS];
 	RID volume_direction[VOLUME_LEVELS];
+	RID volume_shadow[VOLUME_LEVELS];
 
 	void ensure(RenderingDevice *p_rd, const Size2i &p_frame, int p_trace_shift);
 	void ensure_volume(RenderingDevice *p_rd);

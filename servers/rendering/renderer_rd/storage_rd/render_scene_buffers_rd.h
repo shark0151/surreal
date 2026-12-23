@@ -205,12 +205,16 @@ public:
 	// The light around the camera that an effect providing the GI (COMPOSITOR_EFFECT_FLAG_PROVIDES_GI) keeps for the
 	// transparent surfaces and the volumetric fog: nested grids of probes, a level each, read with repeat (lattice point
 	// c, at (c + 0.5) x spacing, is texel c mod size). light: rgb the mean light arriving times the probe's validity (0 or 1), a the validity;
-	// direction: xyz 3 x the mean of its luminance times its direction, times the validity. lo / hi: the grid's first
-	// and last lattice points in world space (w: 1 / spacing, and 1 for a level in use).
+	// direction: xyz 3 x the mean of its luminance times its direction, times the validity; shadow: per channel the share
+	// of a traced shadow light's light reaching the probe, times the validity. lo / hi: the grid's first and last lattice
+	// points in world space (w: 1 / spacing, and 1 for a level in use). shadow_channels: per traced shadow layer
+	// (LightData::traced_shadow), 4 bits each from the lowest, its channel + 1 (0: none).
 	static constexpr int GI_VOLUME_LEVELS = 3;
 	struct GIVolume {
 		RID light[GI_VOLUME_LEVELS];
 		RID direction[GI_VOLUME_LEVELS];
+		RID shadow[GI_VOLUME_LEVELS];
+		uint32_t shadow_channels = 0;
 		float lo[GI_VOLUME_LEVELS][4] = {};
 		float hi[GI_VOLUME_LEVELS][4] = {};
 		bool is_valid() const { return hi[0][3] > 0.5f; }

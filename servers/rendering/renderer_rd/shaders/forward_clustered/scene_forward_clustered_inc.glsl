@@ -352,6 +352,10 @@ struct ImplementationData {
 
 	vec4 gi_volume_lo[3]; // RenderSceneBuffersRD::gi_volume's (hi's w: 0 for a level not in use)
 	vec4 gi_volume_hi[3];
+	uint gi_volume_shadow_channels;
+	uint gi_volume_pad0;
+	uint gi_volume_pad1;
+	uint gi_volume_pad2;
 };
 
 layout(set = 1, binding = 1, std140) uniform ImplementationDataBlock {
@@ -497,14 +501,6 @@ layout(set = 1, binding = 37) uniform texture2DArray sscs_buffer;
 
 // Ray-traced shadows (LightData::traced_shadow): a layer per light, at the frame's size.
 layout(set = 1, binding = 39) uniform texture2DArray traced_shadow_buffer;
-#ifndef USE_MULTIVIEW
-#define TRACED_SHADOWS
-// The traced shadow at screen_uv of a light whose traced_shadow is p_bits (non-zero), its opacity applied.
-float traced_shadow_sample(uint p_bits, vec2 p_screen_uv) {
-	float lit = textureLod(sampler2DArray(traced_shadow_buffer, SAMPLER_NEAREST_CLAMP), vec3(p_screen_uv, float((p_bits & 0xFFu) - 1u)), 0.0).r;
-	return mix(1.0, lit, float((p_bits >> 8u) & 0xFFu) / 255.0);
-}
-#endif
 
 // The front layer (RB_SCOPE_FRONT_LAYER): the nearest lit see-through surface's depth (0: none) and its reflection.
 layout(set = 1, binding = 40) uniform texture2D front_depth_buffer;
@@ -513,9 +509,20 @@ layout(set = 1, binding = 41) uniform texture2D front_reflection_buffer;
 // The GI volume (RenderSceneBuffersRD::gi_volume): a level each.
 layout(set = 1, binding = 42) uniform texture3D gi_volume_light[3];
 layout(set = 1, binding = 43) uniform texture3D gi_volume_direction[3];
+layout(set = 1, binding = 44) uniform texture3D gi_volume_shadow[3];
+
+// How much of world point p's result level i gives (the finest level holding p, blended into the next over its last
+// two probes), and where p is in its textures.
+float gi_volume_level(int i, vec3 p, out vec3 uvw) {
+	float inv_spacing = implementation_data.gi_volume_lo[i].w;
+	vec3 from_lo = (p - implementation_data.gi_volume_lo[i].xyz) * inv_spacing;
+	vec3 to_hi = (implementation_data.gi_volume_hi[i].xyz - p) * inv_spacing;
+	uvw = p * inv_spacing / vec3(textureSize(sampler3D(gi_volume_light[i], SAMPLER_LINEAR_REPEAT), 0));
+	return clamp(min(min(min(from_lo.x, from_lo.y), from_lo.z), min(min(to_hi.x, to_hi.y), to_hi.z)) - 1.0, 0.0, 1.0);
+}
 
 // The ambient light the GI volume holds at world point p for a surface facing n, blended over its own (p_ambient) where
-// the volume has none. The finest level holding p, blended into the next over its last two probes.
+// the volume has none.
 vec3 gi_volume_ambient(vec3 p, vec3 n, vec3 p_ambient) {
 	float left = 1.0; // how much of the result is still to come from coarser levels
 	vec3 sum = vec3(0.0);
@@ -523,15 +530,11 @@ vec3 gi_volume_ambient(vec3 p, vec3 n, vec3 p_ambient) {
 		if (implementation_data.gi_volume_hi[i].w < 0.5) {
 			break;
 		}
-		float inv_spacing = implementation_data.gi_volume_lo[i].w;
-		vec3 from_lo = (p - implementation_data.gi_volume_lo[i].xyz) * inv_spacing;
-		vec3 to_hi = (implementation_data.gi_volume_hi[i].xyz - p) * inv_spacing;
-		float edge = min(min(min(from_lo.x, from_lo.y), from_lo.z), min(min(to_hi.x, to_hi.y), to_hi.z));
-		float w = clamp(edge - 1.0, 0.0, 1.0);
+		vec3 uvw;
+		float w = gi_volume_level(i, p, uvw);
 		if (w <= 0.0) {
 			continue;
 		}
-		vec3 uvw = p * inv_spacing / vec3(textureSize(sampler3D(gi_volume_light[i], SAMPLER_LINEAR_REPEAT), 0));
 		vec4 light = textureLod(sampler3D(gi_volume_light[i], SAMPLER_LINEAR_REPEAT), uvw, 0.0);
 		if (light.a < 1e-3) {
 			continue;
@@ -547,6 +550,49 @@ vec3 gi_volume_ambient(vec3 p, vec3 n, vec3 p_ambient) {
 	}
 	return sum + p_ambient * left;
 }
+
+// The share of a traced shadow light's light (volume channel p_channel) reaching world point p by the GI volume's
+// probes, blended over p_lit where the volume has none.
+float gi_volume_lit(vec3 p, uint p_channel, float p_lit) {
+	float left = 1.0;
+	float sum = 0.0;
+	for (int i = 0; i < 3 && left > 0.0; i++) {
+		if (implementation_data.gi_volume_hi[i].w < 0.5) {
+			break;
+		}
+		vec3 uvw;
+		float w = gi_volume_level(i, p, uvw);
+		if (w <= 0.0) {
+			continue;
+		}
+		float valid = textureLod(sampler3D(gi_volume_light[i], SAMPLER_LINEAR_REPEAT), uvw, 0.0).a;
+		if (valid < 1e-3) {
+			continue;
+		}
+		float lit = textureLod(sampler3D(gi_volume_shadow[i], SAMPLER_LINEAR_REPEAT), uvw, 0.0)[p_channel] / valid;
+		w *= smoothstep(0.0, 0.25, valid);
+		sum += lit * w * left;
+		left *= 1.0 - w;
+	}
+	return sum + p_lit * left;
+}
+
+#ifndef USE_MULTIVIEW
+#define TRACED_SHADOWS
+// Where a transparent surface takes its traced shadows from the GI volume (w: 1): the screen's mask holds what's behind.
+vec4 traced_shadow_volume_at = vec4(0.0);
+
+// The traced shadow at screen_uv of a light whose traced_shadow is p_bits (non-zero), its opacity applied.
+float traced_shadow_sample(uint p_bits, vec2 p_screen_uv) {
+	uint layer = (p_bits & 0xFFu) - 1u;
+	float lit = textureLod(sampler2DArray(traced_shadow_buffer, SAMPLER_NEAREST_CLAMP), vec3(p_screen_uv, float(layer)), 0.0).r;
+	uint channel = (implementation_data.gi_volume_shadow_channels >> (4u * layer)) & 0xFu;
+	if (traced_shadow_volume_at.w > 0.0 && channel != 0u) {
+		lit = gi_volume_lit(traced_shadow_volume_at.xyz, channel - 1u, lit);
+	}
+	return mix(1.0, lit, float((p_bits >> 8u) & 0xFFu) / 255.0);
+}
+#endif
 
 #endif
 

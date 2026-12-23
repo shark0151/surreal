@@ -193,7 +193,8 @@ private:
 
 			float gi_volume_lo[RenderSceneBuffersRD::GI_VOLUME_LEVELS][4]; // RenderSceneBuffersRD::gi_volume's
 			float gi_volume_hi[RenderSceneBuffersRD::GI_VOLUME_LEVELS][4];
-			float gi_volume_origin[4]; // xyz: the camera's position (the fog's positions are relative to it)
+			float gi_volume_origin[3]; // the camera's position (the fog's positions are relative to it)
+			uint32_t gi_volume_shadow_channels;
 		};
 
 		VolumetricFogProcessShaderRD process_shader;
@@ -334,7 +335,7 @@ public:
 
 		RID sdfgi_uniform_set;
 		RID gi_volume_uniform_set;
-		RID gi_volume_textures[RenderSceneBuffersRD::GI_VOLUME_LEVELS]; // what gi_volume_uniform_set holds
+		RID gi_volume_textures[RenderSceneBuffersRD::GI_VOLUME_LEVELS * 2]; // what gi_volume_uniform_set holds
 		RID sky_uniform_set;
 
 		int last_shadow_filter = -1;
