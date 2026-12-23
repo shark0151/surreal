@@ -195,7 +195,7 @@ private:
 			float gi_volume_hi[RenderSceneBuffersRD::GI_VOLUME_LEVELS][4];
 			float gi_volume_origin[3]; // the camera's position (the fog's positions are relative to it)
 			uint32_t gi_volume_shadow_channels;
-			uint32_t gi_volume_froxel_shadow; // 1: the traced shadows are per froxel (GIVolume::froxel_shadow)
+			uint32_t gi_volume_froxel_shadow; // 1: GIVolume's froxel textures are for this grid (froxel_shadow, froxel_far)
 			uint32_t gi_volume_pad[3];
 		};
 
@@ -337,7 +337,7 @@ public:
 
 		RID sdfgi_uniform_set;
 		RID gi_volume_uniform_set;
-		RID gi_volume_textures[RenderSceneBuffersRD::GI_VOLUME_LEVELS * 3 + 1]; // what gi_volume_uniform_set holds
+		RID gi_volume_textures[RenderSceneBuffersRD::GI_VOLUME_LEVELS * 3 + 2]; // what gi_volume_uniform_set holds
 		RID sky_uniform_set;
 
 		int last_shadow_filter = -1;

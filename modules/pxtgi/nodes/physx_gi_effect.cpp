@@ -1981,7 +1981,7 @@ float ray_weight(vec3 x, vec3 dir, vec3 n, float bright_share, vec3 h, vec3 hn, 
 }
 )";
 
-const char *SHADERS[16] = {
+const char *SHADERS[17] = {
 	// PASS_ATROUS: one pass of an edge-aware a-trous filter (3x3 taps, spaced by the pass's step) over neighbors on the
 	// same surface (the same plane, facing the same way), within a reach set by how far what lights the texel is: a
 	// fraction of its rays' harmonic mean hit distance, as an irradiance cache sizes a record's reach. Light from far away
@@ -4304,6 +4304,7 @@ layout(set = 0, binding = 1) uniform sampler2D normal_tex;
 layout(set = 0, binding = 2) uniform sampler2D color_tex;
 layout(set = 0, binding = 21) uniform sampler2D velocity_tex;
 layout(rgba8, set = 0, binding = 30) uniform restrict writeonly image3D froxel_shadow;
+layout(set = 0, binding = 23) uniform sampler2D froxel_far; // PASS_FOG_FAR's
 layout(push_constant, std430) uniform Params {
 	ivec4 size; // xyz: the fog's froxels; w: 1 to take a different point of each light every frame (the fog blends frames)
 	vec4 frustum; // xy: the fog's half size at the camera, zw: at its far end
@@ -4330,6 +4331,11 @@ void main() {
 	unit.z = pow(unit.z, pc.depth.y);
 	vec3 view = vec3((unit.xy * 2.0 - 1.0) * mix(pc.frustum.xy, pc.frustum.zw, vec2(unit.z)), -pc.depth.x * unit.z);
 	view.y = -view.y;
+	// In front of the farthest surface the froxel's pixels show (as the fog clamps it): past it, none of them sees it.
+	float most = texelFetch(froxel_far, pos.xy, 0).r * 0.99 - 0.02;
+	if (-view.z > most) {
+		view *= max(most, 0.01) / -view.z;
+	}
 	vec3 x = (f.view_to_world * vec4(view, 1.0)).xyz;
 	vec4 lit = vec4(1.0);
 	for (int k = 0; k < 4 && pc.lights.x + k < pc.lights.y; k++) {
@@ -4340,9 +4346,49 @@ void main() {
 	imageStore(froxel_shadow, pos, lit);
 }
 )",
+	// PASS_FOG_FAR: per froxel column of the volumetric fog, the farthest surface its pixels show (linear depth; the far
+	// plane for the sky). A workgroup a column.
+	R"(
+#[compute]
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+@COMMON@
+layout(set = 0, binding = 0) uniform sampler2D depth_tex;
+layout(r32f, set = 0, binding = 31) uniform restrict writeonly image2D froxel_far;
+layout(push_constant, std430) uniform Params {
+	ivec4 size; // xy: the fog's froxels across and down
+}
+pc;
+
+shared float s_depth[64];
+
+void main() {
+	ivec2 c = ivec2(gl_WorkGroupID.xy);
+	ivec2 lo = c * f.sizes.xy / pc.size.xy;
+	ivec2 hi = min(((c + 1) * f.sizes.xy + pc.size.xy - 1) / pc.size.xy, f.sizes.xy);
+	// Reverse-Z: the farthest, the least depth. Every other pixel across and fourth down is enough.
+	float least = 1.0;
+	for (int y = lo.y + 4 * int(gl_LocalInvocationID.y); y < hi.y; y += 32) {
+		for (int x = lo.x + 2 * int(gl_LocalInvocationID.x); x < hi.x; x += 16) {
+			least = min(least, texelFetch(depth_tex, ivec2(x, y), 0).r);
+		}
+	}
+	s_depth[gl_LocalInvocationIndex] = least;
+	barrier();
+	for (uint step = 32u; step > 0u; step >>= 1u) {
+		if (gl_LocalInvocationIndex < step) {
+			s_depth[gl_LocalInvocationIndex] = min(s_depth[gl_LocalInvocationIndex], s_depth[gl_LocalInvocationIndex + step]);
+		}
+		barrier();
+	}
+	if (gl_LocalInvocationIndex == 0u) {
+		imageStore(froxel_far, c, vec4(linear_depth(s_depth[0], f.clip.x, f.clip.y)));
+	}
+}
+)",
 };
 
-const char *PASS_NAMES[16] = { "atrous", "reflect", "reflect temporal", "cache", "resolve", "reflect filter", "reference", "shadow", "shadow filter", "shadow prefilter", "bright", "pt trace", "cap", "pt hold", "volume", "fog shadow" };
+const char *PASS_NAMES[17] = { "atrous", "reflect", "reflect temporal", "cache", "resolve", "reflect filter", "reference", "shadow", "shadow filter", "shadow prefilter", "bright", "pt trace", "cap", "pt hold", "volume", "fog shadow", "fog far" };
 
 struct FrameData {
 	float view_to_world[16];
@@ -4633,7 +4679,7 @@ void PhysXGIView::free_data() {
 	if (rd == nullptr) {
 		return;
 	}
-	for (RID *r : { &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &filtered[0], &filtered[1], &guide, &fill_reach, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &front_reflect_trace, &front_reflect_accum[0], &front_reflect_accum[1], &front_reflect_depth[0], &front_reflect_depth[1], &front_reflect_filtered[0], &front_reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &shadow_raw, &shadow_sums, &shadow_guide, &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1], &pt_older[0], &pt_older[1], &volume_probes, &volume_light[0], &volume_light[1], &volume_light[2], &volume_direction[0], &volume_direction[1], &volume_direction[2], &volume_shadow[0], &volume_shadow[1], &volume_shadow[2], &volume_reach[0], &volume_reach[1], &volume_reach[2], &fog_shadow }) {
+	for (RID *r : { &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &filtered[0], &filtered[1], &guide, &fill_reach, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &front_reflect_trace, &front_reflect_accum[0], &front_reflect_accum[1], &front_reflect_depth[0], &front_reflect_depth[1], &front_reflect_filtered[0], &front_reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &shadow_raw, &shadow_sums, &shadow_guide, &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1], &pt_older[0], &pt_older[1], &volume_probes, &volume_light[0], &volume_light[1], &volume_light[2], &volume_direction[0], &volume_direction[1], &volume_direction[2], &volume_shadow[0], &volume_shadow[1], &volume_shadow[2], &volume_reach[0], &volume_reach[1], &volume_reach[2], &fog_shadow, &fog_far }) {
 		if (r->is_valid()) {
 			rd->free_rid(*r);
 			*r = RID();
@@ -5326,12 +5372,13 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		const int probes = PhysXGIView::VOLUME_LEVELS * PhysXGIView::VOLUME_SIZE[0] * PhysXGIView::VOLUME_SIZE[1] * PhysXGIView::VOLUME_SIZE[2];
 		_dispatch(rd, PASS_VOLUME, uniforms, Size2i(512, probes / 512), &volume, sizeof(volume));
 
-		// The fog's: those lights reaching each of its froxels, on the grid it had last frame (its size rarely changes;
-		// the fog checks it's the same before reading it).
+		// The fog's: the farthest surface each froxel column's pixels show, and those lights reaching each froxel, on the
+		// grid it had last frame (its size rarely changes; the fog checks it's the same before reading them).
 		RendererSceneRenderRD *scene_render = RendererSceneRenderRD::get_singleton();
 		const RID env = p_render_data->get_environment();
 		published.froxel_shadow = RID();
-		if (env.is_valid() && scene_render->environment_get_volumetric_fog_enabled(env) && buffers->has_custom_data(RB_SCOPE_FOG) && volume.lights[1] > volume.lights[0] && !projection.is_orthogonal()) {
+		published.froxel_far = RID();
+		if (env.is_valid() && scene_render->environment_get_volumetric_fog_enabled(env) && buffers->has_custom_data(RB_SCOPE_FOG) && !projection.is_orthogonal()) {
 			Ref<RendererRD::Fog::VolumetricFog> fog = buffers->get_custom_data(RB_SCOPE_FOG);
 			const Vector3i size(fog->width, fog->height, fog->depth);
 			if (v.fog_shadow.is_null() || v.fog_shadow_size != size) {
@@ -5347,6 +5394,13 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 				tf.depth = size.z;
 				v.fog_shadow = rd->texture_create(tf, RD::TextureView());
 				v.fog_shadow_size = size;
+				if (v.fog_far.is_valid()) {
+					rd->free_rid(v.fog_far);
+				}
+				tf.texture_type = RD::TEXTURE_TYPE_2D;
+				tf.format = RD::DATA_FORMAT_R32_SFLOAT;
+				tf.depth = 1;
+				v.fog_far = rd->texture_create(tf, RD::TextureView());
 			}
 			// The fog's frustum, as Fog::volumetric_fog_update makes it.
 			const float fog_end = scene_render->environment_get_volumetric_fog_length(env);
@@ -5371,10 +5425,15 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			froxels.depth[1] = scene_render->environment_get_volumetric_fog_detail_spread(env);
 			froxels.lights[0] = volume.lights[0];
 			froxels.lights[1] = volume.lights[1];
-			Vector<RD::Uniform> fog_uniforms = { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 30, v.fog_shadow) };
+			const int32_t columns[4] = { size.x, size.y, 0, 0 };
+			_dispatch(rd, PASS_FOG_FAR, { sampled(0, nearest_sampler, depth), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 31, v.fog_far) }, Size2i(size.x * 8, size.y * 8), columns, sizeof(columns));
+			Vector<RD::Uniform> fog_uniforms = { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 30, v.fog_shadow), sampled(23, nearest_sampler, v.fog_far) };
 			const int count = size.x * size.y * size.z;
-			_dispatch(rd, PASS_FOG_SHADOW, fog_uniforms, Size2i(512, (count + 511) / 512), &froxels, sizeof(froxels));
+			if (volume.lights[1] > volume.lights[0]) {
+				_dispatch(rd, PASS_FOG_SHADOW, fog_uniforms, Size2i(512, (count + 511) / 512), &froxels, sizeof(froxels));
+			}
 			published.froxel_shadow = v.fog_shadow;
+			published.froxel_far = v.fog_far;
 			for (int i = 0; i < 3; i++) {
 				published.froxel_size[i] = size[i];
 			}

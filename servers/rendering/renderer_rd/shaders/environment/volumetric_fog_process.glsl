@@ -196,7 +196,7 @@ layout(set = 0, binding = 15, std140) uniform Params {
 	vec4 gi_volume_hi[3];
 	vec3 gi_volume_origin; // the camera's position
 	uint gi_volume_shadow_channels;
-	uint gi_volume_froxel_shadow; // 1: the traced shadows are per froxel (gi_volume_froxels)
+	uint gi_volume_froxel_shadow; // 1: gi_volume_froxels and gi_volume_froxel_far are for this grid
 	uint gi_volume_pad0;
 	uint gi_volume_pad1;
 	uint gi_volume_pad2;
@@ -211,6 +211,7 @@ layout(set = 1, binding = 1) uniform sampler gi_volume_sampler; // linear, repea
 layout(set = 1, binding = 2) uniform texture3D gi_volume_shadow[3];
 layout(set = 1, binding = 3) uniform texture3D gi_volume_froxels; // per froxel, the traced shadows (a channel each)
 layout(set = 1, binding = 4) uniform texture3D gi_volume_reach[3]; // per probe, how far it sees along each axis
+layout(set = 1, binding = 5) uniform texture2D gi_volume_froxel_far; // per froxel column, its pixels' farthest surface
 
 // How much of world point p's result level i gives (the finest level holding p, blended into the next over its last
 // two probes), and where p is in its textures.
@@ -460,6 +461,17 @@ void main() {
 			view_pos.y = -view_pos.y;
 		}
 	}
+
+#ifdef ENABLE_GI_VOLUME
+	if (params.gi_volume_froxel_shadow != 0u) {
+		// Lit in front of the farthest surface the froxel's pixels show: past it, none of them sees it (behind a wall,
+		// what's outside would light the fog before it).
+		float most = texelFetch(sampler2D(gi_volume_froxel_far, gi_volume_sampler), pos.xy, 0).r * 0.99 - 0.02;
+		if (-view_pos.z > most) {
+			view_pos *= max(most, 0.01) / -view_pos.z;
+		}
+	}
+#endif
 
 	uint cluster_z = uint(clamp((abs(view_pos.z) / params.z_far) * 32.0, 0.0, 31.0));
 
