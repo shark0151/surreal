@@ -4289,6 +4289,7 @@ void main() {
 		imageStore(light2, t, l);
 		imageStore(direction2, t, o);
 		imageStore(shadow2, t, seen);
+		imageStore(reach2, t, reach);
 	}
 }
 )",
