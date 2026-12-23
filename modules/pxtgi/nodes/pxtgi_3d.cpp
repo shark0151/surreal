@@ -77,225 +77,7 @@
 
 #include <algorithm>
 
-int PXTGI3D::users = 0;
 uint64_t PXTGI3D::versions = 0;
-
-namespace {
-
-RID hook_shader;
-
-// The binding layout of Godot's gi.glsl, declared exactly (every binding used, so none is stripped), so the uniform
-// sets process_gi builds for its own shader bind to this one too. @VRS@ is replaced with the VRS image binding when the
-// GPU supports VRS: Godot then builds its uniform set against the VRS variant.
-const char *HOOK_SHADER = R"(
-#[compute]
-#version 450
-
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
-
-layout(constant_id = 0) const bool sc_half_res = false;
-layout(constant_id = 1) const bool sc_use_full_projection_matrix = false;
-layout(constant_id = 2) const bool sc_use_vrs = false;
-
-layout(set = 0, binding = 1) uniform texture3D sdf_cascades[8];
-layout(set = 0, binding = 2) uniform texture3D light_cascades[8];
-layout(set = 0, binding = 3) uniform texture3D aniso0_cascades[8];
-layout(set = 0, binding = 4) uniform texture3D aniso1_cascades[8];
-layout(set = 0, binding = 5) uniform texture3D occlusion_texture;
-layout(set = 0, binding = 6) uniform sampler linear_sampler;
-layout(set = 0, binding = 7) uniform sampler linear_sampler_with_mipmaps;
-layout(rgba16f, set = 0, binding = 9) uniform restrict writeonly image2D ambient_buffer;
-layout(rgba16f, set = 0, binding = 10) uniform restrict writeonly image2D reflection_buffer;
-layout(set = 0, binding = 11) uniform texture2DArray lightprobe_texture;
-layout(set = 0, binding = 12) uniform texture2D depth_buffer;
-layout(set = 0, binding = 13) uniform texture2D normal_roughness_buffer;
-layout(set = 0, binding = 14) uniform utexture2D voxel_gi_buffer;
-struct ProbeCascadeData {
-	vec3 position;
-	float to_probe;
-	ivec3 probe_world_offset;
-	float to_cell;
-	vec3 pad;
-	float exposure_normalization;
-};
-layout(set = 0, binding = 15, std140) uniform SDFGI {
-	vec3 grid_size;
-	uint max_cascades;
-	bool use_occlusion;
-	int probe_axis_size;
-	float probe_to_uvw;
-	float normal_bias;
-	vec3 lightprobe_tex_pixel_size;
-	float energy;
-	vec3 lightprobe_uv_offset;
-	float y_mult;
-	vec3 occlusion_clamp;
-	uint pad3;
-	vec3 occlusion_renormalize;
-	uint pad4;
-	vec3 cascade_probe_size;
-	uint pad5;
-	ProbeCascadeData cascades[8];
-}
-sdfgi;
-struct VoxelGIData {
-	mat4 xform;
-	vec3 bounds;
-	float dynamic_range;
-	float bias;
-	float normal_bias;
-	bool blend_ambient;
-	uint mipmaps;
-	vec3 pad;
-	float exposure_normalization;
-};
-layout(set = 0, binding = 16, std140) uniform VoxelGIs {
-	VoxelGIData data[8];
-}
-voxel_gi_instances;
-layout(set = 0, binding = 17) uniform texture3D voxel_gi_textures[8];
-layout(set = 0, binding = 18, std140) uniform SceneData {
-	mat4x4 inv_projection[2];
-	mat4x4 cam_transform;
-	vec4 eye_offset[2];
-	ivec2 screen_size;
-	float pad1;
-	float pad2;
-}
-scene_data;
-@VRS@
-
-layout(push_constant, std430) uniform Params {
-	uint max_voxel_gi_instances;
-	bool high_quality_vct;
-	bool orthogonal;
-	uint view_index;
-	vec4 proj_info;
-	float z_near;
-	float z_far;
-	float pad2;
-	float pad3;
-}
-params;
-
-vec3 view_position(ivec2 screen_pos) {
-	float depth = texelFetch(sampler2D(depth_buffer, linear_sampler), screen_pos, 0).r;
-	if (sc_use_full_projection_matrix) {
-		vec4 pos = vec4((2.0 * vec2(screen_pos) / vec2(scene_data.screen_size)) - 1.0, depth, 1.0);
-		pos = scene_data.inv_projection[params.view_index] * pos;
-		return pos.xyz / pos.w;
-	}
-	vec3 pos;
-	pos.z = depth * 2.0 - 1.0;
-	if (params.orthogonal) {
-		pos.z = -(pos.z * (params.z_far - params.z_near) - (params.z_far + params.z_near)) / 2.0;
-	} else {
-		pos.z = 2.0 * params.z_near * params.z_far / (params.z_far + params.z_near + pos.z * (params.z_far - params.z_near));
-	}
-	pos.z = -pos.z;
-	pos.xy = vec2(screen_pos) * params.proj_info.xy + params.proj_info.zw;
-	if (!params.orthogonal) {
-		pos.xy *= pos.z;
-	}
-	pos.y = -pos.y;
-	return pos;
-}
-
-// Never true (Godot's view index is 0 or 1): keeps every binding in the compiled shader so the layout matches.
-void keep_bindings(ivec2 pos) {
-	if (params.view_index == 0xFFFFFFFFu) {
-		vec4 k = texture(sampler3D(sdf_cascades[0], linear_sampler), vec3(0.0)) + texture(sampler3D(light_cascades[0], linear_sampler), vec3(0.0)) +
-				texture(sampler3D(aniso0_cascades[0], linear_sampler), vec3(0.0)) + texture(sampler3D(aniso1_cascades[0], linear_sampler), vec3(0.0)) +
-				texture(sampler3D(occlusion_texture, linear_sampler_with_mipmaps), vec3(0.0)) + texture(sampler2DArray(lightprobe_texture, linear_sampler), vec3(0.0)) +
-				texture(sampler2D(normal_roughness_buffer, linear_sampler), vec2(0.0)) + vec4(texelFetch(usampler2D(voxel_gi_buffer, linear_sampler), ivec2(0), 0)) +
-				vec4(sdfgi.grid_size, sdfgi.energy) + voxel_gi_instances.data[0].xform[0] + texture(sampler3D(voxel_gi_textures[0], linear_sampler), vec3(0.0)) + scene_data.eye_offset[0] @VRS_USE@;
-		imageStore(reflection_buffer, pos, k);
-	}
-}
-
-void main() {
-	ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
-	if (sc_half_res) {
-		pos <<= 1;
-	}
-	if (any(greaterThanEqual(pos, scene_data.screen_size))) {
-		return;
-	}
-	keep_bindings(pos);
-	// Nothing else: the module's PhysXGIEffect already wrote this frame's GI into these buffers, before the opaque
-	// pass; this step only has to leave them alone.
-}
-)";
-
-Vector<RD::PipelineSpecializationConstant> specialization(int p_variation) {
-	Vector<RD::PipelineSpecializationConstant> constants;
-	for (int i = 0; i < 3; i++) {
-		RD::PipelineSpecializationConstant sc;
-		sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL;
-		sc.constant_id = i;
-		sc.bool_value = (p_variation & (1 << i)) != 0;
-		constants.push_back(sc);
-	}
-	return constants;
-}
-
-} // namespace
-
-// On the render thread.
-void PXTGI3D::_install() {
-	RendererSceneRenderRD *scene_render = RendererSceneRenderRD::get_singleton();
-	RenderingDevice *rd = RenderingDevice::get_singleton();
-	ERR_FAIL_COND(scene_render == nullptr || rd == nullptr);
-	RendererRD::GI *gi = scene_render->get_gi();
-	if (hook_shader.is_null()) {
-		const bool vrs = scene_render->is_vrs_supported();
-		String source = String(HOOK_SHADER)
-								.replace("@VRS@", vrs ? "layout(r8ui, set = 0, binding = 19) uniform restrict readonly uimage2D vrs_buffer;" : "")
-								.replace("@VRS_USE@", vrs ? "+ vec4(imageLoad(vrs_buffer, ivec2(0)))" : "");
-		Ref<RDShaderFile> file;
-		file.instantiate();
-		ERR_FAIL_COND_MSG(file->parse_versions_from_text(source) != OK, "PXTGI3D: the hook shader failed to parse.");
-		Ref<RDShaderSPIRV> spirv = file->get_spirv();
-		ERR_FAIL_COND(spirv.is_null());
-		const String err = spirv->get_stage_compile_error(RD::SHADER_STAGE_COMPUTE);
-		ERR_FAIL_COND_MSG(!err.is_empty(), "PXTGI3D: " + err);
-		hook_shader = rd->shader_create_from_spirv(file->get_spirv_stages());
-		ERR_FAIL_COND(hook_shader.is_null());
-	}
-	for (int v = 0; v < RendererRD::GI::SHADER_SPECIALIZATION_VARIATIONS; v++) {
-		for (int mode : { RendererRD::GI::MODE_SDFGI, RendererRD::GI::MODE_COMBINED, RendererRD::GI::MODE_COMBINED_WITHOUT_SAMPLER }) {
-			gi->pipelines[v][mode].create_compute_pipeline(hook_shader, specialization(v));
-		}
-	}
-	print_verbose("PXTGI3D: GI step hooked.");
-}
-
-// On the render thread: Godot's own pipelines back, exactly as GI::init builds them.
-void PXTGI3D::_uninstall() {
-	RendererSceneRenderRD *scene_render = RendererSceneRenderRD::get_singleton();
-	if (scene_render == nullptr) {
-		return;
-	}
-	RendererRD::GI *gi = scene_render->get_gi();
-	const int variant_base = scene_render->is_vrs_supported() ? RendererRD::GI::MODE_MAX : 0;
-	for (int v = 0; v < RendererRD::GI::SHADER_SPECIALIZATION_VARIATIONS; v++) {
-		for (int mode : { RendererRD::GI::MODE_SDFGI, RendererRD::GI::MODE_COMBINED, RendererRD::GI::MODE_COMBINED_WITHOUT_SAMPLER }) {
-			gi->pipelines[v][mode].create_compute_pipeline(gi->shader.version_get_shader(gi->shader_version, variant_base + mode), specialization(v));
-		}
-	}
-	print_verbose("PXTGI3D: GI step restored.");
-}
-
-// At shutdown: the do-nothing shader (Godot's own GI step is back by then).
-void PXTGI3D::free_shared() {
-	godot_physx_run_on_render_thread([]() {
-		RenderingDevice *rd = RenderingDevice::get_singleton();
-		if (hook_shader.is_valid() && rd) {
-			rd->free_rid(hook_shader);
-		}
-		hook_shader = RID();
-	});
-}
 
 void PXTGI3D::_attach() {
 	if (attached_world.is_valid() || !is_inside_world()) {
@@ -309,18 +91,13 @@ void PXTGI3D::_attach() {
 	attached_world = world->get_instance_id();
 }
 
-// In the world and visible: deliver the GI (the first such node hooks Godot's GI step).
+// In the world and visible: deliver the GI.
 void PXTGI3D::_activate() {
 	if (active) {
 		return;
 	}
 	active = true;
 	_attach();
-	if (users++ == 0) {
-		RenderingServer::get_singleton()->environment_set_sdfgi_ray_count(RSE::ENV_SDFGI_RAY_COUNT_4);
-		RenderingServer::get_singleton()->environment_set_sdfgi_frames_to_update_light(RSE::ENV_SDFGI_UPDATE_LIGHT_IN_16_FRAMES);
-		RenderingServer::get_singleton()->call_on_render_thread(callable_mp_static(&PXTGI3D::_install));
-	}
 	// What's tracked is found by one walk on the first update, then kept up to date from the tree's signals.
 	tracked_root = ObjectID();
 	get_tree()->connect("node_added", callable_mp(this, &PXTGI3D::_node_added));
@@ -329,7 +106,7 @@ void PXTGI3D::_activate() {
 	set_physics_process_internal(true);
 }
 
-// Out of the world or hidden: Godot's own GI back (the last such node restores its GI step).
+// Out of the world or hidden: Godot's own GI back.
 void PXTGI3D::_deactivate() {
 	if (!active) {
 		return;
@@ -346,22 +123,10 @@ void PXTGI3D::_deactivate() {
 	looks.clear();
 	tracked_root = ObjectID();
 	_detach();
-	if (--users == 0) {
-		RenderingServer::get_singleton()->call_on_render_thread(callable_mp_static(&PXTGI3D::_uninstall));
-		// SDFGI's probe ray count and light update rate are global: the project's own back (as Godot reads them at
-		// start), or a scene using SDFGI after PXTGI would keep the cheapest ones set above.
-		RenderingServer::get_singleton()->environment_set_sdfgi_ray_count(RSE::EnvironmentSDFGIRayCount(CLAMP(int(GLOBAL_GET("rendering/global_illumination/sdfgi/probe_ray_count")), 0, int(RSE::ENV_SDFGI_RAY_COUNT_MAX) - 1)));
-		RenderingServer::get_singleton()->environment_set_sdfgi_frames_to_update_light(RSE::EnvironmentSDFGIFramesToUpdateLight(CLAMP(int(GLOBAL_GET("rendering/global_illumination/sdfgi/frames_to_update_lights")), 0, int(RSE::ENV_SDFGI_UPDATE_LIGHT_MAX) - 1)));
-	}
 }
 
 void PXTGI3D::_detach() {
 	PhysXGIEffect::remove_settings(get_instance_id());
-	// The environment's own SDFGI settings back (setting a property re-sends them all).
-	if (environment.is_valid()) {
-		environment->set_sdfgi_enabled(environment->is_sdfgi_enabled());
-		environment.unref();
-	}
 	if (attached_world.is_valid()) {
 		PhysXGIEffect::detach_world(attached_world);
 		attached_world = ObjectID();
@@ -2662,17 +2427,6 @@ void PXTGI3D::_publish() {
 	s.light_change_age = light_change_age;
 	PhysXGIEffect::set_settings(get_instance_id(), s);
 	_update_traced_shadows();
-	// SDFGI is only the switch that makes surfaces read the GI buffer: on, at its cheapest (one cascade of 8 m cells,
-	// so a moving camera rarely makes it re-voxelize).
-	Ref<Environment> env = camera && camera->get_environment().is_valid() ? camera->get_environment() : get_world_3d()->get_environment();
-	if (environment.is_valid() && environment != env) {
-		environment->set_sdfgi_enabled(environment->is_sdfgi_enabled());
-	}
-	environment = env;
-	if (env.is_valid()) {
-		RenderingServer::get_singleton()->environment_set_sdfgi(env->get_rid(), true, 1, 8.0f, RSE::ENV_SDFGI_Y_SCALE_100_PERCENT, false, 0.0f, false, 1.0f, 1.1f, 1.1f);
-	}
-
 	// Anything that changes the light (shapes moved, lights, settings) means converging again.
 	uint32_t h = hash_murmur3_one_64(s.primitives_version);
 	h = hash_murmur3_one_float(s.intensity, h);

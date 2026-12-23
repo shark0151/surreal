@@ -42,18 +42,14 @@
 #include "scene/resources/immediate_mesh.h"
 
 // PXTGI (experimental): the module's own per-pixel global illumination, traced on screen and then against the physics
-// shapes, delivered through Forward+'s stock GI path. With SDFGI enabled, every surface shader reads Godot's per-pixel
-// GI buffer and multiplies it by its albedo. PhysXGIEffect writes that buffer before the opaque pass; while a visible
-// PXTGI3D is in the tree, Godot's own GI step (which would overwrite it) runs a do-nothing shader with the same binding
-// layout instead, and SDFGI is kept to its cheapest settings (it is only the switch that makes surfaces read the
-// buffer). Hidden or gone, Godot's pipelines and the environment's own SDFGI settings are restored.
+// shapes, delivered through Forward+'s stock GI path: PhysXGIEffect writes Godot's per-pixel GI buffer before the
+// opaque pass (COMPOSITOR_EFFECT_FLAG_PROVIDES_GI), and every opaque surface multiplies it by its albedo.
 class CollisionShape3D;
 class MeshInstance3D;
 
 class PXTGI3D : public Node3D {
 	GDCLASS(PXTGI3D, Node3D);
 
-	static int users;
 	// Where every node's primitives and geometry versions come from: the GPU side has one set of buffers and uploads
 	// only when the version it's handed differs from the last, so two nodes (two editor tabs, one leaving the world)
 	// counting each from 0 could hand it the same number for different data, and keep the other scene's buffers.
@@ -159,7 +155,6 @@ class PXTGI3D : public Node3D {
 	const GeometryBlock *_geometry_for(const CollisionShape3D *p_node, uint64_t &r_key, bool p_whole = false);
 	LocalVector<ShapeEntry> shapes;
 	LocalVector<ObjectID> suns; // every DirectionalLight3D: the brightest one drawn on surfaces is the sun, chosen each frame
-	Ref<Environment> environment; // the one whose SDFGI is the switch, given its own settings back on leaving
 	uint32_t last_hash = 0; // what was published last: a change means the GI has to converge again
 	// What gives off light (which lights and emitters, how bright; not where, as moving lamps change it every frame),
 	// and how many frames ago that last changed: the GI follows quickly for a while after.
@@ -252,15 +247,9 @@ class PXTGI3D : public Node3D {
 	bool _entry_frame(int p_index, Transform3D &r_to_world, AABB &r_local) const;
 	void _update_primitives(PhysXGIEffect::Snapshot &r_snapshot);
 
-	static void _install();
-	static void _uninstall();
 	static void _set_traced_shadow(RID p_light, bool p_traced);
 	void _update_traced_shadows();
 
-public:
-	static void free_shared();
-
-private:
 	bool active = false; // in the world and visible: delivering the GI
 	void _activate();
 	void _deactivate();

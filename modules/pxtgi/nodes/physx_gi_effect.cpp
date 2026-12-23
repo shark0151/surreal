@@ -4264,6 +4264,7 @@ PhysXGIEffect::PhysXGIEffect() {
 	set_effect_callback_type(EFFECT_CALLBACK_TYPE_PRE_OPAQUE);
 	set_needs_normal_roughness(true);
 	set_needs_motion_vectors(true);
+	RenderingServer::get_singleton()->compositor_effect_set_flag(get_rid(), RSE::COMPOSITOR_EFFECT_FLAG_PROVIDES_GI, true);
 	RenderingServer::get_singleton()->compositor_effect_set_callback(get_rid(), RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_OPAQUE, callable_mp(this, &PhysXGIEffect::_render));
 }
 
@@ -4488,10 +4489,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	if (!buffers->has_texture(clustered_scope, normal_name)) {
 		return;
 	}
-	// Godot's GI step makes the GI buffers on its first run after the render buffers are (re)made, which is after this:
-	// left to it, they'd be made on a frame this didn't write them, and its own step is the do-nothing hook, so the
-	// surfaces would read a new texture never written (on Vulkan whatever its memory held: a frame of colored noise each
-	// time the viewport is resized). Made here instead, as Godot makes them, and written below; its step then keeps them.
+	// The GI buffers, made as Godot's own GI step would (it doesn't run: this provides the GI).
 	if (!buffers->has_texture(gi_scope, ambient_name)) {
 		RendererRD::GI *gi = RendererSceneRenderRD::get_singleton()->get_gi();
 		const bool half = gi->half_resolution;

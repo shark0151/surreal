@@ -46,6 +46,5 @@ void initialize_pxtgi_module(ModuleInitializationLevel p_level) {
 void uninitialize_pxtgi_module(ModuleInitializationLevel p_level) {
 	if (p_level == MODULE_INITIALIZATION_LEVEL_SCENE) {
 		PhysXGIEffect::free_shared();
-		PXTGI3D::free_shared();
 	}
 }

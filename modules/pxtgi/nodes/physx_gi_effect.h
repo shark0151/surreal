@@ -104,10 +104,10 @@ public:
 };
 
 // PXTGI's GPU side, computed before the opaque pass (PRE_OPAQUE) and written into Godot's per-pixel GI buffer, which
-// every Forward+ surface shader multiplies by its albedo (PXTGI3D stops Godot's own GI step from overwriting it). The
-// visible pixels are path traced against the collision shapes, a share of them a frame, a hit taking the light last
-// frame's image showed there or else a radiance cache's; filtered along depth and normals. Plus traced reflections and
-// traced shadows, the emissives' direct light among them.
+// every Forward+ surface shader multiplies by its albedo (COMPOSITOR_EFFECT_FLAG_PROVIDES_GI: Godot's own GI step
+// doesn't run). The visible pixels are path traced against the collision shapes, a share of them a frame, a hit taking
+// the light last frame's image showed there or else a radiance cache's; filtered along depth and normals. Plus traced
+// reflections and traced shadows, the emissives' direct light among them.
 class PhysXGIEffect : public CompositorEffect {
 	GDCLASS(PhysXGIEffect, CompositorEffect);
 
