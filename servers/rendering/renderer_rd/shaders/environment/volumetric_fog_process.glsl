@@ -209,7 +209,7 @@ params;
 layout(set = 1, binding = 0) uniform texture3D gi_volume_light[3];
 layout(set = 1, binding = 1) uniform sampler gi_volume_sampler; // linear, repeat
 layout(set = 1, binding = 2) uniform texture3D gi_volume_shadow[3];
-layout(set = 1, binding = 3) uniform texture3D gi_volume_froxels; // per froxel, the traced shadows (a channel each)
+layout(set = 1, binding = 3) uniform texture3D gi_volume_froxels; // per froxel: rgb the traced shadows (a channel each), a the GI's visibility
 layout(set = 1, binding = 4) uniform texture3D gi_volume_reach[3]; // per probe, how far it sees along each axis
 layout(set = 1, binding = 5) uniform texture2D gi_volume_froxel_far; // per froxel column: its pixels' farthest and nearest surface, each with its screen position
 layout(set = 1, binding = 6) uniform texture2D gi_volume_froxel_far_prev; // gi_volume_froxel_far as it was last frame
@@ -330,7 +330,7 @@ vec4 gi_volume_at(vec3 p, uint p_bits) {
 // the froxel, else from the probes (all where they have none).
 float gi_volume_lit(vec3 p, ivec3 p_froxel, uint p_bits) {
 	uint channel = (params.gi_volume_shadow_channels >> (4u * ((p_bits & 0xFFu) - 1u))) & 0xFu;
-	float lit = params.gi_volume_froxel_shadow != 0u && channel != 0u ? texelFetch(sampler3D(gi_volume_froxels, gi_volume_sampler), p_froxel, 0)[channel - 1u] : gi_volume_at(p, p_bits).a;
+	float lit = params.gi_volume_froxel_shadow != 0u && channel != 0u && channel < 4u ? texelFetch(sampler3D(gi_volume_froxels, gi_volume_sampler), p_froxel, 0)[channel - 1u] : gi_volume_at(p, p_bits).a;
 	return mix(1.0, lit, float((p_bits >> 8u) & 0xFFu) / 255.0);
 }
 #endif
@@ -1033,6 +1033,9 @@ void main() {
 			if (gi_volume_two) {
 				vec3 near_gi = gi_volume_at(gi_volume_near, 0u).rgb;
 				gi = dot(near_gi, vec3(0.2126, 0.7152, 0.0722)) < dot(gi, vec3(0.2126, 0.7152, 0.0722)) ? near_gi : gi;
+			}
+			if (params.gi_volume_froxel_shadow != 0u) {
+				gi *= texelFetch(sampler3D(gi_volume_froxels, gi_volume_sampler), pos, 0).a;
 			}
 			total_light += gi * params.gi_inject;
 		}

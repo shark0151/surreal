@@ -217,9 +217,9 @@ public:
 		// How far each probe sees along each axis, in 31sts of a spacing: rgb for x, y, z, each + x 1 + - x 32.
 		RID reach[GI_VOLUME_LEVELS];
 		uint32_t shadow_channels = 0;
-		// Per froxel of the volumetric fog, the share of each of those lights' light (channels as shadow's) reaching its
-		// centre: for a fog of froxel_size froxels, its half size froxel_frustum (xy at the camera, zw at its far end),
-		// its length and depth spread froxel_depth. None without fog.
+		// Per froxel of the volumetric fog, the share of each of the first three of those lights' light (channels as
+		// shadow's) reaching its centre, and (a) of the volume's light: for a fog of froxel_size froxels, its half size
+		// froxel_frustum (xy at the camera, zw at its far end), its length and depth spread froxel_depth. None without fog.
 		RID froxel_shadow;
 		RID froxel_far_prev; // froxel_far as it was last frame (where the fog's history comes from)
 		RID froxel_far; // per froxel column: the farthest and nearest surface its pixels show (linear depth), each with its screen position
