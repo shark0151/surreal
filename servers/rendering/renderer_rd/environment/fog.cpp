@@ -1069,8 +1069,13 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 	// Else the GI volume, from an effect providing the GI.
 	bool using_gi_volume = !using_sdfgi && p_settings.gi_volume != nullptr;
 
+	RID froxel_shadow;
 	if (using_gi_volume) {
-		bool same = fog->gi_volume_uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(fog->gi_volume_uniform_set);
+		froxel_shadow = p_settings.gi_volume->froxel_shadow;
+		if (froxel_shadow.is_null() || !RD::get_singleton()->texture_is_valid(froxel_shadow)) {
+			froxel_shadow = RendererRD::TextureStorage::get_singleton()->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_3D_WHITE);
+		}
+		bool same = fog->gi_volume_uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(fog->gi_volume_uniform_set) && fog->gi_volume_textures[RenderSceneBuffersRD::GI_VOLUME_LEVELS * 2] == froxel_shadow;
 		for (int i = 0; i < RenderSceneBuffersRD::GI_VOLUME_LEVELS; i++) {
 			same = same && fog->gi_volume_textures[i * 2] == p_settings.gi_volume->light[i] && fog->gi_volume_textures[i * 2 + 1] == p_settings.gi_volume->shadow[i];
 		}
@@ -1094,6 +1099,12 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 			uniforms.push_back(u);
 			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 1, material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED)));
 			uniforms.push_back(shadow);
+			RD::Uniform froxels;
+			froxels.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+			froxels.binding = 3;
+			froxels.append_id(froxel_shadow);
+			fog->gi_volume_textures[RenderSceneBuffersRD::GI_VOLUME_LEVELS * 2] = froxel_shadow;
+			uniforms.push_back(froxels);
 			fog->gi_volume_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, volumetric_fog.process_shader.version_get_shader(volumetric_fog.process_shader_version, _get_fog_process_variant(VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_GI_VOLUME)), 1);
 		}
 	}
@@ -1212,6 +1223,17 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 	params.gi_volume_origin[1] = p_cam_transform.origin.y;
 	params.gi_volume_origin[2] = p_cam_transform.origin.z;
 	params.gi_volume_shadow_channels = using_gi_volume ? p_settings.gi_volume->shadow_channels : 0;
+	// The froxels' traced shadows, if made for this very grid.
+	params.gi_volume_froxel_shadow = 0;
+	if (using_gi_volume && p_settings.gi_volume->froxel_shadow == froxel_shadow) {
+		const RenderSceneBuffersRD::GIVolume &gv = *p_settings.gi_volume;
+		const float frustum[4] = { fog_near_size.x, fog_near_size.y, fog_far_size.x, fog_far_size.y };
+		bool same = gv.froxel_size[0] == int32_t(fog->width) && gv.froxel_size[1] == int32_t(fog->height) && gv.froxel_size[2] == int32_t(fog->depth) && Math::is_equal_approx(gv.froxel_depth[0], fog_end) && Math::is_equal_approx(gv.froxel_depth[1], fog->spread);
+		for (int i = 0; i < 4; i++) {
+			same = same && Math::is_equal_approx(gv.froxel_frustum[i], frustum[i]);
+		}
+		params.gi_volume_froxel_shadow = same ? 1 : 0;
+	}
 
 	RD::get_singleton()->draw_command_begin_label("Render Volumetric Fog");
 

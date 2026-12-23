@@ -215,6 +215,13 @@ public:
 		RID direction[GI_VOLUME_LEVELS];
 		RID shadow[GI_VOLUME_LEVELS];
 		uint32_t shadow_channels = 0;
+		// Per froxel of the volumetric fog, the share of each of those lights' light (channels as shadow's) reaching its
+		// centre: for a fog of froxel_size froxels, its half size froxel_frustum (xy at the camera, zw at its far end),
+		// its length and depth spread froxel_depth. None without fog.
+		RID froxel_shadow;
+		int32_t froxel_size[3] = {};
+		float froxel_frustum[4] = {};
+		float froxel_depth[2] = {};
 		float lo[GI_VOLUME_LEVELS][4] = {};
 		float hi[GI_VOLUME_LEVELS][4] = {};
 		bool is_valid() const { return hi[0][3] > 0.5f; }

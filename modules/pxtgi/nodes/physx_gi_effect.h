@@ -104,6 +104,8 @@ public:
 	RID volume_light[VOLUME_LEVELS];
 	RID volume_direction[VOLUME_LEVELS];
 	RID volume_shadow[VOLUME_LEVELS];
+	RID fog_shadow; // PASS_FOG_SHADOW's, at the fog's froxel count (fog_shadow_size)
+	Vector3i fog_shadow_size;
 
 	void ensure(RenderingDevice *p_rd, const Size2i &p_frame, int p_trace_shift);
 	void ensure_volume(RenderingDevice *p_rd);
@@ -269,6 +271,7 @@ private:
 		PASS_CAP,
 		PASS_PT_HOLD,
 		PASS_VOLUME,
+		PASS_FOG_SHADOW,
 		PASS_COUNT,
 	};
 	static constexpr uint32_t REFERENCE_PATHS = 4096; // per pixel, then the reference stops tracing

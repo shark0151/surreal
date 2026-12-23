@@ -37,6 +37,7 @@
 #include "core/os/os.h"
 #include "scene/3d/camera_3d.h"
 #include "scene/resources/3d/world_3d.h"
+#include "servers/rendering/renderer_rd/environment/fog.h"
 #include "servers/rendering/renderer_rd/environment/sky.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
@@ -1109,6 +1110,20 @@ float scene_exit(vec3 x, vec3 d) {
 	return max(min(min(far_t.x, far_t.y), far_t.z), 0.0) + 1.0;
 }
 
+// Whether a traced shadow layer's light (f.shadow_light_pos) reaches world point x (1) or not (0), toward the point of
+// it xi picks (over a sun's angular size, a light's radius). 1 out of its range, where it gives nothing.
+float light_reaches(vec3 x, int layer, vec2 xi) {
+	vec4 lp = f.shadow_light_pos[layer];
+	vec3 to = lp.w <= 0.0 ? lp.xyz : lp.xyz - x;
+	float dist = length(to);
+	if (lp.w > 0.0 && dist >= lp.w) {
+		return 1.0;
+	}
+	vec3 picked = to + across(to / max(dist, 1e-4)) * (f.shadow_light_size[layer >> 2][layer & 3] * sqrt(xi.x) * vec2(cos(6.2831853 * xi.y), sin(6.2831853 * xi.y)));
+	vec3 d = normalize(picked);
+	return blocked(x, d, lp.w <= 0.0 ? scene_exit(x, d) : length(picked) - 0.01) ? 0.0 : 1.0;
+}
+
 // The radiance cache. A cell's hash picks its entry in the lookup table, which holds its slot (low 17 bits) and a
 // fingerprint of its key (high 15; 0: empty): found in one read, no search. A hash another cell holds has no cell.
 // Before the table, cache_keys holds each slot's key (odd; 0: free) and lookup entry, the freed slots' stack and its
@@ -1966,7 +1981,7 @@ float ray_weight(vec3 x, vec3 dir, vec3 n, float bright_share, vec3 h, vec3 hn, 
 }
 )";
 
-const char *SHADERS[15] = {
+const char *SHADERS[16] = {
 	// PASS_ATROUS: one pass of an edge-aware a-trous filter (3x3 taps, spaced by the pass's step) over neighbors on the
 	// same surface (the same plane, facing the same way), within a reach set by how far what lights the texel is: a
 	// fraction of its rays' harmonic mean hit distance, as an irradiance cache sizes a record's reach. Light from far away
@@ -4215,21 +4230,10 @@ void main() {
 			probe.direction.w = fresh || probe.light.a == 0.0 ? inside : mix(probe.direction.w, inside, 0.25);
 		}
 		for (int k = 0; k < 4 && pc.lights.x + k < pc.lights.y; k++) {
-			int layer = pc.lights.x + k;
-			vec4 lp = f.shadow_light_pos[layer];
-			vec3 to = lp.w <= 0.0 ? lp.xyz : lp.xyz - x;
-			float dist = length(to);
-			if (lp.w > 0.0 && dist >= lp.w) {
-				continue; // out of its range: lit or not makes no difference
-			}
 			// A point on the light, a different one each time.
-			vec3 l = to / max(dist, 1e-4);
 			float n = float(f.cache.x / period) + float(k) * 0.37;
 			vec2 xi = fract(vec2(float(h & 0xffffu), float(h >> 16u)) / 65536.0 + n * vec2(0.7548776662, 0.5698402910));
-			vec3 picked = to + across(l) * (f.shadow_light_size[layer >> 2][layer & 3] * sqrt(xi.x) * vec2(cos(6.2831853 * xi.y), sin(6.2831853 * xi.y)));
-			float reach = lp.w <= 0.0 ? scene_exit(x, normalize(picked)) : length(picked) - 0.01;
-			float lit = blocked(x, normalize(picked), reach) ? 0.0 : 1.0;
-			probe.shadow[k] = mix(probe.shadow[k], lit, max(blend, 0.125));
+			probe.shadow[k] = mix(probe.shadow[k], light_reaches(x, pc.lights.x + k, xi), max(blend, 0.125));
 		}
 		probe.at = ivec4(c, 1);
 		probes.p[index] = probe;
@@ -4261,9 +4265,57 @@ void main() {
 	}
 }
 )",
+	// PASS_FOG_SHADOW: per froxel of the volumetric fog, at its centre (the fog's own grid), whether each of the scene's
+	// first four lights with traced shadows reaches it (RenderSceneBuffersRD::gi_volume.froxel_shadow, a channel each).
+	R"(
+#[compute]
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+@COMMON@
+layout(set = 0, binding = 0) uniform sampler2D depth_tex;
+layout(set = 0, binding = 1) uniform sampler2D normal_tex;
+layout(set = 0, binding = 2) uniform sampler2D color_tex;
+layout(set = 0, binding = 21) uniform sampler2D velocity_tex;
+layout(rgba8, set = 0, binding = 30) uniform restrict writeonly image3D froxel_shadow;
+layout(push_constant, std430) uniform Params {
+	ivec4 size; // xyz: the fog's froxels; w: 1 to take a different point of each light every frame (the fog blends frames)
+	vec4 frustum; // xy: the fog's half size at the camera, zw: at its far end
+	vec4 depth; // x: the fog's length, y: its depth spread
+	ivec4 lights; // the traced shadow layers of the scene's lights: x the first, y past the last (a channel each, to 4)
+}
+pc;
+#define SCREEN_VELOCITY false
+@SCREEN@
+@WORLD@
+
+void main() {
+	uint index = gl_GlobalInvocationID.y * 512u + gl_GlobalInvocationID.x;
+	uint per_slice = uint(pc.size.x * pc.size.y);
+	ivec3 pos = ivec3(int(index % uint(pc.size.x)), int((index / uint(pc.size.x)) % uint(pc.size.y)), int(index / per_slice));
+	if (pos.z >= pc.size.z) {
+		return;
+	}
+	// The froxel's centre, as the fog places it; with jitter, a different point of it every frame, as the fog does.
+	uint h = hash_u(index ^ 0x85ebca6bu);
+	uint g = hash_u(h);
+	vec3 o = pc.size.w != 0 ? fract(vec3(float(g & 0x3ffu), float((g >> 10u) & 0x3ffu), float(g >> 20u)) / 1024.0 + float(f.cache.x) * vec3(0.8191725134, 0.6710436067, 0.5497004779)) : vec3(0.5);
+	vec3 unit = (vec3(pos) + o) / vec3(pc.size.xyz);
+	unit.z = pow(unit.z, pc.depth.y);
+	vec3 view = vec3((unit.xy * 2.0 - 1.0) * mix(pc.frustum.xy, pc.frustum.zw, vec2(unit.z)), -pc.depth.x * unit.z);
+	view.y = -view.y;
+	vec3 x = (f.view_to_world * vec4(view, 1.0)).xyz;
+	vec4 lit = vec4(1.0);
+	for (int k = 0; k < 4 && pc.lights.x + k < pc.lights.y; k++) {
+		float n = pc.size.w != 0 ? float(f.cache.x) + float(k) * 0.37 : 0.0;
+		vec2 xi = pc.size.w != 0 ? fract(vec2(float(h & 0xffffu), float(h >> 16u)) / 65536.0 + n * vec2(0.7548776662, 0.5698402910)) : vec2(0.0);
+		lit[k] = light_reaches(x, pc.lights.x + k, xi);
+	}
+	imageStore(froxel_shadow, pos, lit);
+}
+)",
 };
 
-const char *PASS_NAMES[15] = { "atrous", "reflect", "reflect temporal", "cache", "resolve", "reflect filter", "reference", "shadow", "shadow filter", "shadow prefilter", "bright", "pt trace", "cap", "pt hold", "volume" };
+const char *PASS_NAMES[16] = { "atrous", "reflect", "reflect temporal", "cache", "resolve", "reflect filter", "reference", "shadow", "shadow filter", "shadow prefilter", "bright", "pt trace", "cap", "pt hold", "volume", "fog shadow" };
 
 struct FrameData {
 	float view_to_world[16];
@@ -4489,7 +4541,7 @@ bool PhysXGIEffect::_ensure(RenderingDevice *p_rd) {
 	failed = true;
 	for (int i = 0; i < PASS_COUNT; i++) {
 		// The tracing passes twice: walking the shapes alone, and the shapes and the meshes in one loop.
-		const bool traces = i == PASS_REFLECT || i == PASS_CACHE || i == PASS_REFERENCE || i == PASS_SHADOW || i == PASS_PT_TRACE || i == PASS_VOLUME;
+		const bool traces = i == PASS_REFLECT || i == PASS_CACHE || i == PASS_REFERENCE || i == PASS_SHADOW || i == PASS_PT_TRACE || i == PASS_VOLUME || i == PASS_FOG_SHADOW;
 		for (int variant = 0; variant < (traces ? 2 : 1); variant++) {
 			Ref<RDShaderFile> file;
 			file.instantiate();
@@ -4554,7 +4606,7 @@ void PhysXGIView::free_data() {
 	if (rd == nullptr) {
 		return;
 	}
-	for (RID *r : { &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &filtered[0], &filtered[1], &guide, &fill_reach, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &front_reflect_trace, &front_reflect_accum[0], &front_reflect_accum[1], &front_reflect_depth[0], &front_reflect_depth[1], &front_reflect_filtered[0], &front_reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &shadow_raw, &shadow_sums, &shadow_guide, &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1], &pt_older[0], &pt_older[1], &volume_probes, &volume_light[0], &volume_light[1], &volume_light[2], &volume_direction[0], &volume_direction[1], &volume_direction[2], &volume_shadow[0], &volume_shadow[1], &volume_shadow[2] }) {
+	for (RID *r : { &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &filtered[0], &filtered[1], &guide, &fill_reach, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &front_reflect_trace, &front_reflect_accum[0], &front_reflect_accum[1], &front_reflect_depth[0], &front_reflect_depth[1], &front_reflect_filtered[0], &front_reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &shadow_raw, &shadow_sums, &shadow_guide, &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1], &pt_older[0], &pt_older[1], &volume_probes, &volume_light[0], &volume_light[1], &volume_light[2], &volume_direction[0], &volume_direction[1], &volume_direction[2], &volume_shadow[0], &volume_shadow[1], &volume_shadow[2], &fog_shadow }) {
 		if (r->is_valid()) {
 			rd->free_rid(*r);
 			*r = RID();
@@ -5242,6 +5294,65 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		}
 		const int probes = PhysXGIView::VOLUME_LEVELS * PhysXGIView::VOLUME_SIZE[0] * PhysXGIView::VOLUME_SIZE[1] * PhysXGIView::VOLUME_SIZE[2];
 		_dispatch(rd, PASS_VOLUME, uniforms, Size2i(512, probes / 512), &volume, sizeof(volume));
+
+		// The fog's: those lights reaching each of its froxels, on the grid it had last frame (its size rarely changes;
+		// the fog checks it's the same before reading it).
+		RendererSceneRenderRD *scene_render = RendererSceneRenderRD::get_singleton();
+		const RID env = p_render_data->get_environment();
+		published.froxel_shadow = RID();
+		if (env.is_valid() && scene_render->environment_get_volumetric_fog_enabled(env) && buffers->has_custom_data(RB_SCOPE_FOG) && volume.lights[1] > volume.lights[0] && !projection.is_orthogonal()) {
+			Ref<RendererRD::Fog::VolumetricFog> fog = buffers->get_custom_data(RB_SCOPE_FOG);
+			const Vector3i size(fog->width, fog->height, fog->depth);
+			if (v.fog_shadow.is_null() || v.fog_shadow_size != size) {
+				if (v.fog_shadow.is_valid()) {
+					rd->free_rid(v.fog_shadow);
+				}
+				RD::TextureFormat tf;
+				tf.texture_type = RD::TEXTURE_TYPE_3D;
+				tf.format = RD::DATA_FORMAT_R8G8B8A8_UNORM;
+				tf.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+				tf.width = size.x;
+				tf.height = size.y;
+				tf.depth = size.z;
+				v.fog_shadow = rd->texture_create(tf, RD::TextureView());
+				v.fog_shadow_size = size;
+			}
+			// The fog's frustum, as Fog::volumetric_fog_update makes it.
+			const float fog_end = scene_render->environment_get_volumetric_fog_length(env);
+			const Vector2 near_size = projection.get_viewport_half_extents();
+			const Vector2 far_size = near_size.lerp(projection.get_far_plane_half_extents(), (fog_end - projection.get_z_near()) / (projection.get_z_far() - projection.get_z_near()));
+			const Vector2 begin = near_size.maxf(0.001);
+			struct {
+				int32_t size[4];
+				float frustum[4];
+				float depth[4];
+				int32_t lights[4];
+			} froxels = {};
+			froxels.size[0] = size.x;
+			froxels.size[1] = size.y;
+			froxels.size[2] = size.z;
+			froxels.size[3] = scene_render->environment_get_volumetric_fog_temporal_reprojection(env) ? 1 : 0;
+			froxels.frustum[0] = begin.x;
+			froxels.frustum[1] = begin.y;
+			froxels.frustum[2] = far_size.x;
+			froxels.frustum[3] = far_size.y;
+			froxels.depth[0] = fog_end;
+			froxels.depth[1] = scene_render->environment_get_volumetric_fog_detail_spread(env);
+			froxels.lights[0] = volume.lights[0];
+			froxels.lights[1] = volume.lights[1];
+			Vector<RD::Uniform> fog_uniforms = { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 30, v.fog_shadow) };
+			const int count = size.x * size.y * size.z;
+			_dispatch(rd, PASS_FOG_SHADOW, fog_uniforms, Size2i(512, (count + 511) / 512), &froxels, sizeof(froxels));
+			published.froxel_shadow = v.fog_shadow;
+			for (int i = 0; i < 3; i++) {
+				published.froxel_size[i] = size[i];
+			}
+			for (int i = 0; i < 4; i++) {
+				published.froxel_frustum[i] = froxels.frustum[i];
+			}
+			published.froxel_depth[0] = froxels.depth[0];
+			published.froxel_depth[1] = froxels.depth[1];
+		}
 	}
 	RID light_in;
 	{

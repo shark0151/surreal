@@ -196,6 +196,10 @@ layout(set = 0, binding = 15, std140) uniform Params {
 	vec4 gi_volume_hi[3];
 	vec3 gi_volume_origin; // the camera's position
 	uint gi_volume_shadow_channels;
+	uint gi_volume_froxel_shadow; // 1: the traced shadows are per froxel (gi_volume_froxels)
+	uint gi_volume_pad0;
+	uint gi_volume_pad1;
+	uint gi_volume_pad2;
 }
 params;
 
@@ -205,6 +209,7 @@ params;
 layout(set = 1, binding = 0) uniform texture3D gi_volume_light[3];
 layout(set = 1, binding = 1) uniform sampler gi_volume_sampler; // linear, repeat
 layout(set = 1, binding = 2) uniform texture3D gi_volume_shadow[3];
+layout(set = 1, binding = 3) uniform texture3D gi_volume_froxels; // per froxel, the traced shadows (a channel each)
 
 // How much of world point p's result level i gives (the finest level holding p, blended into the next over its last
 // two probes), and where p is in its textures.
@@ -243,9 +248,12 @@ vec4 gi_volume_at(vec3 p, uint p_bits) {
 	return sum + vec4(0.0, 0.0, 0.0, left);
 }
 
-// The share of a traced shadow light's light reaching world point p, its opacity applied (all where the volume has none).
-float gi_volume_lit(vec3 p, uint p_bits) {
-	return mix(1.0, gi_volume_at(p, p_bits).a, float((p_bits >> 8u) & 0xFFu) / 255.0);
+// The share of a traced shadow light's light reaching froxel p_froxel at world point p, its opacity applied: traced at
+// the froxel, else from the probes (all where they have none).
+float gi_volume_lit(vec3 p, ivec3 p_froxel, uint p_bits) {
+	uint channel = (params.gi_volume_shadow_channels >> (4u * ((p_bits & 0xFFu) - 1u))) & 0xFu;
+	float lit = params.gi_volume_froxel_shadow != 0u && channel != 0u ? texelFetch(sampler3D(gi_volume_froxels, gi_volume_sampler), p_froxel, 0)[channel - 1u] : gi_volume_at(p, p_bits).a;
+	return mix(1.0, lit, float((p_bits >> 8u) & 0xFFu) / 255.0);
 }
 #endif
 #ifndef MODE_COPY
@@ -495,7 +503,7 @@ void main() {
 				}
 #ifdef ENABLE_GI_VOLUME
 				if (directional_lights.data[i].traced_shadow != 0u) {
-					shadow_attenuation = vec3(gi_volume_lit(gi_volume_p, directional_lights.data[i].traced_shadow));
+					shadow_attenuation = vec3(gi_volume_lit(gi_volume_p, pos, directional_lights.data[i].traced_shadow));
 				}
 #endif
 
@@ -587,7 +595,7 @@ void main() {
 						}
 #ifdef ENABLE_GI_VOLUME
 						if (omni_lights.data[light_index].traced_shadow != 0u) {
-							shadow_attenuation = gi_volume_lit(gi_volume_p, omni_lights.data[light_index].traced_shadow);
+							shadow_attenuation = gi_volume_lit(gi_volume_p, pos, omni_lights.data[light_index].traced_shadow);
 						}
 #endif
 						total_light += light * attenuation * shadow_attenuation * henyey_greenstein(dot(safe_normalize(light_pos - view_pos), safe_normalize(view_pos)), params.phase_g) * omni_lights.data[light_index].volumetric_fog_energy;
@@ -657,7 +665,7 @@ void main() {
 						}
 #ifdef ENABLE_GI_VOLUME
 						if (spot_lights.data[light_index].traced_shadow != 0u) {
-							shadow_attenuation = gi_volume_lit(gi_volume_p, spot_lights.data[light_index].traced_shadow);
+							shadow_attenuation = gi_volume_lit(gi_volume_p, pos, spot_lights.data[light_index].traced_shadow);
 						}
 #endif
 						total_light += light * attenuation * shadow_attenuation * henyey_greenstein(dot(safe_normalize(light_rel_vec), safe_normalize(view_pos)), params.phase_g) * spot_lights.data[light_index].volumetric_fog_energy;
