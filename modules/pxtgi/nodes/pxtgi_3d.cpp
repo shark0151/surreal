@@ -50,6 +50,7 @@
 #include "scene/3d/physics/physical_bone_3d.h"
 #include "scene/3d/reflection_probe.h"
 #include "scene/3d/skeleton_3d.h"
+#include "scene/3d/world_environment.h"
 #include "scene/main/scene_tree.h"
 #include "scene/main/viewport.h"
 #include "scene/main/window.h"
@@ -2573,6 +2574,23 @@ PackedStringArray PXTGI3D::get_configuration_warnings() const {
 		}
 		if (!unshadowed.is_empty()) {
 			warnings.push_back(vformat(RTR("Reflection mode is Traced + Probes, but ReflectionProbe %s has shadows off: its capture has no shadows, so what lies in shadow is reflected as if lit. Turn on its Enable Shadows."), names(unshadowed)));
+		}
+		// SDFGI on in an environment it draws with: ignored while PXTGI is on.
+		PackedStringArray sdfgi;
+		for (const Variant &v : _scan_root()->find_children("*", "WorldEnvironment", true, false)) {
+			const WorldEnvironment *we = Object::cast_to<WorldEnvironment>(v);
+			if (we != nullptr && we->get_environment().is_valid() && we->get_environment()->is_sdfgi_enabled()) {
+				sdfgi.push_back(we->get_name());
+			}
+		}
+		for (const Variant &v : _scan_root()->find_children("*", "Camera3D", true, false)) {
+			const Camera3D *camera = Object::cast_to<Camera3D>(v);
+			if (camera != nullptr && camera->get_environment().is_valid() && camera->get_environment()->is_sdfgi_enabled()) {
+				sdfgi.push_back(camera->get_name());
+			}
+		}
+		if (!sdfgi.is_empty()) {
+			warnings.push_back(vformat(RTR("SDFGI is on in the environment of %s: PXTGI replaces it, so it's ignored while PXTGI is on. Turn it off."), names(sdfgi)));
 		}
 	}
 	return warnings;
