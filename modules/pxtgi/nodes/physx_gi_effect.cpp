@@ -4106,8 +4106,8 @@ layout(set = 0, binding = 1) uniform sampler2D normal_tex;
 layout(set = 0, binding = 2) uniform sampler2D color_tex;
 layout(set = 0, binding = 21) uniform sampler2D velocity_tex;
 struct Probe {
-	vec4 light; // rgb: the mean light arriving, a: the rays it's from
-	vec4 direction; // xyz: 3 x the mean of the light's luminance times its direction, w: the share of tests finding it inside
+	vec4 light; // rgb: the mean light arriving over its last whole cycle of rays, a: 1 once it has one
+	vec4 direction; // xyz: 3 x the mean of the light's luminance times its direction (that cycle), w: the share of tests finding it inside
 	ivec4 at; // xyz: the lattice point it's for, w: 0 until it is, then bit 30 set and its reach (bits 5a: axis a's)
 	vec4 shadow; // the share of each traced light's light reaching it (pc.lights)
 };
@@ -4115,6 +4115,19 @@ layout(std430, set = 0, binding = 30) restrict buffer Probes {
 	Probe p[];
 }
 probes;
+// Read on a probe's turn only (apart: the probes read every frame stay compact).
+struct ProbePast {
+	vec4 light_before; // rgb: light, over the cycle before (before its first: what it gave before, a: the rays that counts for)
+	vec4 direction_before; // xyz: direction, over the cycle before (likewise)
+	vec4 light_older; // rgb: light, over the cycle before that
+	vec4 direction_older; // xyz: likewise
+	vec4 sum; // rgb: this cycle's rays' light summed, a: how many
+	vec4 toward; // xyz: their luminance times their direction summed
+};
+layout(std430, set = 0, binding = 29) restrict buffer ProbesPast {
+	ProbePast p[];
+}
+pasts;
 layout(rgba16f, set = 0, binding = 31) uniform restrict writeonly image3D light0;
 layout(rgba16f, set = 0, binding = 32) uniform restrict writeonly image3D light1;
 layout(rgba16f, set = 0, binding = 33) uniform restrict writeonly image3D light2;
@@ -4142,7 +4155,22 @@ pc;
 @BRIGHT@
 
 const ivec3 VOLUME_SIZE = ivec3(32, 16, 32); // PhysXGIView::VOLUME_SIZE
-const float VOLUME_HISTORY = 32.0; // the rays a probe's means are over
+const uint VOLUME_CYCLE = 32u; // the turns of a probe's cycle
+
+// What a probe gives and the rays that's from. Until its first whole cycle, the rays since over what it gave before;
+// then the mean of its last two cycles, blended to from the two before over this cycle: no ray jolts it.
+float probe_light(Probe p, ProbePast q, uint cycle, out vec3 r_light, out vec3 r_direction) {
+	if (p.light.a > 0.0) {
+		float phase = float((cycle + 1u) % VOLUME_CYCLE) / float(VOLUME_CYCLE);
+		r_light = 0.5 * (q.light_before.rgb + mix(q.light_older.rgb, p.light.rgb, phase));
+		r_direction = 0.5 * (q.direction_before.xyz + mix(q.direction_older.xyz, p.direction.xyz, phase));
+		return 2.0 * float(VOLUME_CYCLE) * float(pc.screen.y);
+	}
+	float seen = q.light_before.a + q.sum.a;
+	r_light = (q.light_before.rgb * q.light_before.a + q.sum.rgb) / max(seen, 1e-6);
+	r_direction = (q.direction_before.xyz * q.light_before.a + 3.0 * q.toward.xyz) / max(seen, 1e-6);
+	return seen;
+}
 
 void main() {
 	uint index = gl_GlobalInvocationID.y * 512u + gl_GlobalInvocationID.x;
@@ -4160,18 +4188,14 @@ void main() {
 	float s = pc.spacing[level];
 	vec3 x = (vec3(c) + 0.5) * s;
 
-	Probe probe = probes.p[index];
-	bool fresh = probe.at.w == 0 || probe.at.xyz != c;
-	if (fresh) {
-		probe.light = vec4(0.0);
-		probe.direction = vec4(0.0);
-		probe.shadow = vec4(1.0);
-	}
+	ivec4 at = probes.p[index].at;
+	bool fresh = at.w == 0 || at.xyz != c;
 	uint period = uint(max(pc.base[level].w, 1));
 	if ((gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x + f.cache.x) % period != 0u) {
 		// Not its turn: only a probe the grid just moved onto starts over (no light until its rays come).
 		if (fresh) {
 			probes.p[index] = Probe(vec4(0.0), vec4(0.0), ivec4(c, 1 << 30), vec4(1.0));
+			pasts.p[index] = ProbePast(vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
 			if (level == 0) {
 				imageStore(light0, t, vec4(0.0));
 				imageStore(direction0, t, vec4(0.0));
@@ -4193,15 +4217,25 @@ void main() {
 	}
 	stale_image = stale_cells = light_restart();
 	int rays = pc.screen.y;
+	uint cycle = (f.cache.x / period) % VOLUME_CYCLE;
+	// For a while after the light sources change, it starts over each turn from what it gave, counting for a few rays: a
+	// mean over its last few turns (as the cache's cells).
+	bool restart = f.reflect.w < 60.0 && !fresh;
+	// The rays its light is from (as probe_light), read alone: the probe is read after its rays (fewer registers for them).
+	float had_rays = 0.0;
+	if (!fresh) {
+		had_rays = probes.p[index].light.a > 0.0 ? 2.0 * float(VOLUME_CYCLE) * float(rays) : pasts.p[index].light_before.a + pasts.p[index].sum.a;
+		had_rays = restart ? min(had_rays, 3.0 * float(rays)) : had_rays;
+	}
 	// The inside test while it's new, then now and then (what's around may move).
-	bool test_inside = fresh || probe.light.a < 8.0 || (f.cache.x / period + i) % 16u == 0u;
+	bool test_inside = fresh || had_rays < 8.0 || (f.cache.x / period + i) % 16u == 0u;
 	vec3 sum = vec3(0.0);
 	vec3 toward = vec3(0.0);
 	float inside = 0.0;
 	uint h = hash_u(index ^ 0x9e3779b9u);
 	for (int k = 0; k < rays; k++) {
 		// Over the sphere, low-discrepancy over frames.
-		float n = float(f.cache.x * uint(rays) + uint(k));
+		float n = float((f.cache.x / period) * uint(rays) + uint(k));
 		float u = fract(float(h & 0xffffu) / 65536.0 + n * 0.7548776662);
 		float phi = 6.2831853 * fract(float(h >> 16u) / 65536.0 + n * 0.5698402910);
 		float z = 1.0 - 2.0 * u;
@@ -4227,26 +4261,18 @@ void main() {
 		sum += light;
 		toward += dot(light, vec3(0.2126, 0.7152, 0.0722)) * d;
 	}
+	// Its traced lights' shares and its reach, also traced before the probe is read.
+	vec4 shadow = fresh ? vec4(1.0) : probes.p[index].shadow;
+	uint reach = fresh ? 0u : uint(at.w) & 0x3fffffffu;
 	if (rays > 0) {
-		// The frame the light sources change it starts over, then averages fewer rays for a while (as the cache's cells).
-		float window = f.reflect.w < 60.0 ? 4.0 * float(rays) : VOLUME_HISTORY;
-		float samples = min((light_restart() ? 0.0 : probe.light.a) + float(rays), window);
-		float blend = float(rays) / samples;
-		vec3 mean = mix(probe.light.rgb, sum / float(rays), blend);
-		vec3 direction = mix(probe.direction.xyz, 3.0 * toward / float(rays), blend);
-		probe.light = any(isnan(mean)) || any(isinf(mean)) ? vec4(0.0) : vec4(mean, samples);
-		probe.direction.xyz = any(isnan(direction)) || any(isinf(direction)) ? vec3(0.0) : direction;
-		if (test_inside) {
-			probe.direction.w = fresh || probe.light.a == 0.0 ? inside : mix(probe.direction.w, inside, 0.25);
-		}
+		float blend = float(rays) / min(had_rays + float(rays), float(VOLUME_CYCLE * uint(rays)));
 		for (int k = 0; k < 4 && pc.lights.x + k < pc.lights.y; k++) {
 			// A point on the light, a different one each time.
 			float n = float(f.cache.x / period) + float(k) * 0.37;
 			vec2 xi = fract(vec2(float(h & 0xffffu), float(h >> 16u)) / 65536.0 + n * vec2(0.7548776662, 0.5698402910));
-			probe.shadow[k] = mix(probe.shadow[k], light_reaches(x, pc.lights.x + k, xi), max(blend, 0.125));
+			shadow[k] = mix(shadow[k], light_reaches(x, pc.lights.x + k, xi), max(blend, 0.125));
 		}
-		uint reach = fresh ? 0u : uint(probe.at.w) & 0x3fffffffu;
-		bool all_axes = fresh || probe.light.a <= float(rays);
+		bool all_axes = fresh || had_rays == 0.0;
 		for (uint a = 0u; a < 6u; a++) {
 			if (!all_axes && a != (f.cache.x / period + i) % 6u) {
 				continue;
@@ -4258,13 +4284,67 @@ void main() {
 			uint q = trace_world(x, d, far, wn) >= 0 ? uint(clamp(far / s, 0.0, 1.0) * 31.0) : 31u;
 			reach = (reach & ~(31u << (5u * a))) | (q << (5u * a));
 		}
+	}
+	Probe probe = fresh ? Probe(vec4(0.0), vec4(0.0), at, vec4(1.0)) : probes.p[index];
+	ProbePast past = fresh ? ProbePast(vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0)) : pasts.p[index];
+	vec3 gave;
+	vec3 gave_direction;
+	if (restart) {
+		float had = probe_light(probe, past, (cycle + VOLUME_CYCLE - 1u) % VOLUME_CYCLE, gave, gave_direction);
+		probe.light = vec4(0.0);
+		past.light_before = vec4(gave, min(had, 3.0 * float(rays)));
+		past.direction_before.xyz = gave_direction;
+		past.sum = vec4(0.0);
+		past.toward = vec4(0.0);
+	}
+	if (rays > 0) {
+		past.sum += vec4(sum, float(rays));
+		past.toward.xyz += toward;
+		if (cycle == VOLUME_CYCLE - 1u) {
+			vec3 mean = past.sum.rgb / past.sum.a;
+			vec3 direction = 3.0 * past.toward.xyz / past.sum.a;
+			bool bad = any(isnan(mean)) || any(isinf(mean)) || any(isnan(direction)) || any(isinf(direction));
+			if (probe.light.a > 0.0) {
+				past.light_older.rgb = past.light_before.rgb;
+				past.direction_older.xyz = past.direction_before.xyz;
+				past.light_before.rgb = probe.light.rgb;
+				past.direction_before.xyz = probe.direction.xyz;
+				probe.light.rgb = bad ? vec3(0.0) : mean;
+				probe.direction.xyz = bad ? vec3(0.0) : direction;
+			} else {
+				// Its first if it has most of one (as the cycles before too: what it had before may be light that's gone). Else
+				// what it gives now goes before the next.
+				float had = probe_light(probe, past, cycle, gave, gave_direction);
+				if (past.sum.a >= 0.5 * float(VOLUME_CYCLE * uint(rays)) && !bad) {
+					probe.light = vec4(mean, 1.0);
+					probe.direction.xyz = direction;
+					past.light_before.rgb = mean;
+					past.direction_before.xyz = direction;
+					past.light_older.rgb = mean;
+					past.direction_older.xyz = direction;
+				} else {
+					past.light_before = vec4(gave, min(had, float(VOLUME_CYCLE * uint(rays))));
+					past.direction_before.xyz = gave_direction;
+				}
+			}
+			past.sum = vec4(0.0);
+			past.toward = vec4(0.0);
+		}
+		if (test_inside) {
+			probe.direction.w = had_rays == 0.0 ? inside : mix(probe.direction.w, inside, 0.25);
+		}
+		probe.shadow = shadow;
 		probe.at = ivec4(c, int(reach | (1u << 30u)));
 		probes.p[index] = probe;
+		pasts.p[index] = past;
 	}
+	vec3 light;
+	vec3 direction;
+	had_rays = probe_light(probe, past, cycle, light, direction);
+	light *= f.misc.z;
+	direction *= f.misc.z;
 	// Left out inside a shape; weighed in over its first rays.
-	float valid = (probe.direction.w < 0.5 ? 1.0 : 0.0) * min(probe.light.a / 16.0, 1.0);
-	vec3 light = probe.light.rgb * f.misc.z;
-	vec3 direction = probe.direction.xyz * f.misc.z;
+	float valid = (probe.direction.w < 0.5 ? 1.0 : 0.0) * min(had_rays / 16.0, 1.0);
 	// No more than keeps the light it gives every facing positive (see gi_volume_ambient).
 	float most = 1.5 * dot(light, vec3(0.2126, 0.7152, 0.0722));
 	if (length(direction) > most) {
@@ -4274,22 +4354,22 @@ void main() {
 	vec4 o = vec4(direction * valid, 0.0);
 	vec4 seen = probe.shadow * valid;
 	uint bits = uint(probe.at.w);
-	vec4 reach = vec4(float(bits & 1023u), float((bits >> 10u) & 1023u), float((bits >> 20u) & 1023u), 0.0);
+	vec4 axes = vec4(float(bits & 1023u), float((bits >> 10u) & 1023u), float((bits >> 20u) & 1023u), 0.0);
 	if (level == 0) {
 		imageStore(light0, t, l);
 		imageStore(direction0, t, o);
 		imageStore(shadow0, t, seen);
-		imageStore(reach0, t, reach);
+		imageStore(reach0, t, axes);
 	} else if (level == 1) {
 		imageStore(light1, t, l);
 		imageStore(direction1, t, o);
 		imageStore(shadow1, t, seen);
-		imageStore(reach1, t, reach);
+		imageStore(reach1, t, axes);
 	} else {
 		imageStore(light2, t, l);
 		imageStore(direction2, t, o);
 		imageStore(shadow2, t, seen);
-		imageStore(reach2, t, reach);
+		imageStore(reach2, t, axes);
 	}
 }
 )",
@@ -4323,18 +4403,23 @@ vec2 froxel_uv(float p_packed) {
 	return vec2(p_packed - v * 4096.0, v) / 4095.0;
 }
 
+// The slice (fractional) at linear depth p_depth.
+float froxel_slice(float p_depth) {
+	return pow(p_depth / pc.depth.x, 1.0 / pc.depth.y) * float(pc.size.z);
+}
+
 // The froxel column pos is lit as (froxel_far's). Past every surface its own pixels show, only pixels beside it see a
-// froxel (the fog is sampled linearly across columns): there, the neighbour that sees deepest past it.
-vec4 froxel_column(ivec3 pos) {
+// froxel (the fog is sampled linearly across columns): there, the column of it and its neighbours that sees deepest.
+// r_hidden: no pixel sees the froxel.
+vec4 froxel_column(ivec3 pos, out bool r_hidden) {
 	vec4 column = texelFetch(froxel_far, pos.xy, 0);
-	if (float(pos.z) > pow(column.r / pc.depth.x, 1.0 / pc.depth.y) * float(pc.size.z) + 0.5) {
-		float z = pc.depth.x * pow((float(pos.z) + 0.5) / float(pc.size.z), pc.depth.y);
+	r_hidden = false;
+	if (float(pos.z) > froxel_slice(column.r) + 0.5) {
 		for (int k = 0; k < 9; k++) {
 			vec4 c = texelFetch(froxel_far, clamp(pos.xy + ivec2(k % 3 - 1, k / 3 - 1), ivec2(0), pc.size.xy - 1), 0);
-			if (c.r > z && c.r > column.r) {
-				column = c;
-			}
+			column = c.r > column.r ? c : column;
 		}
+		r_hidden = float(pos.z) > froxel_slice(column.r) + 0.5;
 	}
 	return column;
 }
@@ -4356,13 +4441,17 @@ void main() {
 	view.y = -view.y;
 	// Where the fog lights it (as the fog places it): past the nearest surface the froxel's pixels show, along the
 	// farthest one's ray, in front of that surface; while in reach of the nearest surface, also just in front of it,
-	// lit only where both are.
-	vec4 column = froxel_column(pos);
+	// lit only where both are. Where no pixel sees it, the fog doesn't light it.
+	bool hidden;
+	vec4 column = froxel_column(pos, hidden);
+	if (hidden) {
+		imageStore(froxel_shadow, pos, vec4(0.0));
+		return;
+	}
 	bool two = false;
 	vec3 near_view = vec3(0.0);
 	if (-view.z > column.b) {
-		float near_slice = pow(column.b / pc.depth.x, 1.0 / pc.depth.y) * float(pc.size.z);
-		if (float(pos.z) < floor(near_slice) + 1.5) {
+		if (float(pos.z) < floor(froxel_slice(column.b)) + 1.5) {
 			float z = max(column.b * 0.99 - 0.02, 0.01);
 			near_view = vec3((froxel_uv(column.a) * 2.0 - 1.0) * pc.frustum.zw * (z / pc.depth.x), -z);
 			near_view.y = -near_view.y;
@@ -4472,8 +4561,7 @@ void main() {
 	}
 }
 )",
-	// PASS_VOLUME_FILTER: the volume's light and direction as published: each probe no brighter than the brightest
-	// neighbour it sees (a lone ray's bright hit isn't its surroundings' light), then blended with the neighbours it sees
+	// PASS_VOLUME_FILTER: the volume's light and direction as published: each probe blended with the neighbours it sees
 	// (3 x 3 x 3, binomial; one is seen when each probe's reach toward the other is a whole spacing).
 	R"(
 #[compute]
@@ -4540,7 +4628,6 @@ void main() {
 	vec4 sum = vec4(0.0);
 	vec3 toward = vec3(0.0);
 	float weights = 0.0;
-	float most = -1.0;
 	for (int k = 0; k < 27; k++) {
 		ivec3 o = ivec3(k % 3, (k / 3) % 3, k / 9) - 1;
 		ivec3 n = c + o - base;
@@ -4556,20 +4643,9 @@ void main() {
 		sum += l * w;
 		toward += direction_at(level, tn) * w;
 		weights += w;
-		if (l.a > 0.5) {
-			most = max(most, dot(l.rgb / l.a, vec3(0.2126, 0.7152, 0.0722)));
-		}
 	}
-	vec4 own = light_at(level, t);
-	vec3 own_toward = direction_at(level, t);
-	float lum = own.a > 0.0 ? dot(own.rgb / own.a, vec3(0.2126, 0.7152, 0.0722)) : 0.0;
-	if (most >= 0.0 && lum > most) {
-		float k = most / lum;
-		own.rgb *= k;
-		own_toward *= k;
-	}
-	vec4 l = (sum + own) / (weights + 1.0);
-	vec4 d = vec4((toward + own_toward) / (weights + 1.0), 0.0);
+	vec4 l = (sum + light_at(level, t)) / (weights + 1.0);
+	vec4 d = vec4((toward + direction_at(level, t)) / (weights + 1.0), 0.0);
 	if (level == 0) {
 		imageStore(out_light0, t, l);
 		imageStore(out_direction0, t, d);
@@ -4821,7 +4897,11 @@ bool PhysXGIEffect::_ensure(RenderingDevice *p_rd) {
 				defines += "#define MESH_WALK\n";
 			}
 			const String source = String(SHADERS[i]).replace("@WORLD@", WORLD).replace("@COMMON@", defines + COMMON).replace("@BRIGHT@", BRIGHT).replace("@BRIGHT_SAMPLE@", BRIGHT_SAMPLE).replace("@SCREEN@", SCREEN);
-			ERR_FAIL_COND_V_MSG(file->parse_versions_from_text(source) != OK, false, vformat("PhysXGI: %s shader failed to parse.", PASS_NAMES[i]));
+			if (file->parse_versions_from_text(source) != OK) {
+				// A compile error comes back as a parse error: its first lines say where.
+				const String err = file->get_spirv().is_valid() ? file->get_spirv()->get_stage_compile_error(RD::SHADER_STAGE_COMPUTE).get_slicec('\n', 0) + " " + file->get_spirv()->get_stage_compile_error(RD::SHADER_STAGE_COMPUTE).get_slicec('\n', 1) : file->get_base_error();
+				ERR_FAIL_V_MSG(false, vformat("PhysXGI: %s shader failed to parse: %s", PASS_NAMES[i], err));
+			}
 			Ref<RDShaderSPIRV> spirv = file->get_spirv();
 			ERR_FAIL_COND_V(spirv.is_null(), false);
 			const String err = spirv->get_stage_compile_error(RD::SHADER_STAGE_COMPUTE);
@@ -4875,7 +4955,7 @@ void PhysXGIView::free_data() {
 	if (rd == nullptr) {
 		return;
 	}
-	for (RID *r : { &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &filtered[0], &filtered[1], &guide, &fill_reach, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &front_reflect_trace, &front_reflect_accum[0], &front_reflect_accum[1], &front_reflect_depth[0], &front_reflect_depth[1], &front_reflect_filtered[0], &front_reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &shadow_raw, &shadow_sums, &shadow_guide, &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1], &pt_older[0], &pt_older[1], &volume_probes, &volume_light[0], &volume_light[1], &volume_light[2], &volume_direction[0], &volume_direction[1], &volume_direction[2], &volume_shadow[0], &volume_shadow[1], &volume_shadow[2], &volume_reach[0], &volume_reach[1], &volume_reach[2], &volume_filtered[0], &volume_filtered[1], &volume_filtered[2], &volume_filtered[3], &volume_filtered[4], &volume_filtered[5], &fog_shadow, &fog_far, &fog_far_prev }) {
+	for (RID *r : { &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &filtered[0], &filtered[1], &guide, &fill_reach, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &front_reflect_trace, &front_reflect_accum[0], &front_reflect_accum[1], &front_reflect_depth[0], &front_reflect_depth[1], &front_reflect_filtered[0], &front_reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &shadow_raw, &shadow_sums, &shadow_guide, &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1], &pt_older[0], &pt_older[1], &volume_probes, &volume_pasts, &volume_light[0], &volume_light[1], &volume_light[2], &volume_direction[0], &volume_direction[1], &volume_direction[2], &volume_shadow[0], &volume_shadow[1], &volume_shadow[2], &volume_reach[0], &volume_reach[1], &volume_reach[2], &volume_filtered[0], &volume_filtered[1], &volume_filtered[2], &volume_filtered[3], &volume_filtered[4], &volume_filtered[5], &fog_shadow, &fog_far, &fog_far_prev }) {
 		if (r->is_valid()) {
 			rd->free_rid(*r);
 			*r = RID();
@@ -4966,6 +5046,9 @@ void PhysXGIView::ensure_volume(RenderingDevice *p_rd) {
 	zeros.resize(probes * 16 * sizeof(float));
 	zeros.fill(0);
 	volume_probes = p_rd->storage_buffer_create(zeros.size(), zeros);
+	zeros.resize(probes * 24 * sizeof(float));
+	zeros.fill(0);
+	volume_pasts = p_rd->storage_buffer_create(zeros.size(), zeros);
 	RD::TextureFormat tf;
 	tf.texture_type = RD::TEXTURE_TYPE_3D;
 	tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
@@ -5562,7 +5645,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		}
 		volume.screen[0] = velocity.is_valid() ? 1 : 0;
 		volume.screen[1] = 1; // rays a probe takes at a time
-		Vector<RD::Uniform> uniforms = { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, bright_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 30, v.volume_probes) };
+		Vector<RD::Uniform> uniforms = { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, bright_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 30, v.volume_probes), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 29, v.volume_pasts) };
 		for (int i = 0; i < PhysXGIView::VOLUME_LEVELS; i++) {
 			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 31 + i, v.volume_light[i]));
 			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 34 + i, v.volume_direction[i]));

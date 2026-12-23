@@ -71,10 +71,6 @@ layout(rgba16f, set = 0, binding = 10) uniform restrict writeonly image3D dest_m
 #ifdef MODE_FILTER
 layout(rgba16f, set = 0, binding = 9) uniform restrict readonly image3D source_map;
 layout(rgba16f, set = 0, binding = 10) uniform restrict writeonly image3D dest_map;
-#ifdef FILTER_EDGES
-layout(set = 1, binding = 0) uniform texture2D filter_froxel_far; // as gi_volume_froxel_far
-layout(set = 1, binding = 1) uniform sampler filter_sampler;
-#endif
 #endif
 
 layout(set = 0, binding = 11) uniform sampler shadow_sampler;
@@ -224,17 +220,23 @@ vec2 gi_volume_uv(float p_packed) {
 	return vec2(p_packed - v * 4096.0, v) / 4095.0;
 }
 
-// The froxel column pos is lit as (gi_volume_froxel_far's), as the effect's froxel_column takes it.
-vec4 gi_volume_column(ivec3 pos) {
+// The slice (fractional) at linear depth p_depth.
+float gi_volume_slice(float p_depth) {
+	return pow(p_depth / params.fog_frustum_end, 1.0 / params.detail_spread) * float(params.fog_volume_size.z);
+}
+
+// The froxel column pos is lit as (gi_volume_froxel_far's), as the effect's froxel_column takes it: past its own
+// pixels' farthest surface, the column of it and its neighbours that sees deepest (the fog is sampled linearly across
+// columns). r_hidden: no pixel sees the froxel.
+vec4 gi_volume_column(ivec3 pos, out bool r_hidden) {
 	vec4 column = texelFetch(sampler2D(gi_volume_froxel_far, gi_volume_sampler), pos.xy, 0);
-	if (float(pos.z) > pow(column.r / params.fog_frustum_end, 1.0 / params.detail_spread) * float(params.fog_volume_size.z) + 0.5) {
-		float z = params.fog_frustum_end * pow((float(pos.z) + 0.5) / float(params.fog_volume_size.z), params.detail_spread);
+	r_hidden = false;
+	if (float(pos.z) > gi_volume_slice(column.r) + 0.5) {
 		for (int k = 0; k < 9; k++) {
 			vec4 c = texelFetch(sampler2D(gi_volume_froxel_far, gi_volume_sampler), clamp(pos.xy + ivec2(k % 3 - 1, k / 3 - 1), ivec2(0), params.fog_volume_size.xy - 1), 0);
-			if (c.r > z && c.r > column.r) {
-				column = c;
-			}
+			column = c.r > column.r ? c : column;
 		}
+		r_hidden = float(pos.z) > gi_volume_slice(column.r) + 0.5;
 	}
 	return column;
 }
@@ -252,7 +254,8 @@ float gi_volume_level(int i, vec3 p, out vec3 uvw) {
 // Level i at world point p: its eight probes around p blended (trilinear, those that can't see p left out), the light's
 // mean (rgb) and how much of it valid probes that see p give (a); r_lit, a traced shadow channel's share (p_channel, 0:
 // none). A probe sees p when, along each axis, all four probes on its face of the cell see clear that far (their reach):
-// a probe past a corner or beside a window sees round the wall along its own axes.
+// a probe past a corner or beside a window sees round the wall along its own axes. The light's level is their geometric
+// mean (blended in log space): across a shadow's edge or a light's falloff, the dimmer probes count for more.
 vec4 gi_volume_probes(int i, vec3 p, uint p_channel, out float r_lit) {
 	ivec3 size = textureSize(sampler3D(gi_volume_light[i], gi_volume_sampler), 0);
 	vec3 q = p * params.gi_volume_lo[i].w - 0.5;
@@ -268,12 +271,17 @@ vec4 gi_volume_probes(int i, vec3 p, uint p_channel, out float r_lit) {
 	}
 	vec4 sum = vec4(0.0);
 	r_lit = 0.0;
+	vec2 lum[8]; // each probe's luminance and weight
+	float brightest = 0.0;
 	for (int k = 0; k < 8; k++) {
 		vec3 o = vec3(k & 1, (k >> 1) & 1, k >> 2);
 		vec3 tri = mix(1.0 - f, f, o);
 		ivec3 texel = ivec3(c + o) & (size - 1); // the sizes are powers of 2
 		float w = tri.x * tri.y * tri.z * (all(lessThanEqual(abs(f - o), mix(clear_low, clear_high, o) + 1.0 / 31.0)) ? 1.0 : 0.0);
-		sum += texelFetch(sampler3D(gi_volume_light[i], gi_volume_sampler), texel, 0) * w;
+		vec4 l = texelFetch(sampler3D(gi_volume_light[i], gi_volume_sampler), texel, 0) * w;
+		sum += l;
+		lum[k] = vec2(dot(l.rgb, vec3(0.2126, 0.7152, 0.0722)) / max(l.a, 1e-6), l.a);
+		brightest = max(brightest, lum[k].x);
 		if (p_channel != 0u) {
 			r_lit += texelFetch(sampler3D(gi_volume_shadow[i], gi_volume_sampler), texel, 0)[p_channel - 1u] * w;
 		}
@@ -282,7 +290,13 @@ vec4 gi_volume_probes(int i, vec3 p, uint p_channel, out float r_lit) {
 		return vec4(0.0);
 	}
 	r_lit /= sum.a;
-	return vec4(sum.rgb / sum.a, sum.a);
+	float least = 0.05 * brightest + 1e-6; // so a dark probe doesn't black out the rest
+	float log_sum = 0.0;
+	for (int k = 0; k < 8; k++) {
+		log_sum += lum[k].y * log(lum[k].x + least);
+	}
+	float mean = dot(sum.rgb, vec3(0.2126, 0.7152, 0.0722)) / sum.a + least;
+	return vec4(sum.rgb / sum.a * min(exp(log_sum / sum.a) / mean, 1.0), sum.a);
 }
 
 // At world point p, the volume's mean light (rgb, none where it has none) and the share of a traced shadow light's
@@ -521,15 +535,19 @@ void main() {
 #ifdef ENABLE_GI_VOLUME
 	vec3 gi_volume_near = vec3(0.0);
 	bool gi_volume_two = false;
+	bool gi_volume_hidden = false;
 	if (params.gi_volume_froxel_shadow != 0u) {
 		// Past the nearest surface the froxel's pixels show, only some of them see it: lit along the farthest one's ray
 		// (beside a silhouette, not inside what's behind it), in front of the surface it shows (behind a wall, what's
 		// outside would light the fog before it). The nearest's take it too while it's in reach of their surface: the
-		// GI there is the dimmer of the two, the fog no brighter beside a silhouette than on either side.
-		vec4 column = gi_volume_column(pos);
+		// GI there is the dimmer of the two, the fog no brighter beside a silhouette than on either side. Where no pixel
+		// sees it, unlit.
+		vec4 column = gi_volume_column(pos, gi_volume_hidden);
+		if (gi_volume_hidden) {
+			reproject_amount = 0.0;
+		}
 		if (-view_pos.z > column.b) {
-			float near_slice = pow(column.b / params.fog_frustum_end, 1.0 / params.detail_spread) * float(params.fog_volume_size.z);
-			if (float(pos.z) < floor(near_slice) + 1.5) {
+			if (float(pos.z) < floor(gi_volume_slice(column.b)) + 1.5) {
 				float z = max(column.b * 0.99 - 0.02, 0.01);
 				gi_volume_near = vec3((gi_volume_uv(column.a) * 2.0 - 1.0) * params.fog_frustum_size_end * (z / params.fog_frustum_end), -z);
 				gi_volume_near.y = -gi_volume_near.y;
@@ -584,7 +602,10 @@ void main() {
 	float cell_depth_size = abs(view_pos.z - get_depth_at_pos(fog_cell_size.z, pos.z + 1));
 	//compute directional lights
 
-	if (total_density > 0.00005) {
+#ifndef ENABLE_GI_VOLUME
+	const bool gi_volume_hidden = false;
+#endif
+	if (total_density > 0.00005 && !gi_volume_hidden) {
 #ifdef ENABLE_GI_VOLUME
 		vec3 gi_volume_p = mat3(params.cam_rotation) * view_pos + params.gi_volume_origin;
 #endif
@@ -1089,37 +1110,9 @@ void main() {
 	ivec3 offset = filter_dir[params.filter_axis];
 
 	vec4 accum = vec4(0.0);
-#ifdef FILTER_EDGES
-	// Behind a surface either column shows, only from a froxel about as bright, in a column like this one (the same
-	// nearest and farthest surfaces): across a silhouette, one side's froxels behind it are lit elsewhere than the
-	// other's. In open air, from any: a shaft's edge must blur.
-	float z = params.fog_frustum_end * pow((float(pos.z) + 0.5) / float(params.fog_volume_size.z), params.detail_spread);
-	vec4 column = texelFetch(sampler2D(filter_froxel_far, filter_sampler), pos.xy, 0);
-	float bright = dot(imageLoad(source_map, pos).rgb, vec3(0.2126, 0.7152, 0.0722));
-	float weights = 0.0;
-	for (int i = -3; i <= 3; i++) {
-		ivec3 q = clamp(pos + offset * i, ivec3(0), params.fog_volume_size - ivec3(1));
-		vec4 column_q = texelFetch(sampler2D(filter_froxel_far, filter_sampler), q.xy, 0);
-		vec4 source = imageLoad(source_map, q);
-		vec2 nearer = min(column.rb, column_q.rb);
-		float bright_q = dot(source.rgb, vec3(0.2126, 0.7152, 0.0722));
-		float ratio = max(bright, bright_q) / max(min(bright, bright_q), 1e-6);
-		float w = gauss[i + 3];
-		if (z >= 0.9 * nearer.y) {
-			w *= smoothstep(3.0, 1.5, ratio);
-			if (any(greaterThanEqual(abs(column.rb - column_q.rb), 0.3 * nearer))) {
-				w = 0.0;
-			}
-		}
-		accum += source * w;
-		weights += w;
-	}
-	accum /= weights;
-#else
 	for (int i = -3; i <= 3; i++) {
 		accum += imageLoad(source_map, clamp(pos + offset * i, ivec3(0), params.fog_volume_size - ivec3(1))) * gauss[i + 3];
 	}
-#endif
 
 	imageStore(dest_map, pos, accum);
 

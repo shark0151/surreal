@@ -101,6 +101,7 @@ public:
 	static constexpr int VOLUME_LEVELS = 3;
 	static constexpr int VOLUME_SIZE[3] = { 32, 16, 32 };
 	RID volume_probes;
+	RID volume_pasts; // their cycles' means and sums (PASS_VOLUME's ProbePast)
 	RID volume_light[VOLUME_LEVELS];
 	RID volume_direction[VOLUME_LEVELS];
 	RID volume_shadow[VOLUME_LEVELS];
