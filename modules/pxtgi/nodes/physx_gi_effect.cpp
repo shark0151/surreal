@@ -1981,7 +1981,7 @@ float ray_weight(vec3 x, vec3 dir, vec3 n, float bright_share, vec3 h, vec3 hn, 
 }
 )";
 
-const char *SHADERS[17] = {
+const char *SHADERS[18] = {
 	// PASS_ATROUS: one pass of an edge-aware a-trous filter (3x3 taps, spaced by the pass's step) over neighbors on the
 	// same surface (the same plane, facing the same way), within a reach set by how far what lights the texel is: a
 	// fraction of its rays' harmonic mean hit distance, as an irradiance cache sizes a record's reach. Light from far away
@@ -4386,9 +4386,119 @@ void main() {
 	}
 }
 )",
+	// PASS_VOLUME_FILTER: the volume's light and direction as published: each probe no brighter than the brightest
+	// neighbour it sees (a lone ray's bright hit isn't its surroundings' light), then blended with the neighbours it sees
+	// (3 x 3 x 3, binomial; one is seen when each probe's reach toward the other is a whole spacing).
+	R"(
+#[compute]
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+@COMMON@
+layout(set = 0, binding = 40) uniform sampler3D light0;
+layout(set = 0, binding = 41) uniform sampler3D light1;
+layout(set = 0, binding = 42) uniform sampler3D light2;
+layout(set = 0, binding = 43) uniform sampler3D direction0;
+layout(set = 0, binding = 44) uniform sampler3D direction1;
+layout(set = 0, binding = 45) uniform sampler3D direction2;
+layout(set = 0, binding = 46) uniform sampler3D reach0;
+layout(set = 0, binding = 47) uniform sampler3D reach1;
+layout(set = 0, binding = 48) uniform sampler3D reach2;
+layout(rgba16f, set = 0, binding = 50) uniform restrict writeonly image3D out_light0;
+layout(rgba16f, set = 0, binding = 51) uniform restrict writeonly image3D out_light1;
+layout(rgba16f, set = 0, binding = 52) uniform restrict writeonly image3D out_light2;
+layout(rgba16f, set = 0, binding = 53) uniform restrict writeonly image3D out_direction0;
+layout(rgba16f, set = 0, binding = 54) uniform restrict writeonly image3D out_direction1;
+layout(rgba16f, set = 0, binding = 55) uniform restrict writeonly image3D out_direction2;
+layout(push_constant, std430) uniform Params {
+	ivec4 base[3]; // each level's first lattice point
+}
+pc;
+
+const ivec3 VOLUME_SIZE = ivec3(32, 16, 32); // PhysXGIView::VOLUME_SIZE
+
+vec4 light_at(int level, ivec3 t) {
+	return level == 0 ? texelFetch(light0, t, 0) : (level == 1 ? texelFetch(light1, t, 0) : texelFetch(light2, t, 0));
+}
+
+vec3 direction_at(int level, ivec3 t) {
+	return (level == 0 ? texelFetch(direction0, t, 0) : (level == 1 ? texelFetch(direction1, t, 0) : texelFetch(direction2, t, 0))).xyz;
+}
+
+uvec3 reach_at(int level, ivec3 t) {
+	return uvec3((level == 0 ? texelFetch(reach0, t, 0) : (level == 1 ? texelFetch(reach1, t, 0) : texelFetch(reach2, t, 0))).rgb + 0.5);
+}
+
+// Whether a probe of reach r sees a whole spacing each way offset o goes.
+bool clear_toward(uvec3 r, ivec3 o) {
+	for (int a = 0; a < 3; a++) {
+		if ((o[a] > 0 && (r[a] & 31u) != 31u) || (o[a] < 0 && (r[a] >> 5u) != 31u)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+void main() {
+	uint index = gl_GlobalInvocationID.y * 512u + gl_GlobalInvocationID.x;
+	uint per_level = uint(VOLUME_SIZE.x * VOLUME_SIZE.y * VOLUME_SIZE.z);
+	int level = int(index / per_level);
+	if (level >= 3) {
+		return;
+	}
+	uint i = index % per_level;
+	ivec3 t = ivec3(int(i % uint(VOLUME_SIZE.x)), int((i / uint(VOLUME_SIZE.x)) % uint(VOLUME_SIZE.y)), int(i / uint(VOLUME_SIZE.x * VOLUME_SIZE.y)));
+	ivec3 base = pc.base[level].xyz;
+	ivec3 r = t - base;
+	ivec3 c = base + r - VOLUME_SIZE * ivec3(floor(vec3(r) / vec3(VOLUME_SIZE)));
+	uvec3 reach = reach_at(level, t);
+	vec4 sum = vec4(0.0);
+	vec3 toward = vec3(0.0);
+	float weights = 0.0;
+	float most = -1.0;
+	for (int k = 0; k < 27; k++) {
+		ivec3 o = ivec3(k % 3, (k / 3) % 3, k / 9) - 1;
+		ivec3 n = c + o - base;
+		if (k == 13 || any(lessThan(n, ivec3(0))) || any(greaterThanEqual(n, VOLUME_SIZE))) {
+			continue;
+		}
+		ivec3 tn = (c + o) & (VOLUME_SIZE - 1); // the sizes are powers of 2
+		if (!clear_toward(reach, o) || !clear_toward(reach_at(level, tn), -o)) {
+			continue;
+		}
+		vec4 l = light_at(level, tn);
+		float w = exp2(-float(abs(o.x) + abs(o.y) + abs(o.z)));
+		sum += l * w;
+		toward += direction_at(level, tn) * w;
+		weights += w;
+		if (l.a > 0.5) {
+			most = max(most, dot(l.rgb / l.a, vec3(0.2126, 0.7152, 0.0722)));
+		}
+	}
+	vec4 own = light_at(level, t);
+	vec3 own_toward = direction_at(level, t);
+	float lum = own.a > 0.0 ? dot(own.rgb / own.a, vec3(0.2126, 0.7152, 0.0722)) : 0.0;
+	if (most >= 0.0 && lum > most) {
+		float k = most / lum;
+		own.rgb *= k;
+		own_toward *= k;
+	}
+	vec4 l = (sum + own) / (weights + 1.0);
+	vec4 d = vec4((toward + own_toward) / (weights + 1.0), 0.0);
+	if (level == 0) {
+		imageStore(out_light0, t, l);
+		imageStore(out_direction0, t, d);
+	} else if (level == 1) {
+		imageStore(out_light1, t, l);
+		imageStore(out_direction1, t, d);
+	} else {
+		imageStore(out_light2, t, l);
+		imageStore(out_direction2, t, d);
+	}
+}
+)",
 };
 
-const char *PASS_NAMES[17] = { "atrous", "reflect", "reflect temporal", "cache", "resolve", "reflect filter", "reference", "shadow", "shadow filter", "shadow prefilter", "bright", "pt trace", "cap", "pt hold", "volume", "fog shadow", "fog far" };
+const char *PASS_NAMES[18] = { "atrous", "reflect", "reflect temporal", "cache", "resolve", "reflect filter", "reference", "shadow", "shadow filter", "shadow prefilter", "bright", "pt trace", "cap", "pt hold", "volume", "fog shadow", "fog far", "volume filter" };
 
 struct FrameData {
 	float view_to_world[16];
@@ -4679,7 +4789,7 @@ void PhysXGIView::free_data() {
 	if (rd == nullptr) {
 		return;
 	}
-	for (RID *r : { &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &filtered[0], &filtered[1], &guide, &fill_reach, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &front_reflect_trace, &front_reflect_accum[0], &front_reflect_accum[1], &front_reflect_depth[0], &front_reflect_depth[1], &front_reflect_filtered[0], &front_reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &shadow_raw, &shadow_sums, &shadow_guide, &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1], &pt_older[0], &pt_older[1], &volume_probes, &volume_light[0], &volume_light[1], &volume_light[2], &volume_direction[0], &volume_direction[1], &volume_direction[2], &volume_shadow[0], &volume_shadow[1], &volume_shadow[2], &volume_reach[0], &volume_reach[1], &volume_reach[2], &fog_shadow, &fog_far }) {
+	for (RID *r : { &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &filtered[0], &filtered[1], &guide, &fill_reach, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &front_reflect_trace, &front_reflect_accum[0], &front_reflect_accum[1], &front_reflect_depth[0], &front_reflect_depth[1], &front_reflect_filtered[0], &front_reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &shadow_raw, &shadow_sums, &shadow_guide, &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1], &pt_older[0], &pt_older[1], &volume_probes, &volume_light[0], &volume_light[1], &volume_light[2], &volume_direction[0], &volume_direction[1], &volume_direction[2], &volume_shadow[0], &volume_shadow[1], &volume_shadow[2], &volume_reach[0], &volume_reach[1], &volume_reach[2], &volume_filtered[0], &volume_filtered[1], &volume_filtered[2], &volume_filtered[3], &volume_filtered[4], &volume_filtered[5], &fog_shadow, &fog_far }) {
 		if (r->is_valid()) {
 			rd->free_rid(*r);
 			*r = RID();
@@ -4781,6 +4891,10 @@ void PhysXGIView::ensure_volume(RenderingDevice *p_rd) {
 		volume_light[i] = p_rd->texture_create(tf, RD::TextureView());
 		volume_direction[i] = p_rd->texture_create(tf, RD::TextureView());
 		volume_reach[i] = p_rd->texture_create(tf, RD::TextureView());
+		volume_filtered[i] = p_rd->texture_create(tf, RD::TextureView());
+		volume_filtered[VOLUME_LEVELS + i] = p_rd->texture_create(tf, RD::TextureView());
+		p_rd->texture_clear(volume_filtered[i], Color(0, 0, 0, 0), 0, 1, 0, 1);
+		p_rd->texture_clear(volume_filtered[VOLUME_LEVELS + i], Color(0, 0, 0, 0), 0, 1, 0, 1);
 		p_rd->texture_clear(volume_light[i], Color(0, 0, 0, 0), 0, 1, 0, 1);
 		p_rd->texture_clear(volume_direction[i], Color(0, 0, 0, 0), 0, 1, 0, 1);
 		p_rd->texture_clear(volume_reach[i], Color(0, 0, 0, 0), 0, 1, 0, 1);
@@ -5345,8 +5459,8 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			}
 			published.lo[i][3] = 1.0f / spacing;
 			published.hi[i][3] = 1.0f;
-			published.light[i] = v.volume_light[i];
-			published.direction[i] = v.volume_direction[i];
+			published.light[i] = v.volume_filtered[i];
+			published.direction[i] = v.volume_filtered[PhysXGIView::VOLUME_LEVELS + i];
 			published.shadow[i] = v.volume_shadow[i];
 			published.reach[i] = v.volume_reach[i];
 		}
@@ -5371,6 +5485,15 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		}
 		const int probes = PhysXGIView::VOLUME_LEVELS * PhysXGIView::VOLUME_SIZE[0] * PhysXGIView::VOLUME_SIZE[1] * PhysXGIView::VOLUME_SIZE[2];
 		_dispatch(rd, PASS_VOLUME, uniforms, Size2i(512, probes / 512), &volume, sizeof(volume));
+		Vector<RD::Uniform> filter_uniforms;
+		for (int i = 0; i < PhysXGIView::VOLUME_LEVELS; i++) {
+			filter_uniforms.push_back(sampled(40 + i, nearest_sampler, v.volume_light[i]));
+			filter_uniforms.push_back(sampled(43 + i, nearest_sampler, v.volume_direction[i]));
+			filter_uniforms.push_back(sampled(46 + i, nearest_sampler, v.volume_reach[i]));
+			filter_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 50 + i, v.volume_filtered[i]));
+			filter_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 53 + i, v.volume_filtered[PhysXGIView::VOLUME_LEVELS + i]));
+		}
+		_dispatch(rd, PASS_VOLUME_FILTER, filter_uniforms, Size2i(512, probes / 512), volume.base, sizeof(volume.base));
 
 		// The fog's: the farthest surface each froxel column's pixels show, and those lights reaching each froxel, on the
 		// grid it had last frame (its size rarely changes; the fog checks it's the same before reading them).

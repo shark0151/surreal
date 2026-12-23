@@ -105,6 +105,7 @@ public:
 	RID volume_direction[VOLUME_LEVELS];
 	RID volume_shadow[VOLUME_LEVELS];
 	RID volume_reach[VOLUME_LEVELS];
+	RID volume_filtered[VOLUME_LEVELS * 2]; // PASS_VOLUME_FILTER's: light, then direction (what's published)
 	RID fog_shadow; // PASS_FOG_SHADOW's, at the fog's froxel count (fog_shadow_size)
 	RID fog_far; // PASS_FOG_FAR's, a texel per froxel column
 	Vector3i fog_shadow_size;
@@ -275,6 +276,7 @@ private:
 		PASS_VOLUME,
 		PASS_FOG_SHADOW,
 		PASS_FOG_FAR,
+		PASS_VOLUME_FILTER,
 		PASS_COUNT,
 	};
 	static constexpr uint32_t REFERENCE_PATHS = 4096; // per pixel, then the reference stops tracing
