@@ -4317,6 +4317,12 @@ pc;
 @SCREEN@
 @WORLD@
 
+// A screen position froxel_far packs in one float.
+vec2 froxel_uv(float p_packed) {
+	float v = floor(p_packed / 4096.0);
+	return vec2(p_packed - v * 4096.0, v) / 4095.0;
+}
+
 void main() {
 	uint index = gl_GlobalInvocationID.y * 512u + gl_GlobalInvocationID.x;
 	uint per_slice = uint(pc.size.x * pc.size.y);
@@ -4332,58 +4338,121 @@ void main() {
 	unit.z = pow(unit.z, pc.depth.y);
 	vec3 view = vec3((unit.xy * 2.0 - 1.0) * mix(pc.frustum.xy, pc.frustum.zw, vec2(unit.z)), -pc.depth.x * unit.z);
 	view.y = -view.y;
-	// In front of the farthest surface the froxel's pixels show (as the fog clamps it): past it, none of them sees it.
-	float most = texelFetch(froxel_far, pos.xy, 0).r * 0.99 - 0.02;
+	// Where the fog lights it (as the fog places it): past the nearest surface the froxel's pixels show, along the
+	// farthest one's ray, in front of that surface; while in reach of the nearest surface, also just in front of it,
+	// lit only where both are.
+	vec4 column = texelFetch(froxel_far, pos.xy, 0);
+	bool two = false;
+	vec3 near_view = vec3(0.0);
+	if (-view.z > column.b) {
+		float near_slice = pow(column.b / pc.depth.x, 1.0 / pc.depth.y) * float(pc.size.z);
+		if (float(pos.z) < floor(near_slice) + 1.5) {
+			float z = max(column.b * 0.99 - 0.02, 0.01);
+			near_view = vec3((froxel_uv(column.a) * 2.0 - 1.0) * pc.frustum.zw * (z / pc.depth.x), -z);
+			near_view.y = -near_view.y;
+			two = true;
+		}
+		// The pixel's own ray: the fog's froxels widen from the near plane's size, not from a point.
+		view.xy = (froxel_uv(column.g) * 2.0 - 1.0) * pc.frustum.zw * (-view.z / pc.depth.x);
+		view.y = -view.y;
+	}
+	float most = column.r * 0.99 - 0.02;
 	if (-view.z > most) {
 		view *= max(most, 0.01) / -view.z;
 	}
 	vec3 x = (f.view_to_world * vec4(view, 1.0)).xyz;
+	vec3 near_x = (f.view_to_world * vec4(near_view, 1.0)).xyz;
 	vec4 lit = vec4(1.0);
 	for (int k = 0; k < 4 && pc.lights.x + k < pc.lights.y; k++) {
 		float n = pc.size.w != 0 ? float(f.cache.x) + float(k) * 0.37 : 0.0;
 		vec2 xi = pc.size.w != 0 ? fract(vec2(float(h & 0xffffu), float(h >> 16u)) / 65536.0 + n * vec2(0.7548776662, 0.5698402910)) : vec2(0.0);
 		lit[k] = light_reaches(x, pc.lights.x + k, xi);
+		if (two && lit[k] > 0.0) {
+			lit[k] = light_reaches(near_x, pc.lights.x + k, xi);
+		}
 	}
 	imageStore(froxel_shadow, pos, lit);
 }
 )",
-	// PASS_FOG_FAR: per froxel column of the volumetric fog, the farthest surface its pixels show (linear depth; the far
-	// plane for the sky). A workgroup a column.
+	// PASS_FOG_FAR: per froxel column of the volumetric fog, the farthest surface its pixels show (r, linear depth; the
+	// far plane for the sky) and the nearest (b), each with its pixel's screen position (g, a: 0 to 4095 across plus
+	// 4096 x 0 to 4095 down). A workgroup a column.
 	R"(
 #[compute]
 #version 450
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 @COMMON@
 layout(set = 0, binding = 0) uniform sampler2D depth_tex;
-layout(r32f, set = 0, binding = 31) uniform restrict writeonly image2D froxel_far;
+layout(rgba32f, set = 0, binding = 31) uniform restrict writeonly image2D froxel_far;
 layout(push_constant, std430) uniform Params {
 	ivec4 size; // xy: the fog's froxels across and down
 }
 pc;
 
-shared float s_depth[64];
+shared float s_far[64];
+shared float s_near[64];
+shared uint s_far_at[64];
+shared uint s_near_at[64];
+
+// Pixel x | y << 16 as froxel_far keeps it.
+float pack_uv(uint p_at) {
+	uvec2 q = uvec2((vec2(p_at & 0xffffu, p_at >> 16u) + 0.5) / vec2(f.sizes.xy) * 4095.0 + 0.5);
+	return float(q.x + q.y * 4096u);
+}
 
 void main() {
 	ivec2 c = ivec2(gl_WorkGroupID.xy);
 	ivec2 lo = c * f.sizes.xy / pc.size.xy;
 	ivec2 hi = min(((c + 1) * f.sizes.xy + pc.size.xy - 1) / pc.size.xy, f.sizes.xy);
-	// Reverse-Z: the farthest, the least depth. Every other pixel across and fourth down is enough.
+	// Reverse-Z: the farthest, the least depth. Every pixel (a surface seen at a grazing angle changes depth fast), a
+	// 2 x 2 block a fetch.
 	float least = 1.0;
-	for (int y = lo.y + 4 * int(gl_LocalInvocationID.y); y < hi.y; y += 32) {
+	float most = 0.0;
+	uint far_at = uint(lo.x) | (uint(lo.y) << 16u);
+	uint near_at = far_at;
+	vec2 texel = 1.0 / vec2(f.sizes.xy);
+	const ivec2 corner[4] = ivec2[](ivec2(0, 1), ivec2(1, 1), ivec2(1, 0), ivec2(0, 0)); // textureGather's order
+	for (int y = lo.y + 2 * int(gl_LocalInvocationID.y); y < hi.y; y += 16) {
 		for (int x = lo.x + 2 * int(gl_LocalInvocationID.x); x < hi.x; x += 16) {
-			least = min(least, texelFetch(depth_tex, ivec2(x, y), 0).r);
+			vec4 d4 = textureGather(depth_tex, vec2(x + 1, y + 1) * texel, 0);
+			for (int k = 0; k < 4; k++) {
+				ivec2 px = ivec2(x, y) + corner[k];
+				if (px.x >= hi.x || px.y >= hi.y) {
+					continue;
+				}
+				uint at = uint(px.x) | (uint(px.y) << 16u);
+				if (d4[k] < least) {
+					least = d4[k];
+					far_at = at;
+				}
+				if (d4[k] > most) {
+					most = d4[k];
+					near_at = at;
+				}
+			}
 		}
 	}
-	s_depth[gl_LocalInvocationIndex] = least;
+	uint i = gl_LocalInvocationIndex;
+	s_far[i] = least;
+	s_near[i] = most;
+	s_far_at[i] = far_at;
+	s_near_at[i] = near_at;
 	barrier();
 	for (uint step = 32u; step > 0u; step >>= 1u) {
-		if (gl_LocalInvocationIndex < step) {
-			s_depth[gl_LocalInvocationIndex] = min(s_depth[gl_LocalInvocationIndex], s_depth[gl_LocalInvocationIndex + step]);
+		if (i < step) {
+			if (s_far[i + step] < s_far[i]) {
+				s_far[i] = s_far[i + step];
+				s_far_at[i] = s_far_at[i + step];
+			}
+			if (s_near[i + step] > s_near[i]) {
+				s_near[i] = s_near[i + step];
+				s_near_at[i] = s_near_at[i + step];
+			}
 		}
 		barrier();
 	}
-	if (gl_LocalInvocationIndex == 0u) {
-		imageStore(froxel_far, c, vec4(linear_depth(s_depth[0], f.clip.x, f.clip.y)));
+	if (i == 0u) {
+		imageStore(froxel_far, c, vec4(linear_depth(s_far[0], f.clip.x, f.clip.y), pack_uv(s_far_at[0]), linear_depth(s_near[0], f.clip.x, f.clip.y), pack_uv(s_near_at[0])));
 	}
 }
 )",
@@ -5522,7 +5591,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 					rd->free_rid(v.fog_far);
 				}
 				tf.texture_type = RD::TEXTURE_TYPE_2D;
-				tf.format = RD::DATA_FORMAT_R32_SFLOAT;
+				tf.format = RD::DATA_FORMAT_R32G32B32A32_SFLOAT;
 				tf.depth = 1;
 				v.fog_far = rd->texture_create(tf, RD::TextureView());
 			}

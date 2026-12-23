@@ -211,7 +211,13 @@ layout(set = 1, binding = 1) uniform sampler gi_volume_sampler; // linear, repea
 layout(set = 1, binding = 2) uniform texture3D gi_volume_shadow[3];
 layout(set = 1, binding = 3) uniform texture3D gi_volume_froxels; // per froxel, the traced shadows (a channel each)
 layout(set = 1, binding = 4) uniform texture3D gi_volume_reach[3]; // per probe, how far it sees along each axis
-layout(set = 1, binding = 5) uniform texture2D gi_volume_froxel_far; // per froxel column, its pixels' farthest surface
+layout(set = 1, binding = 5) uniform texture2D gi_volume_froxel_far; // per froxel column: its pixels' farthest and nearest surface, each with its screen position
+
+// A screen position gi_volume_froxel_far packs in one float (0 to 4095 across, plus 4096 x 0 to 4095 down).
+vec2 gi_volume_uv(float p_packed) {
+	float v = floor(p_packed / 4096.0);
+	return vec2(p_packed - v * 4096.0, v) / 4095.0;
+}
 
 // How much of world point p's result level i gives (the finest level holding p, blended into the next over its last
 // two probes), and where p is in its textures.
@@ -463,10 +469,32 @@ void main() {
 	}
 
 #ifdef ENABLE_GI_VOLUME
+	vec3 gi_volume_near = vec3(0.0);
+	bool gi_volume_two = false;
 	if (params.gi_volume_froxel_shadow != 0u) {
-		// Lit in front of the farthest surface the froxel's pixels show: past it, none of them sees it (behind a wall,
-		// what's outside would light the fog before it).
-		float most = texelFetch(sampler2D(gi_volume_froxel_far, gi_volume_sampler), pos.xy, 0).r * 0.99 - 0.02;
+		// Past the nearest surface the froxel's pixels show, only some of them see it: lit along the farthest one's ray
+		// (beside a silhouette, not inside what's behind it), in front of the surface it shows (behind a wall, what's
+		// outside would light the fog before it). The nearest's take it too while it's in reach of their surface: the
+		// GI there is the dimmer of the two, the fog no brighter beside a silhouette than on either side.
+		vec4 column = texelFetch(sampler2D(gi_volume_froxel_far, gi_volume_sampler), pos.xy, 0);
+		if (-view_pos.z > column.b) {
+			float near_slice = pow(column.b / params.fog_frustum_end, 1.0 / params.detail_spread) * float(params.fog_volume_size.z);
+			if (float(pos.z) < floor(near_slice) + 1.5) {
+				float z = max(column.b * 0.99 - 0.02, 0.01);
+				gi_volume_near = vec3((gi_volume_uv(column.a) * 2.0 - 1.0) * params.fog_frustum_size_end * (z / params.fog_frustum_end), -z);
+				gi_volume_near.y = -gi_volume_near.y;
+				gi_volume_near = mat3(params.cam_rotation) * gi_volume_near + params.gi_volume_origin;
+				gi_volume_two = true;
+			}
+			// The pixel's own ray: the fog's froxels widen from the near plane's size, not from a point.
+			vec2 far_uv = gi_volume_uv(column.g);
+			view_pos.xy = (far_uv * 2.0 - 1.0) * params.fog_frustum_size_end * (-view_pos.z / params.fog_frustum_end);
+			view_pos.y = -view_pos.y;
+			screen_pos = uvec2(far_uv * params.screen_size);
+			cluster_pos = screen_pos >> params.cluster_shift;
+			cluster_offset = (params.cluster_width * cluster_pos.y + cluster_pos.x) * (params.max_cluster_element_count_div_32 + 32);
+		}
+		float most = column.r * 0.99 - 0.02;
 		if (-view_pos.z > most) {
 			view_pos *= max(most, 0.01) / -view_pos.z;
 		}
@@ -930,7 +958,12 @@ void main() {
 
 #ifdef ENABLE_GI_VOLUME
 		if (params.gi_inject > 0.0001) {
-			total_light += gi_volume_at(gi_volume_p, 0u).rgb * params.gi_inject;
+			vec3 gi = gi_volume_at(gi_volume_p, 0u).rgb;
+			if (gi_volume_two) {
+				vec3 near_gi = gi_volume_at(gi_volume_near, 0u).rgb;
+				gi = dot(near_gi, vec3(0.2126, 0.7152, 0.0722)) < dot(gi, vec3(0.2126, 0.7152, 0.0722)) ? near_gi : gi;
+			}
+			total_light += gi * params.gi_inject;
 		}
 #endif
 	}
