@@ -337,7 +337,7 @@ public:
 
 		RID sdfgi_uniform_set;
 		RID gi_volume_uniform_set;
-		RID gi_volume_textures[RenderSceneBuffersRD::GI_VOLUME_LEVELS * 2 + 1]; // what gi_volume_uniform_set holds
+		RID gi_volume_textures[RenderSceneBuffersRD::GI_VOLUME_LEVELS * 3 + 1]; // what gi_volume_uniform_set holds
 		RID sky_uniform_set;
 
 		int last_shadow_filter = -1;

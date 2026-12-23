@@ -4044,15 +4044,20 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		RD::Uniform shadow;
 		shadow.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
 		shadow.binding = 44;
+		RD::Uniform reach;
+		reach.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+		reach.binding = 45;
 		const RID black = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_3D_BLACK);
 		for (int i = 0; i < RenderSceneBuffersRD::GI_VOLUME_LEVELS; i++) {
 			light.append_id(gi_volume ? rb->gi_volume.light[i] : black);
 			direction.append_id(gi_volume ? rb->gi_volume.direction[i] : black);
 			shadow.append_id(gi_volume ? rb->gi_volume.shadow[i] : black);
+			reach.append_id(gi_volume ? rb->gi_volume.reach[i] : black);
 		}
 		uniforms.push_back(light);
 		uniforms.push_back(direction);
 		uniforms.push_back(shadow);
+		uniforms.push_back(reach);
 	}
 	{
 		// The front layer's depth and reflection (see RB_SCOPE_FRONT_LAYER), for the transparent pass only: the front

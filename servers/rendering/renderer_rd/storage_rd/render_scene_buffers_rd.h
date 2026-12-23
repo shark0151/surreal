@@ -214,6 +214,8 @@ public:
 		RID light[GI_VOLUME_LEVELS];
 		RID direction[GI_VOLUME_LEVELS];
 		RID shadow[GI_VOLUME_LEVELS];
+		// How far each probe sees along each axis, in 31sts of a spacing: rgb for x, y, z, each + x 1 + - x 32.
+		RID reach[GI_VOLUME_LEVELS];
 		uint32_t shadow_channels = 0;
 		// Per froxel of the volumetric fog, the share of each of those lights' light (channels as shadow's) reaching its
 		// centre: for a fog of froxel_size froxels, its half size froxel_frustum (xy at the camera, zw at its far end),

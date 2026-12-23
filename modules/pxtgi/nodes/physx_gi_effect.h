@@ -104,6 +104,7 @@ public:
 	RID volume_light[VOLUME_LEVELS];
 	RID volume_direction[VOLUME_LEVELS];
 	RID volume_shadow[VOLUME_LEVELS];
+	RID volume_reach[VOLUME_LEVELS];
 	RID fog_shadow; // PASS_FOG_SHADOW's, at the fog's froxel count (fog_shadow_size)
 	Vector3i fog_shadow_size;
 

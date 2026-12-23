@@ -210,6 +210,7 @@ layout(set = 1, binding = 0) uniform texture3D gi_volume_light[3];
 layout(set = 1, binding = 1) uniform sampler gi_volume_sampler; // linear, repeat
 layout(set = 1, binding = 2) uniform texture3D gi_volume_shadow[3];
 layout(set = 1, binding = 3) uniform texture3D gi_volume_froxels; // per froxel, the traced shadows (a channel each)
+layout(set = 1, binding = 4) uniform texture3D gi_volume_reach[3]; // per probe, how far it sees along each axis
 
 // How much of world point p's result level i gives (the finest level holding p, blended into the next over its last
 // two probes), and where p is in its textures.
@@ -219,6 +220,42 @@ float gi_volume_level(int i, vec3 p, out vec3 uvw) {
 	vec3 to_hi = (params.gi_volume_hi[i].xyz - p) * inv_spacing;
 	uvw = p * inv_spacing / vec3(textureSize(sampler3D(gi_volume_light[i], gi_volume_sampler), 0));
 	return clamp(min(min(min(from_lo.x, from_lo.y), from_lo.z), min(min(to_hi.x, to_hi.y), to_hi.z)) - 1.0, 0.0, 1.0);
+}
+
+// How much a probe counts at a point d from it (in spacings): fully within its reach along every axis (p_reach: as
+// gi_volume_reach's), else next to nothing (a wall between).
+float gi_volume_sees(vec3 d, vec3 p_reach) {
+	uvec3 r = uvec3(p_reach + 0.5);
+	vec3 limit = mix(vec3(r >> 5u), vec3(r & 31u), step(0.0, d)) / 31.0;
+	return all(lessThanEqual(abs(d), limit)) ? 1.0 : 0.02;
+}
+
+// Level i at world point p: its eight probes around p blended (trilinear, those that can't see p left out), the light's
+// mean (rgb) and the valid share (a); r_lit, a traced shadow channel's share (p_channel, 0: none).
+vec4 gi_volume_probes(int i, vec3 p, uint p_channel, out float r_lit) {
+	ivec3 size = textureSize(sampler3D(gi_volume_light[i], gi_volume_sampler), 0);
+	vec3 q = p * params.gi_volume_lo[i].w - 0.5;
+	vec3 c = floor(q);
+	vec3 f = q - c;
+	vec4 sum = vec4(0.0);
+	float weights = 0.0;
+	r_lit = 0.0;
+	for (int k = 0; k < 8; k++) {
+		vec3 o = vec3(k & 1, (k >> 1) & 1, k >> 2);
+		vec3 tri = mix(1.0 - f, f, o);
+		ivec3 texel = (ivec3(c + o)) & (size - 1); // the sizes are powers of 2
+		float w = tri.x * tri.y * tri.z * gi_volume_sees(f - o, texelFetch(sampler3D(gi_volume_reach[i], gi_volume_sampler), texel, 0).rgb);
+		sum += texelFetch(sampler3D(gi_volume_light[i], gi_volume_sampler), texel, 0) * w;
+		if (p_channel != 0u) {
+			r_lit += texelFetch(sampler3D(gi_volume_shadow[i], gi_volume_sampler), texel, 0)[p_channel - 1u] * w;
+		}
+		weights += w;
+	}
+	if (sum.a < 1e-6) {
+		return vec4(0.0);
+	}
+	r_lit /= sum.a;
+	return vec4(sum.rgb / sum.a, sum.a / max(weights, 1e-6));
 }
 
 // At world point p, the volume's mean light (rgb, none where it has none) and the share of a traced shadow light's
@@ -236,13 +273,13 @@ vec4 gi_volume_at(vec3 p, uint p_bits) {
 		if (w <= 0.0) {
 			continue;
 		}
-		vec4 light = textureLod(sampler3D(gi_volume_light[i], gi_volume_sampler), uvw, 0.0);
+		float lit;
+		vec4 light = gi_volume_probes(i, p, channel, lit);
 		if (light.a < 1e-3) {
 			continue;
 		}
-		float lit = channel != 0u ? textureLod(sampler3D(gi_volume_shadow[i], gi_volume_sampler), uvw, 0.0)[channel - 1u] : light.a;
 		w *= smoothstep(0.0, 0.25, light.a);
-		sum += vec4(light.rgb, lit) / light.a * w * left;
+		sum += vec4(light.rgb, channel != 0u ? lit : 1.0) * w * left;
 		left *= 1.0 - w;
 	}
 	return sum + vec4(0.0, 0.0, 0.0, left);
