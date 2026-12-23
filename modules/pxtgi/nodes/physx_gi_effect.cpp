@@ -4323,6 +4323,22 @@ vec2 froxel_uv(float p_packed) {
 	return vec2(p_packed - v * 4096.0, v) / 4095.0;
 }
 
+// The froxel column pos is lit as (froxel_far's). Past every surface its own pixels show, only pixels beside it see a
+// froxel (the fog is sampled linearly across columns): there, the neighbour that sees deepest past it.
+vec4 froxel_column(ivec3 pos) {
+	vec4 column = texelFetch(froxel_far, pos.xy, 0);
+	if (float(pos.z) > pow(column.r / pc.depth.x, 1.0 / pc.depth.y) * float(pc.size.z) + 0.5) {
+		float z = pc.depth.x * pow((float(pos.z) + 0.5) / float(pc.size.z), pc.depth.y);
+		for (int k = 0; k < 9; k++) {
+			vec4 c = texelFetch(froxel_far, clamp(pos.xy + ivec2(k % 3 - 1, k / 3 - 1), ivec2(0), pc.size.xy - 1), 0);
+			if (c.r > z && c.r > column.r) {
+				column = c;
+			}
+		}
+	}
+	return column;
+}
+
 void main() {
 	uint index = gl_GlobalInvocationID.y * 512u + gl_GlobalInvocationID.x;
 	uint per_slice = uint(pc.size.x * pc.size.y);
@@ -4341,7 +4357,7 @@ void main() {
 	// Where the fog lights it (as the fog places it): past the nearest surface the froxel's pixels show, along the
 	// farthest one's ray, in front of that surface; while in reach of the nearest surface, also just in front of it,
 	// lit only where both are.
-	vec4 column = texelFetch(froxel_far, pos.xy, 0);
+	vec4 column = froxel_column(pos);
 	bool two = false;
 	vec3 near_view = vec3(0.0);
 	if (-view.z > column.b) {

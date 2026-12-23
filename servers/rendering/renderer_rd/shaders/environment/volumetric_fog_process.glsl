@@ -224,6 +224,21 @@ vec2 gi_volume_uv(float p_packed) {
 	return vec2(p_packed - v * 4096.0, v) / 4095.0;
 }
 
+// The froxel column pos is lit as (gi_volume_froxel_far's), as the effect's froxel_column takes it.
+vec4 gi_volume_column(ivec3 pos) {
+	vec4 column = texelFetch(sampler2D(gi_volume_froxel_far, gi_volume_sampler), pos.xy, 0);
+	if (float(pos.z) > pow(column.r / params.fog_frustum_end, 1.0 / params.detail_spread) * float(params.fog_volume_size.z) + 0.5) {
+		float z = params.fog_frustum_end * pow((float(pos.z) + 0.5) / float(params.fog_volume_size.z), params.detail_spread);
+		for (int k = 0; k < 9; k++) {
+			vec4 c = texelFetch(sampler2D(gi_volume_froxel_far, gi_volume_sampler), clamp(pos.xy + ivec2(k % 3 - 1, k / 3 - 1), ivec2(0), params.fog_volume_size.xy - 1), 0);
+			if (c.r > z && c.r > column.r) {
+				column = c;
+			}
+		}
+	}
+	return column;
+}
+
 // How much of world point p's result level i gives (the finest level holding p, blended into the next over its last
 // two probes), and where p is in its textures.
 float gi_volume_level(int i, vec3 p, out vec3 uvw) {
@@ -511,7 +526,7 @@ void main() {
 		// (beside a silhouette, not inside what's behind it), in front of the surface it shows (behind a wall, what's
 		// outside would light the fog before it). The nearest's take it too while it's in reach of their surface: the
 		// GI there is the dimmer of the two, the fog no brighter beside a silhouette than on either side.
-		vec4 column = texelFetch(sampler2D(gi_volume_froxel_far, gi_volume_sampler), pos.xy, 0);
+		vec4 column = gi_volume_column(pos);
 		if (-view_pos.z > column.b) {
 			float near_slice = pow(column.b / params.fog_frustum_end, 1.0 / params.detail_spread) * float(params.fog_volume_size.z);
 			if (float(pos.z) < floor(near_slice) + 1.5) {
