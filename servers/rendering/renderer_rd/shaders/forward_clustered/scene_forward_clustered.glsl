@@ -2070,6 +2070,11 @@ void fragment_shader(in SceneData scene_data) {
 		ambient_light = amb_accum.rgb;
 	}
 
+	// The GI volume an effect providing the GI keeps (RenderSceneBuffersRD::gi_volume), for those without SDFGI or VoxelGI.
+	if (sc_use_forward_gi() && implementation_data.gi_volume_hi[0].w > 0.5 && !bool(instances.data[instance_index].flags & (INSTANCE_FLAGS_USE_SDFGI | INSTANCE_FLAGS_USE_VOXEL_GI))) {
+		ambient_light = gi_volume_ambient((inv_view_matrix * vec4(vertex, 1.0)).xyz, normalize(mat3(inv_view_matrix) * indirect_normal), ambient_light);
+	}
+
 	if (front_layer) {
 		indirect_specular_light = mix(sky_specular_light, front_reflection.rgb, front_reflection.a);
 	}

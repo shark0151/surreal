@@ -202,6 +202,20 @@ public:
 	uint32_t front_layer_surfaces = 0; // what the front layer drew this frame (see RB_SCOPE_FRONT_LAYER)
 	Rect2i front_layer_rect; // the internal size's pixels they may cover (their bounds on screen)
 
+	// The light around the camera that an effect providing the GI (COMPOSITOR_EFFECT_FLAG_PROVIDES_GI) keeps for the
+	// transparent surfaces and the volumetric fog: nested grids of probes, a level each, read with repeat (lattice point
+	// c, at (c + 0.5) x spacing, is texel c mod size). light: rgb the mean light arriving times the probe's validity (0 or 1), a the validity;
+	// direction: xyz 3 x the mean of its luminance times its direction, times the validity. lo / hi: the grid's first
+	// and last lattice points in world space (w: 1 / spacing, and 1 for a level in use).
+	static constexpr int GI_VOLUME_LEVELS = 3;
+	struct GIVolume {
+		RID light[GI_VOLUME_LEVELS];
+		RID direction[GI_VOLUME_LEVELS];
+		float lo[GI_VOLUME_LEVELS][4] = {};
+		float hi[GI_VOLUME_LEVELS][4] = {};
+		bool is_valid() const { return hi[0][3] > 0.5f; }
+	} gi_volume;
+
 	RenderSceneBuffersRD();
 	virtual ~RenderSceneBuffersRD();
 

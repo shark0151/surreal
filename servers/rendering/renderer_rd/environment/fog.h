@@ -37,6 +37,7 @@
 #include "servers/rendering/renderer_rd/shaders/environment/volumetric_fog.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/volumetric_fog_process.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_buffer_custom_data_rd.h"
+#include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
 #include "servers/rendering/storage/utilities.h"
 
 #define RB_SCOPE_FOG SNAME("Fog")
@@ -141,6 +142,7 @@ private:
 		enum {
 			VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY,
 			VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_SDFGI,
+			VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_GI_VOLUME,
 			VOLUMETRIC_FOG_PROCESS_SHADER_FILTER,
 			VOLUMETRIC_FOG_PROCESS_SHADER_FOG,
 			VOLUMETRIC_FOG_PROCESS_SHADER_COPY,
@@ -188,6 +190,10 @@ private:
 			float cam_rotation[12];
 			float to_prev_view[16];
 			float radiance_inverse_xform[12];
+
+			float gi_volume_lo[RenderSceneBuffersRD::GI_VOLUME_LEVELS][4]; // RenderSceneBuffersRD::gi_volume's
+			float gi_volume_hi[RenderSceneBuffersRD::GI_VOLUME_LEVELS][4];
+			float gi_volume_origin[4]; // xyz: the camera's position (the fog's positions are relative to it)
 		};
 
 		VolumetricFogProcessShaderRD process_shader;
@@ -327,6 +333,8 @@ public:
 		} gi_dependent_sets;
 
 		RID sdfgi_uniform_set;
+		RID gi_volume_uniform_set;
+		RID gi_volume_textures[RenderSceneBuffersRD::GI_VOLUME_LEVELS]; // what gi_volume_uniform_set holds
 		RID sky_uniform_set;
 
 		int last_shadow_filter = -1;
@@ -367,6 +375,7 @@ public:
 		ClusterBuilderRD *cluster_builder;
 		GI *gi;
 		Ref<GI::SDFGI> sdfgi;
+		const RenderSceneBuffersRD::GIVolume *gi_volume = nullptr; // the GI volume to take the GI from, if no SDFGI
 		Ref<GI::RenderBuffersGI> rbgi;
 		RID env;
 		SkyRD *sky;

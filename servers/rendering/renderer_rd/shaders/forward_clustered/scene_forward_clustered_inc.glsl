@@ -349,6 +349,9 @@ struct ImplementationData {
 	float volumetric_fog_inv_length;
 	float volumetric_fog_detail_spread;
 	uint volumetric_fog_pad;
+
+	vec4 gi_volume_lo[3]; // RenderSceneBuffersRD::gi_volume's (hi's w: 0 for a level not in use)
+	vec4 gi_volume_hi[3];
 };
 
 layout(set = 1, binding = 1, std140) uniform ImplementationDataBlock {
@@ -506,6 +509,44 @@ float traced_shadow_sample(uint p_bits, vec2 p_screen_uv) {
 // The front layer (RB_SCOPE_FRONT_LAYER): the nearest lit see-through surface's depth (0: none) and its reflection.
 layout(set = 1, binding = 40) uniform texture2D front_depth_buffer;
 layout(set = 1, binding = 41) uniform texture2D front_reflection_buffer;
+
+// The GI volume (RenderSceneBuffersRD::gi_volume): a level each.
+layout(set = 1, binding = 42) uniform texture3D gi_volume_light[3];
+layout(set = 1, binding = 43) uniform texture3D gi_volume_direction[3];
+
+// The ambient light the GI volume holds at world point p for a surface facing n, blended over its own (p_ambient) where
+// the volume has none. The finest level holding p, blended into the next over its last two probes.
+vec3 gi_volume_ambient(vec3 p, vec3 n, vec3 p_ambient) {
+	float left = 1.0; // how much of the result is still to come from coarser levels
+	vec3 sum = vec3(0.0);
+	for (int i = 0; i < 3 && left > 0.0; i++) {
+		if (implementation_data.gi_volume_hi[i].w < 0.5) {
+			break;
+		}
+		float inv_spacing = implementation_data.gi_volume_lo[i].w;
+		vec3 from_lo = (p - implementation_data.gi_volume_lo[i].xyz) * inv_spacing;
+		vec3 to_hi = (implementation_data.gi_volume_hi[i].xyz - p) * inv_spacing;
+		float edge = min(min(min(from_lo.x, from_lo.y), from_lo.z), min(min(to_hi.x, to_hi.y), to_hi.z));
+		float w = clamp(edge - 1.0, 0.0, 1.0);
+		if (w <= 0.0) {
+			continue;
+		}
+		vec3 uvw = p * inv_spacing / vec3(textureSize(sampler3D(gi_volume_light[i], SAMPLER_LINEAR_REPEAT), 0));
+		vec4 light = textureLod(sampler3D(gi_volume_light[i], SAMPLER_LINEAR_REPEAT), uvw, 0.0);
+		if (light.a < 1e-3) {
+			continue;
+		}
+		vec3 direction = textureLod(sampler3D(gi_volume_direction[i], SAMPLER_LINEAR_REPEAT), uvw, 0.0).xyz / light.a;
+		light.rgb /= light.a;
+		// Irradiance from the mean and its luminance's direction (L1): mean x (1 + 2/3 direction . n / luminance).
+		float luminance = max(dot(light.rgb, vec3(0.2126, 0.7152, 0.0722)), 1e-6);
+		vec3 here = light.rgb * max(1.0 + (2.0 / 3.0) * dot(direction, n) / luminance, 0.0);
+		w *= smoothstep(0.0, 0.25, light.a); // next to probes inside things, the valid ones it has
+		sum += here * w * left;
+		left *= 1.0 - w;
+	}
+	return sum + p_ambient * left;
+}
 
 #endif
 

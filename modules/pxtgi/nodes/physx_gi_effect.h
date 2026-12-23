@@ -96,8 +96,16 @@ public:
 	uint32_t history_serial = 0; // PXTGI3D::reset_history's count when this view last dropped its history
 	Transform3D prev_cam_transform;
 	Projection prev_projection;
+	// The GI volume (PASS_VOLUME, RenderSceneBuffersRD::gi_volume): its probes' running means, and per level the
+	// textures Godot reads.
+	static constexpr int VOLUME_LEVELS = 3;
+	static constexpr int VOLUME_SIZE[3] = { 32, 16, 32 };
+	RID volume_probes;
+	RID volume_light[VOLUME_LEVELS];
+	RID volume_direction[VOLUME_LEVELS];
 
 	void ensure(RenderingDevice *p_rd, const Size2i &p_frame, int p_trace_shift);
+	void ensure_volume(RenderingDevice *p_rd);
 	void configure(RenderSceneBuffersRD *p_render_buffers) override {}
 	void free_data() override;
 	~PhysXGIView() { free_data(); }
@@ -107,7 +115,8 @@ public:
 // every Forward+ surface shader multiplies by its albedo (COMPOSITOR_EFFECT_FLAG_PROVIDES_GI: Godot's own GI step
 // doesn't run). The visible pixels are path traced against the collision shapes, a share of them a frame, a hit taking
 // the light last frame's image showed there or else a radiance cache's; filtered along depth and normals. Plus traced
-// reflections and traced shadows, the emissives' direct light among them.
+// reflections, traced shadows (the emissives' direct light among them), and the GI volume the transparent surfaces and
+// the volumetric fog take (PASS_VOLUME).
 class PhysXGIEffect : public CompositorEffect {
 	GDCLASS(PhysXGIEffect, CompositorEffect);
 
@@ -258,6 +267,7 @@ private:
 		PASS_PT_TRACE,
 		PASS_CAP,
 		PASS_PT_HOLD,
+		PASS_VOLUME,
 		PASS_COUNT,
 	};
 	static constexpr uint32_t REFERENCE_PATHS = 4096; // per pixel, then the reference stops tracing

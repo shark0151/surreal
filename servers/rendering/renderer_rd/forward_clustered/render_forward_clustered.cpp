@@ -767,6 +767,15 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 	scene_state.ubo.gi_upscale_for_msaa = false;
 	scene_state.ubo.volumetric_fog_enabled = false;
 
+	// The GI volume, while the effect that keeps it provides the GI.
+	const bool gi_volume = _gi_volume_in_use(p_render_data);
+	for (int i = 0; i < RenderSceneBuffersRD::GI_VOLUME_LEVELS; i++) {
+		for (int j = 0; j < 4; j++) {
+			scene_state.ubo.gi_volume_lo[i][j] = gi_volume ? rd->gi_volume.lo[i][j] : 0.0f;
+			scene_state.ubo.gi_volume_hi[i][j] = gi_volume ? rd->gi_volume.hi[i][j] : 0.0f;
+		}
+	}
+
 	if (rd.is_valid()) {
 		if (rd->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED) {
 			scene_state.ubo.gi_upscale_for_msaa = true;
@@ -1377,7 +1386,7 @@ void RenderForwardClustered::_debug_draw_cluster(Ref<RenderSceneBuffersRD> p_ren
 ////////////////////////////////////////////////////////////////////////////////
 // FOG SHADER
 
-void RenderForwardClustered::_update_volumetric_fog(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_environment, const Projection &p_cam_projection, const Transform3D &p_cam_transform, const Transform3D &p_prev_cam_inv_transform, RID p_shadow_atlas, int p_directional_light_count, bool p_use_directional_shadows, int p_positional_light_count, int p_voxel_gi_count, const PagedArray<RID> &p_fog_volumes) {
+void RenderForwardClustered::_update_volumetric_fog(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_environment, const Projection &p_cam_projection, const Transform3D &p_cam_transform, const Transform3D &p_prev_cam_inv_transform, RID p_shadow_atlas, int p_directional_light_count, bool p_use_directional_shadows, int p_positional_light_count, int p_voxel_gi_count, const PagedArray<RID> &p_fog_volumes, bool p_use_gi_volume) {
 	ERR_FAIL_COND(p_render_buffers.is_null());
 
 	Ref<RenderBufferDataForwardClustered> rb_data = p_render_buffers->get_custom_data(RB_SCOPE_FORWARD_CLUSTERED);
@@ -1443,6 +1452,7 @@ void RenderForwardClustered::_update_volumetric_fog(Ref<RenderSceneBuffersRD> p_
 		settings.cluster_builder = rb_data->cluster_builder;
 		settings.rbgi = rbgi;
 		settings.sdfgi = sdfgi;
+		settings.gi_volume = p_use_gi_volume ? &p_render_buffers->gi_volume : nullptr;
 		settings.env = p_environment;
 		settings.sky = &sky;
 		settings.gi = &gi;
@@ -1790,7 +1800,7 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 	if (rb_data.is_valid()) {
 		RENDER_TIMESTAMP("Update Volumetric Fog");
 		bool directional_shadows = RendererRD::LightStorage::get_singleton()->has_directional_shadows(directional_light_count);
-		_update_volumetric_fog(rb, p_render_data->environment, p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform, p_render_data->scene_data->prev_cam_transform.affine_inverse(), p_render_data->shadow_atlas, directional_light_count, directional_shadows, positional_light_count, p_render_data->voxel_gi_count, *p_render_data->fog_volumes);
+		_update_volumetric_fog(rb, p_render_data->environment, p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform, p_render_data->scene_data->prev_cam_transform.affine_inverse(), p_render_data->shadow_atlas, directional_light_count, directional_shadows, positional_light_count, p_render_data->voxel_gi_count, *p_render_data->fog_volumes, _gi_volume_in_use(p_render_data));
 	}
 }
 
@@ -3594,6 +3604,23 @@ void RenderForwardClustered::_update_render_base_uniform_set() {
 	}
 }
 
+// Whether the transparent surfaces and the fog read the GI volume: only from the effect that provides this frame's GI.
+bool RenderForwardClustered::_gi_volume_in_use(const RenderDataRD *p_render_data) {
+	if (p_render_data == nullptr || p_render_data->render_buffers.is_null() || p_render_data->reflection_probe.is_valid()) {
+		return false;
+	}
+	const RenderSceneBuffersRD::GIVolume &volume = p_render_data->render_buffers->gi_volume;
+	if (!volume.is_valid() || !_compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_PROVIDES_GI, RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_OPAQUE)) {
+		return false;
+	}
+	for (int i = 0; i < RenderSceneBuffersRD::GI_VOLUME_LEVELS; i++) {
+		if (!RD::get_singleton()->texture_is_valid(volume.light[i]) || !RD::get_singleton()->texture_is_valid(volume.direction[i])) {
+			return false;
+		}
+	}
+	return true;
+}
+
 RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index, bool p_use_directional_shadow_atlas, bool p_use_front_layer) {
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
@@ -4003,6 +4030,23 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		}
 		u.append_id(mask.is_valid() ? mask : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_WHITE));
 		uniforms.push_back(u);
+	}
+	{
+		// The GI volume (RenderSceneBuffersRD::gi_volume), black without one.
+		const bool gi_volume = _gi_volume_in_use(p_render_data);
+		RD::Uniform light;
+		light.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+		light.binding = 42;
+		RD::Uniform direction;
+		direction.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+		direction.binding = 43;
+		const RID black = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_3D_BLACK);
+		for (int i = 0; i < RenderSceneBuffersRD::GI_VOLUME_LEVELS; i++) {
+			light.append_id(gi_volume ? rb->gi_volume.light[i] : black);
+			direction.append_id(gi_volume ? rb->gi_volume.direction[i] : black);
+		}
+		uniforms.push_back(light);
+		uniforms.push_back(direction);
 	}
 	{
 		// The front layer's depth and reflection (see RB_SCOPE_FRONT_LAYER), for the transparent pass only: the front

@@ -191,8 +191,18 @@ layout(set = 0, binding = 15, std140) uniform Params {
 	mat4 to_prev_view;
 
 	mat3 radiance_inverse_xform;
+
+	vec4 gi_volume_lo[3]; // RenderSceneBuffersRD::gi_volume's
+	vec4 gi_volume_hi[3];
+	vec4 gi_volume_origin; // xyz: the camera's position
 }
 params;
+
+#ifdef ENABLE_GI_VOLUME
+// The GI volume an effect providing the GI keeps (RenderSceneBuffersRD::gi_volume) on set 1: its light, a level each.
+layout(set = 1, binding = 0) uniform texture3D gi_volume_light[3];
+layout(set = 1, binding = 1) uniform sampler gi_volume_sampler; // linear, repeat
+#endif
 #ifndef MODE_COPY
 layout(set = 0, binding = 16) uniform texture3D prev_density_texture;
 
@@ -796,6 +806,36 @@ void main() {
 			total_light += ambient_total * params.gi_inject;
 		}
 
+#endif
+
+#ifdef ENABLE_GI_VOLUME
+		// The finest level holding the point, blended into the next over its last two probes.
+		{
+			vec3 p = world_pos + params.gi_volume_origin.xyz;
+			float left = 1.0;
+			vec3 sum = vec3(0.0);
+			for (int i = 0; i < 3 && left > 0.0; i++) {
+				if (params.gi_volume_hi[i].w < 0.5) {
+					break;
+				}
+				float inv_spacing = params.gi_volume_lo[i].w;
+				vec3 from_lo = (p - params.gi_volume_lo[i].xyz) * inv_spacing;
+				vec3 to_hi = (params.gi_volume_hi[i].xyz - p) * inv_spacing;
+				float w = clamp(min(min(min(from_lo.x, from_lo.y), from_lo.z), min(min(to_hi.x, to_hi.y), to_hi.z)) - 1.0, 0.0, 1.0);
+				if (w <= 0.0) {
+					continue;
+				}
+				vec3 uvw = p * inv_spacing / vec3(textureSize(sampler3D(gi_volume_light[i], gi_volume_sampler), 0));
+				vec4 light = textureLod(sampler3D(gi_volume_light[i], gi_volume_sampler), uvw, 0.0);
+				if (light.a < 1e-3) {
+					continue;
+				}
+				w *= smoothstep(0.0, 0.25, light.a);
+				sum += light.rgb / light.a * w * left;
+				left *= 1.0 - w;
+			}
+			total_light += sum * params.gi_inject;
+		}
 #endif
 	}
 

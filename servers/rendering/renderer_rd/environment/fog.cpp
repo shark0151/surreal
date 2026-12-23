@@ -314,6 +314,7 @@ ALBEDO = vec3(1.0);
 				base_define += no_atomics ? "\n#define NO_IMAGE_ATOMICS" : "";
 				volumetric_fog_modes.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_DENSITY\n", false));
 				volumetric_fog_modes.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_DENSITY\n#define ENABLE_SDFGI\n", false));
+				volumetric_fog_modes.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_DENSITY\n#define ENABLE_GI_VOLUME\n", false));
 				volumetric_fog_modes.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_FILTER\n", false));
 				volumetric_fog_modes.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_FOG\n", false));
 				volumetric_fog_modes.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_COPY\n", false));
@@ -542,6 +543,9 @@ Fog::VolumetricFog::~VolumetricFog() {
 
 	if (sdfgi_uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(sdfgi_uniform_set)) {
 		RD::get_singleton()->free_rid(sdfgi_uniform_set);
+	}
+	if (gi_volume_uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(gi_volume_uniform_set)) {
+		RD::get_singleton()->free_rid(gi_volume_uniform_set);
 	}
 	if (sky_uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(sky_uniform_set)) {
 		RD::get_singleton()->free_rid(sky_uniform_set);
@@ -1062,6 +1066,32 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 		}
 	}
 
+	// Else the GI volume, from an effect providing the GI.
+	bool using_gi_volume = !using_sdfgi && p_settings.gi_volume != nullptr && RendererSceneRenderRD::get_singleton()->environment_get_volumetric_fog_gi_inject(p_settings.env) > 0.0001;
+
+	if (using_gi_volume) {
+		bool same = fog->gi_volume_uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(fog->gi_volume_uniform_set);
+		for (int i = 0; i < RenderSceneBuffersRD::GI_VOLUME_LEVELS; i++) {
+			same = same && fog->gi_volume_textures[i] == p_settings.gi_volume->light[i];
+		}
+		if (!same) {
+			if (fog->gi_volume_uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(fog->gi_volume_uniform_set)) {
+				RD::get_singleton()->free_rid(fog->gi_volume_uniform_set);
+			}
+			Vector<RD::Uniform> uniforms;
+			RD::Uniform u;
+			u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+			u.binding = 0;
+			for (int i = 0; i < RenderSceneBuffersRD::GI_VOLUME_LEVELS; i++) {
+				u.append_id(p_settings.gi_volume->light[i]);
+				fog->gi_volume_textures[i] = p_settings.gi_volume->light[i];
+			}
+			uniforms.push_back(u);
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 1, material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED)));
+			fog->gi_volume_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, volumetric_fog.process_shader.version_get_shader(volumetric_fog.process_shader_version, _get_fog_process_variant(VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_GI_VOLUME)), 1);
+		}
+	}
+
 	fog->length = RendererSceneRenderRD::get_singleton()->environment_get_volumetric_fog_length(p_settings.env);
 	fog->spread = RendererSceneRenderRD::get_singleton()->environment_get_volumetric_fog_detail_spread(p_settings.env);
 
@@ -1166,6 +1196,17 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 	sky_transform = sky_transform.inverse() * p_cam_transform.basis;
 	RendererRD::MaterialStorage::store_transform_3x3(sky_transform, params.radiance_inverse_xform);
 
+	for (int i = 0; i < RenderSceneBuffersRD::GI_VOLUME_LEVELS; i++) {
+		for (int j = 0; j < 4; j++) {
+			params.gi_volume_lo[i][j] = using_gi_volume ? p_settings.gi_volume->lo[i][j] : 0.0f;
+			params.gi_volume_hi[i][j] = using_gi_volume ? p_settings.gi_volume->hi[i][j] : 0.0f;
+		}
+	}
+	params.gi_volume_origin[0] = p_cam_transform.origin.x;
+	params.gi_volume_origin[1] = p_cam_transform.origin.y;
+	params.gi_volume_origin[2] = p_cam_transform.origin.z;
+	params.gi_volume_origin[3] = 0.0f;
+
 	RD::get_singleton()->draw_command_begin_label("Render Volumetric Fog");
 
 	RENDER_TIMESTAMP("Render Fog");
@@ -1173,12 +1214,14 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 
 	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
 
-	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, volumetric_fog.process_pipelines[using_sdfgi ? VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_SDFGI : VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY].get_rid());
+	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, volumetric_fog.process_pipelines[using_sdfgi ? VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_SDFGI : (using_gi_volume ? VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_GI_VOLUME : VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY)].get_rid());
 
 	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, fog->gi_dependent_sets.process_uniform_set_density, 0);
 
 	if (using_sdfgi) {
 		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, fog->sdfgi_uniform_set, 1);
+	} else if (using_gi_volume) {
+		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, fog->gi_volume_uniform_set, 1);
 	}
 	RD::get_singleton()->compute_list_dispatch_threads(compute_list, fog->width, fog->height, fog->depth);
 	RD::get_singleton()->compute_list_add_barrier(compute_list);
