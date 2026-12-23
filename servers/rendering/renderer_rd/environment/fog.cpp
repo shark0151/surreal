@@ -316,6 +316,7 @@ ALBEDO = vec3(1.0);
 				volumetric_fog_modes.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_DENSITY\n#define ENABLE_SDFGI\n", false));
 				volumetric_fog_modes.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_DENSITY\n#define ENABLE_GI_VOLUME\n", false));
 				volumetric_fog_modes.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_FILTER\n", false));
+				volumetric_fog_modes.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_FILTER\n#define FILTER_EDGES\n", false));
 				volumetric_fog_modes.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_FOG\n", false));
 				volumetric_fog_modes.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_COPY\n", false));
 				shader_group++;
@@ -546,6 +547,9 @@ Fog::VolumetricFog::~VolumetricFog() {
 	}
 	if (gi_volume_uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(gi_volume_uniform_set)) {
 		RD::get_singleton()->free_rid(gi_volume_uniform_set);
+	}
+	if (filter_edges_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(filter_edges_set)) {
+		RD::get_singleton()->free_rid(filter_edges_set);
 	}
 	if (sky_uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(sky_uniform_set)) {
 		RD::get_singleton()->free_rid(sky_uniform_set);
@@ -1249,6 +1253,23 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 		}
 		params.gi_volume_froxel_shadow = same ? 1 : 0;
 	}
+	// The filter, where the froxels' farthest surfaces are known, not across a silhouette.
+	const bool filter_edges = params.gi_volume_froxel_shadow != 0;
+	if (filter_edges && (fog->filter_edges_far != froxel_far || !fog->filter_edges_set.is_valid() || !RD::get_singleton()->uniform_set_is_valid(fog->filter_edges_set))) {
+		if (fog->filter_edges_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(fog->filter_edges_set)) {
+			RD::get_singleton()->free_rid(fog->filter_edges_set);
+		}
+		Vector<RD::Uniform> uniforms;
+		RD::Uniform far;
+		far.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+		far.binding = 0;
+		far.append_id(froxel_far);
+		uniforms.push_back(far);
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 1, material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED)));
+		fog->filter_edges_set = RD::get_singleton()->uniform_set_create(uniforms, volumetric_fog.process_shader.version_get_shader(volumetric_fog.process_shader_version, _get_fog_process_variant(VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_FILTER_EDGES)), 1);
+		fog->filter_edges_far = froxel_far;
+	}
+	const int filter_variant = filter_edges ? VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_FILTER_EDGES : VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_FILTER;
 
 	RD::get_singleton()->draw_command_begin_label("Render Volumetric Fog");
 
@@ -1283,8 +1304,11 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 
 		RENDER_TIMESTAMP("Filter Fog");
 
-		RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, volumetric_fog.process_pipelines[VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_FILTER].get_rid());
+		RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, volumetric_fog.process_pipelines[filter_variant].get_rid());
 		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, fog->gi_dependent_sets.process_uniform_set, 0);
+		if (filter_edges) {
+			RD::get_singleton()->compute_list_bind_uniform_set(compute_list, fog->filter_edges_set, 1);
+		}
 		RD::get_singleton()->compute_list_dispatch_threads(compute_list, fog->width, fog->height, fog->depth);
 
 		RD::get_singleton()->compute_list_end();
@@ -1294,8 +1318,11 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 		RD::get_singleton()->buffer_update(volumetric_fog.params_ubo, 0, sizeof(VolumetricFogShader::ParamsUBO), &params);
 
 		compute_list = RD::get_singleton()->compute_list_begin();
-		RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, volumetric_fog.process_pipelines[VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_FILTER].get_rid());
+		RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, volumetric_fog.process_pipelines[filter_variant].get_rid());
 		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, fog->gi_dependent_sets.process_uniform_set2, 0);
+		if (filter_edges) {
+			RD::get_singleton()->compute_list_bind_uniform_set(compute_list, fog->filter_edges_set, 1);
+		}
 		RD::get_singleton()->compute_list_dispatch_threads(compute_list, fog->width, fog->height, fog->depth);
 
 		RD::get_singleton()->compute_list_add_barrier(compute_list);

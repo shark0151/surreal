@@ -144,6 +144,7 @@ private:
 			VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_SDFGI,
 			VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_GI_VOLUME,
 			VOLUMETRIC_FOG_PROCESS_SHADER_FILTER,
+			VOLUMETRIC_FOG_PROCESS_SHADER_FILTER_EDGES,
 			VOLUMETRIC_FOG_PROCESS_SHADER_FOG,
 			VOLUMETRIC_FOG_PROCESS_SHADER_COPY,
 			VOLUMETRIC_FOG_PROCESS_SHADER_MAX,
@@ -338,6 +339,8 @@ public:
 		RID sdfgi_uniform_set;
 		RID gi_volume_uniform_set;
 		RID gi_volume_textures[RenderSceneBuffersRD::GI_VOLUME_LEVELS * 3 + 2]; // what gi_volume_uniform_set holds
+		RID filter_edges_set; // the GI volume's froxel_far, for the filter
+		RID filter_edges_far; // what filter_edges_set holds
 		RID sky_uniform_set;
 
 		int last_shadow_filter = -1;
