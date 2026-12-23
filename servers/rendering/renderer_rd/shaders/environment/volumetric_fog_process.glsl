@@ -1090,9 +1090,9 @@ void main() {
 
 	vec4 accum = vec4(0.0);
 #ifdef FILTER_EDGES
-	// Only from a froxel about as bright (noise is a smaller difference than light past a silhouette), and behind a
-	// surface either column shows, only from a column like this one (the same nearest and farthest surfaces): across a
-	// silhouette, one side's froxels behind it are lit elsewhere than the other's.
+	// Behind a surface either column shows, only from a froxel about as bright, in a column like this one (the same
+	// nearest and farthest surfaces): across a silhouette, one side's froxels behind it are lit elsewhere than the
+	// other's. In open air, from any: a shaft's edge must blur.
 	float z = params.fog_frustum_end * pow((float(pos.z) + 0.5) / float(params.fog_volume_size.z), params.detail_spread);
 	vec4 column = texelFetch(sampler2D(filter_froxel_far, filter_sampler), pos.xy, 0);
 	float bright = dot(imageLoad(source_map, pos).rgb, vec3(0.2126, 0.7152, 0.0722));
@@ -1104,9 +1104,12 @@ void main() {
 		vec2 nearer = min(column.rb, column_q.rb);
 		float bright_q = dot(source.rgb, vec3(0.2126, 0.7152, 0.0722));
 		float ratio = max(bright, bright_q) / max(min(bright, bright_q), 1e-6);
-		float w = gauss[i + 3] * smoothstep(3.0, 1.5, ratio);
-		if (z >= 0.9 * nearer.y && any(greaterThanEqual(abs(column.rb - column_q.rb), 0.3 * nearer))) {
-			w = 0.0;
+		float w = gauss[i + 3];
+		if (z >= 0.9 * nearer.y) {
+			w *= smoothstep(3.0, 1.5, ratio);
+			if (any(greaterThanEqual(abs(column.rb - column_q.rb), 0.3 * nearer))) {
+				w = 0.0;
+			}
 		}
 		accum += source * w;
 		weights += w;
