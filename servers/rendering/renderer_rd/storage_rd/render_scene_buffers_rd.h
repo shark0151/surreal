@@ -221,6 +221,7 @@ public:
 		// centre: for a fog of froxel_size froxels, its half size froxel_frustum (xy at the camera, zw at its far end),
 		// its length and depth spread froxel_depth. None without fog.
 		RID froxel_shadow;
+		RID froxel_far_prev; // froxel_far as it was last frame (where the fog's history comes from)
 		RID froxel_far; // per froxel column: the farthest and nearest surface its pixels show (linear depth), each with its screen position
 		int32_t froxel_size[3] = {};
 		float froxel_frustum[4] = {};

@@ -1075,14 +1075,17 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 
 	RID froxel_shadow;
 	RID froxel_far;
+	RID froxel_far_prev;
 	if (using_gi_volume) {
 		froxel_shadow = p_settings.gi_volume->froxel_shadow;
 		froxel_far = p_settings.gi_volume->froxel_far;
-		if (froxel_shadow.is_null() || !RD::get_singleton()->texture_is_valid(froxel_shadow) || froxel_far.is_null() || !RD::get_singleton()->texture_is_valid(froxel_far)) {
+		froxel_far_prev = p_settings.gi_volume->froxel_far_prev;
+		if (froxel_shadow.is_null() || !RD::get_singleton()->texture_is_valid(froxel_shadow) || froxel_far.is_null() || !RD::get_singleton()->texture_is_valid(froxel_far) || froxel_far_prev.is_null() || !RD::get_singleton()->texture_is_valid(froxel_far_prev)) {
 			froxel_shadow = RendererRD::TextureStorage::get_singleton()->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_3D_WHITE);
 			froxel_far = RendererRD::TextureStorage::get_singleton()->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
+			froxel_far_prev = froxel_far;
 		}
-		bool same = fog->gi_volume_uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(fog->gi_volume_uniform_set) && fog->gi_volume_textures[RenderSceneBuffersRD::GI_VOLUME_LEVELS * 3] == froxel_shadow && fog->gi_volume_textures[RenderSceneBuffersRD::GI_VOLUME_LEVELS * 3 + 1] == froxel_far;
+		bool same = fog->gi_volume_uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(fog->gi_volume_uniform_set) && fog->gi_volume_textures[RenderSceneBuffersRD::GI_VOLUME_LEVELS * 3] == froxel_shadow && fog->gi_volume_textures[RenderSceneBuffersRD::GI_VOLUME_LEVELS * 3 + 1] == froxel_far && fog->gi_volume_textures[RenderSceneBuffersRD::GI_VOLUME_LEVELS * 3 + 2] == froxel_far_prev;
 		for (int i = 0; i < RenderSceneBuffersRD::GI_VOLUME_LEVELS; i++) {
 			same = same && fog->gi_volume_textures[i * 3] == p_settings.gi_volume->light[i] && fog->gi_volume_textures[i * 3 + 1] == p_settings.gi_volume->shadow[i] && fog->gi_volume_textures[i * 3 + 2] == p_settings.gi_volume->reach[i];
 		}
@@ -1124,6 +1127,12 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 			far.append_id(froxel_far);
 			fog->gi_volume_textures[RenderSceneBuffersRD::GI_VOLUME_LEVELS * 3 + 1] = froxel_far;
 			uniforms.push_back(far);
+			RD::Uniform far_prev;
+			far_prev.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+			far_prev.binding = 6;
+			far_prev.append_id(froxel_far_prev);
+			fog->gi_volume_textures[RenderSceneBuffersRD::GI_VOLUME_LEVELS * 3 + 2] = froxel_far_prev;
+			uniforms.push_back(far_prev);
 			fog->gi_volume_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, volumetric_fog.process_shader.version_get_shader(volumetric_fog.process_shader_version, _get_fog_process_variant(VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_GI_VOLUME)), 1);
 		}
 	}

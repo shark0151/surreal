@@ -4859,7 +4859,7 @@ void PhysXGIView::free_data() {
 	if (rd == nullptr) {
 		return;
 	}
-	for (RID *r : { &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &filtered[0], &filtered[1], &guide, &fill_reach, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &front_reflect_trace, &front_reflect_accum[0], &front_reflect_accum[1], &front_reflect_depth[0], &front_reflect_depth[1], &front_reflect_filtered[0], &front_reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &shadow_raw, &shadow_sums, &shadow_guide, &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1], &pt_older[0], &pt_older[1], &volume_probes, &volume_light[0], &volume_light[1], &volume_light[2], &volume_direction[0], &volume_direction[1], &volume_direction[2], &volume_shadow[0], &volume_shadow[1], &volume_shadow[2], &volume_reach[0], &volume_reach[1], &volume_reach[2], &volume_filtered[0], &volume_filtered[1], &volume_filtered[2], &volume_filtered[3], &volume_filtered[4], &volume_filtered[5], &fog_shadow, &fog_far }) {
+	for (RID *r : { &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &filtered[0], &filtered[1], &guide, &fill_reach, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &front_reflect_trace, &front_reflect_accum[0], &front_reflect_accum[1], &front_reflect_depth[0], &front_reflect_depth[1], &front_reflect_filtered[0], &front_reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &shadow_raw, &shadow_sums, &shadow_guide, &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1], &pt_older[0], &pt_older[1], &volume_probes, &volume_light[0], &volume_light[1], &volume_light[2], &volume_direction[0], &volume_direction[1], &volume_direction[2], &volume_shadow[0], &volume_shadow[1], &volume_shadow[2], &volume_reach[0], &volume_reach[1], &volume_reach[2], &volume_filtered[0], &volume_filtered[1], &volume_filtered[2], &volume_filtered[3], &volume_filtered[4], &volume_filtered[5], &fog_shadow, &fog_far, &fog_far_prev }) {
 		if (r->is_valid()) {
 			rd->free_rid(*r);
 			*r = RID();
@@ -5571,6 +5571,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		const RID env = p_render_data->get_environment();
 		published.froxel_shadow = RID();
 		published.froxel_far = RID();
+		published.froxel_far_prev = RID();
 		if (env.is_valid() && scene_render->environment_get_volumetric_fog_enabled(env) && buffers->has_custom_data(RB_SCOPE_FOG) && !projection.is_orthogonal()) {
 			Ref<RendererRD::Fog::VolumetricFog> fog = buffers->get_custom_data(RB_SCOPE_FOG);
 			const Vector3i size(fog->width, fog->height, fog->depth);
@@ -5587,14 +5588,20 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 				tf.depth = size.z;
 				v.fog_shadow = rd->texture_create(tf, RD::TextureView());
 				v.fog_shadow_size = size;
-				if (v.fog_far.is_valid()) {
-					rd->free_rid(v.fog_far);
+				for (RID *r : { &v.fog_far, &v.fog_far_prev }) {
+					if (r->is_valid()) {
+						rd->free_rid(*r);
+					}
 				}
 				tf.texture_type = RD::TEXTURE_TYPE_2D;
 				tf.format = RD::DATA_FORMAT_R32G32B32A32_SFLOAT;
 				tf.depth = 1;
+				tf.usage_bits |= RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
 				v.fog_far = rd->texture_create(tf, RD::TextureView());
+				v.fog_far_prev = rd->texture_create(tf, RD::TextureView());
+				rd->texture_clear(v.fog_far, Color(0, 0, 0, 0), 0, 1, 0, 1);
 			}
+			rd->texture_copy(v.fog_far, v.fog_far_prev, Vector3(), Vector3(), Vector3(size.x, size.y, 1), 0, 0, 0, 0);
 			// The fog's frustum, as Fog::volumetric_fog_update makes it.
 			const float fog_end = scene_render->environment_get_volumetric_fog_length(env);
 			const Vector2 near_size = projection.get_viewport_half_extents();
@@ -5627,6 +5634,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			}
 			published.froxel_shadow = v.fog_shadow;
 			published.froxel_far = v.fog_far;
+			published.froxel_far_prev = v.fog_far_prev;
 			for (int i = 0; i < 3; i++) {
 				published.froxel_size[i] = size[i];
 			}

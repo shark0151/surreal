@@ -338,7 +338,7 @@ public:
 
 		RID sdfgi_uniform_set;
 		RID gi_volume_uniform_set;
-		RID gi_volume_textures[RenderSceneBuffersRD::GI_VOLUME_LEVELS * 3 + 2]; // what gi_volume_uniform_set holds
+		RID gi_volume_textures[RenderSceneBuffersRD::GI_VOLUME_LEVELS * 3 + 3]; // what gi_volume_uniform_set holds
 		RID filter_edges_set; // the GI volume's froxel_far, for the filter
 		RID filter_edges_far; // what filter_edges_set holds
 		RID sky_uniform_set;

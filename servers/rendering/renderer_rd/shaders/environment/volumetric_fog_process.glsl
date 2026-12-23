@@ -216,6 +216,7 @@ layout(set = 1, binding = 2) uniform texture3D gi_volume_shadow[3];
 layout(set = 1, binding = 3) uniform texture3D gi_volume_froxels; // per froxel, the traced shadows (a channel each)
 layout(set = 1, binding = 4) uniform texture3D gi_volume_reach[3]; // per probe, how far it sees along each axis
 layout(set = 1, binding = 5) uniform texture2D gi_volume_froxel_far; // per froxel column: its pixels' farthest and nearest surface, each with its screen position
+layout(set = 1, binding = 6) uniform texture2D gi_volume_froxel_far_prev; // gi_volume_froxel_far as it was last frame
 
 // A screen position gi_volume_froxel_far packs in one float (0 to 4095 across, plus 4096 x 0 to 4095 down).
 vec2 gi_volume_uv(float p_packed) {
@@ -453,6 +454,36 @@ void main() {
 
 			reprojected_density = textureLod(sampler3D(prev_density_texture, linear_sampler), prev_view, 0.0);
 			reproject_amount = params.temporal_blend;
+#ifdef ENABLE_GI_VOLUME
+			if (params.gi_volume_froxel_shadow != 0u) {
+				// Not across a silhouette: behind a surface either column shows, only from last frame's columns like this
+				// one (as the filter), else what lit the fog behind the near side is dragged out past it.
+				vec4 now = texelFetch(sampler2D(gi_volume_froxel_far, gi_volume_sampler), pos.xy, 0);
+				vec3 at = prev_view * vec3(params.fog_volume_size) - 0.5;
+				ivec3 lo = ivec3(floor(at));
+				vec3 t = at - vec3(lo);
+				int z0 = clamp(lo.z, 0, params.fog_volume_size.z - 1);
+				int z1 = clamp(lo.z + 1, 0, params.fog_volume_size.z - 1);
+				vec4 sum = vec4(0.0);
+				float weights = 0.0;
+				for (int k = 0; k < 4; k++) {
+					ivec2 o = ivec2(k & 1, k >> 1);
+					ivec2 column = clamp(lo.xy + o, ivec2(0), params.fog_volume_size.xy - 1);
+					vec4 was = texelFetch(sampler2D(gi_volume_froxel_far_prev, gi_volume_sampler), column, 0);
+					vec2 nearer = min(now.rb, was.rb);
+					if (-view_pos.z >= 0.9 * nearer.y && any(greaterThanEqual(abs(now.rb - was.rb), 0.3 * nearer))) {
+						continue;
+					}
+					float w = (o.x == 1 ? t.x : 1.0 - t.x) * (o.y == 1 ? t.y : 1.0 - t.y);
+					vec4 d0 = texelFetch(sampler3D(prev_density_texture, linear_sampler), ivec3(column, z0), 0);
+					vec4 d1 = texelFetch(sampler3D(prev_density_texture, linear_sampler), ivec3(column, z1), 0);
+					sum += mix(d0, d1, t.z) * w;
+					weights += w;
+				}
+				reprojected_density = weights > 1e-3 ? sum / weights : vec4(0.0);
+				reproject_amount = weights > 1e-3 ? params.temporal_blend : 0.0;
+			}
+#endif
 
 			// Since we can reproject, now we must jitter the current view pos.
 			// This is done here because cells that can't reproject should not jitter.
