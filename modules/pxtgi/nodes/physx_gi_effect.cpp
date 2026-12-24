@@ -147,6 +147,9 @@ layout(set = 0, binding = 9, std140) uniform Frame {
 	// The emissives not lit as lights, their direct light in one shadow layer: x the layer (-1: none), y what its
 	// samples' weights are scaled by (to fit the filter's half floats).
 	vec4 nee;
+	// The lights' volumetric fog energy: the omni lights' (0 and 1, four to a vec4), the spot lights' (2 and 3); x of 4:
+	// the sun's.
+	vec4 fog_energy[5];
 }
 f;
 
@@ -1109,6 +1112,20 @@ float scene_exit(vec3 x, vec3 d) {
 	return max(min(min(far_t.x, far_t.y), far_t.z), 0.0) + 1.0;
 }
 
+// Whether a traced shadow layer's light (f.shadow_light_pos) reaches world point x (1) or not (0), toward the point of
+// it xi picks (over a sun's angular size, a light's radius). 1 out of its range, where it gives nothing.
+float light_reaches(vec3 x, int layer, vec2 xi) {
+	vec4 lp = f.shadow_light_pos[layer];
+	vec3 to = lp.w <= 0.0 ? lp.xyz : lp.xyz - x;
+	float dist = length(to);
+	if (lp.w > 0.0 && dist >= lp.w) {
+		return 1.0;
+	}
+	vec3 picked = to + across(to / max(dist, 1e-4)) * (f.shadow_light_size[layer >> 2][layer & 3] * sqrt(xi.x) * vec2(cos(6.2831853 * xi.y), sin(6.2831853 * xi.y)));
+	vec3 d = normalize(picked);
+	return blocked(x, d, lp.w <= 0.0 ? scene_exit(x, d) : length(picked) - 0.01) ? 0.0 : 1.0;
+}
+
 // The radiance cache. A cell's hash picks its entry in the lookup table, which holds its slot (low 17 bits) and a
 // fingerprint of its key (high 15; 0: empty): found in one read, no search. A hash another cell holds has no cell.
 // Before the table, cache_keys holds each slot's key (odd; 0: free) and lookup entry, the freed slots' stack and its
@@ -1966,7 +1983,7 @@ float ray_weight(vec3 x, vec3 dir, vec3 n, float bright_share, vec3 h, vec3 hn, 
 }
 )";
 
-const char *SHADERS[14] = {
+const char *SHADERS[18] = {
 	// PASS_ATROUS: one pass of an edge-aware a-trous filter (3x3 taps, spaced by the pass's step) over neighbors on the
 	// same surface (the same plane, facing the same way), within a reach set by how far what lights the texel is: a
 	// fraction of its rays' harmonic mean hit distance, as an irradiance cache sizes a record's reach. Light from far away
@@ -4071,10 +4088,711 @@ void main() {
 	imageStore(nee_out, px, nee);
 	imageStore(age_out, px, vec4((age + glow) / 255.0));
 }
-)"
+)",
+	// PASS_VOLUME: the GI volume the transparent surfaces and the volumetric fog take (RenderSceneBuffersRD::gi_volume):
+	// probes on nested grids around the camera, each level's spacing four times the last's, lattice point c at
+	// (c + 0.5) x spacing (off the planes the floors are often on). Each probe's rays a frame, over the sphere, take what
+	// world_light gives (the sky past the scene) into its running means: the light arriving, and its luminance's
+	// direction. One inside a shape (a ray back toward it from along one of its rays meets a surface) is left out. A
+	// level's probes take their rays every few frames (the coarser, the fewer), a workgroup at a time, and a shadow ray
+	// to each of the first four lights with traced shadows (their running share of the light reaching the probe). Its reach
+	// along each axis, up to a spacing (a ray an update, all six while it's new), lets those taking the volume leave out
+	// probes behind a wall; how far its light comes from (no farther than it sees along the light's mean direction).
+	R"(
+#[compute]
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+@COMMON@
+layout(set = 0, binding = 0) uniform sampler2D depth_tex;
+layout(set = 0, binding = 1) uniform sampler2D normal_tex;
+layout(set = 0, binding = 2) uniform sampler2D color_tex;
+layout(set = 0, binding = 21) uniform sampler2D velocity_tex;
+struct Probe {
+	vec4 light; // rgb: the mean light arriving over its last whole cycle of rays, a: 1 once it has one
+	vec4 direction; // xyz: 3 x the mean of the light's luminance times its direction (that cycle), w: the share of tests finding it inside
+	ivec4 at; // xyz: the lattice point it's for, w: 0 until it is, then bit 30 set and its reach (bits 5a: axis a's)
+	vec4 shadow; // the share of each traced light's light reaching it (pc.lights)
+};
+layout(std430, set = 0, binding = 30) restrict buffer Probes {
+	Probe p[];
+}
+probes;
+// Read on a probe's turn only (apart: the probes read every frame stay compact).
+struct ProbePast {
+	vec4 light_before; // rgb: light, over the cycle before (before its first: what it gave before, a: the rays that counts for)
+	vec4 direction_before; // xyz: direction, over the cycle before (likewise); w: its rays' mean luminance (recent ones)
+	vec4 light_older; // rgb: light, over the cycle before that
+	vec4 direction_older; // xyz: likewise; w: their mean luminance times the distance it came from
+	vec4 sum; // rgb: this cycle's rays' light summed, a: how many
+	vec4 toward; // xyz: their luminance times their direction summed
+};
+layout(std430, set = 0, binding = 29) restrict buffer ProbesPast {
+	ProbePast p[];
+}
+pasts;
+layout(rgba16f, set = 0, binding = 31) uniform restrict writeonly image3D light0;
+layout(rgba16f, set = 0, binding = 32) uniform restrict writeonly image3D light1;
+layout(rgba16f, set = 0, binding = 33) uniform restrict writeonly image3D light2;
+layout(rgba16f, set = 0, binding = 34) uniform restrict writeonly image3D direction0;
+layout(rgba16f, set = 0, binding = 35) uniform restrict writeonly image3D direction1;
+layout(rgba16f, set = 0, binding = 36) uniform restrict writeonly image3D direction2;
+layout(rgba8, set = 0, binding = 37) uniform restrict writeonly image3D shadow0;
+layout(rgba8, set = 0, binding = 38) uniform restrict writeonly image3D shadow1;
+layout(rgba8, set = 0, binding = 39) uniform restrict writeonly image3D shadow2;
+// Per probe, how far it sees along each axis, in 31sts of a spacing (a spacing: no wall): rgb: x, y, z, each + as the
+// low 5 bits and - as the next 5.
+layout(rgba16f, set = 0, binding = 40) uniform restrict writeonly image3D reach0;
+layout(rgba16f, set = 0, binding = 41) uniform restrict writeonly image3D reach1;
+layout(rgba16f, set = 0, binding = 42) uniform restrict writeonly image3D reach2;
+layout(push_constant, std430) uniform Params {
+	ivec4 base[3]; // each level's first lattice point; w: the frames between its probes' rays
+	vec4 spacing; // xyz: each level's
+	ivec4 screen; // x: velocity_tex is valid, y: rays a probe takes at a time
+	ivec4 lights; // the traced shadow layers of the scene's lights: x the first, y past the last (a channel each, to 4)
+}
+pc;
+#define SCREEN_VELOCITY (pc.screen.x != 0)
+@SCREEN@
+@WORLD@
+@BRIGHT@
+
+const ivec3 VOLUME_SIZE = ivec3(32, 16, 32); // PhysXGIView::VOLUME_SIZE
+const uint VOLUME_CYCLE = 32u; // the turns of a probe's cycle
+
+// What a probe gives and the rays that's from. Until its first whole cycle, the rays since over what it gave before;
+// then the mean of its last two cycles, blended to from the two before over this cycle: no ray jolts it.
+float probe_light(Probe p, ProbePast q, uint cycle, out vec3 r_light, out vec3 r_direction) {
+	if (p.light.a > 0.0) {
+		float phase = float((cycle + 1u) % VOLUME_CYCLE) / float(VOLUME_CYCLE);
+		r_light = 0.5 * (q.light_before.rgb + mix(q.light_older.rgb, p.light.rgb, phase));
+		r_direction = 0.5 * (q.direction_before.xyz + mix(q.direction_older.xyz, p.direction.xyz, phase));
+		return 2.0 * float(VOLUME_CYCLE) * float(pc.screen.y);
+	}
+	float seen = q.light_before.a + q.sum.a;
+	r_light = (q.light_before.rgb * q.light_before.a + q.sum.rgb) / max(seen, 1e-6);
+	r_direction = (q.direction_before.xyz * q.light_before.a + 3.0 * q.toward.xyz) / max(seen, 1e-6);
+	return seen;
+}
+
+void main() {
+	uint index = gl_GlobalInvocationID.y * 512u + gl_GlobalInvocationID.x;
+	uint per_level = uint(VOLUME_SIZE.x * VOLUME_SIZE.y * VOLUME_SIZE.z);
+	int level = int(index / per_level);
+	if (level >= 3) {
+		return;
+	}
+	uint i = index % per_level;
+	ivec3 t = ivec3(int(i % uint(VOLUME_SIZE.x)), int((i / uint(VOLUME_SIZE.x)) % uint(VOLUME_SIZE.y)), int(i / uint(VOLUME_SIZE.x * VOLUME_SIZE.y)));
+	// The lattice point texel t holds: the one in the grid that is t mod the size.
+	ivec3 base = pc.base[level].xyz;
+	ivec3 r = t - base;
+	ivec3 c = base + r - VOLUME_SIZE * ivec3(floor(vec3(r) / vec3(VOLUME_SIZE)));
+	float s = pc.spacing[level];
+	vec3 x = (vec3(c) + 0.5) * s;
+
+	ivec4 at = probes.p[index].at;
+	bool fresh = at.w == 0 || at.xyz != c;
+	uint period = uint(max(pc.base[level].w, 1));
+	if ((gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x + f.cache.x) % period != 0u) {
+		// Not its turn: only a probe the grid just moved onto starts over (no light until its rays come).
+		if (fresh) {
+			probes.p[index] = Probe(vec4(0.0), vec4(0.0), ivec4(c, 1 << 30), vec4(1.0));
+			pasts.p[index] = ProbePast(vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
+			if (level == 0) {
+				imageStore(light0, t, vec4(0.0));
+				imageStore(direction0, t, vec4(0.0));
+				imageStore(shadow0, t, vec4(0.0));
+				imageStore(reach0, t, vec4(0.0));
+			} else if (level == 1) {
+				imageStore(light1, t, vec4(0.0));
+				imageStore(direction1, t, vec4(0.0));
+				imageStore(shadow1, t, vec4(0.0));
+				imageStore(reach1, t, vec4(0.0));
+			} else {
+				imageStore(light2, t, vec4(0.0));
+				imageStore(direction2, t, vec4(0.0));
+				imageStore(shadow2, t, vec4(0.0));
+				imageStore(reach2, t, vec4(0.0));
+			}
+		}
+		return;
+	}
+	stale_image = stale_cells = light_restart();
+	int rays = pc.screen.y;
+	uint cycle = (f.cache.x / period) % VOLUME_CYCLE;
+	// For a while after the light sources change, it starts over each turn from what it gave, counting for a few rays: a
+	// mean over its last few turns (as the cache's cells).
+	bool restart = f.reflect.w < 60.0 && !fresh;
+	// The rays its light is from (as probe_light), read alone: the probe is read after its rays (fewer registers for them).
+	float had_rays = 0.0;
+	if (!fresh) {
+		had_rays = probes.p[index].light.a > 0.0 ? 2.0 * float(VOLUME_CYCLE) * float(rays) : pasts.p[index].light_before.a + pasts.p[index].sum.a;
+		had_rays = restart ? min(had_rays, 3.0 * float(rays)) : had_rays;
+	}
+	// The inside test while it's new, then now and then (what's around may move).
+	bool test_inside = fresh || had_rays < 8.0 || (f.cache.x / period + i) % 16u == 0u;
+	vec3 sum = vec3(0.0);
+	vec3 toward = vec3(0.0);
+	float far_sum = 0.0;
+	float inside = 0.0;
+	uint h = hash_u(index ^ 0x9e3779b9u);
+	for (int k = 0; k < rays; k++) {
+		// Over the sphere, low-discrepancy over frames.
+		float n = float((f.cache.x / period) * uint(rays) + uint(k));
+		float u = fract(float(h & 0xffffu) / 65536.0 + n * 0.7548776662);
+		float phi = 6.2831853 * fract(float(h >> 16u) / 65536.0 + n * 0.5698402910);
+		float z = 1.0 - 2.0 * u;
+		float across = sqrt(max(0.0, 1.0 - z * z));
+		vec3 d = vec3(across * cos(phi), across * sin(phi), z);
+		float far = f.ambient.w;
+		vec3 wn;
+		int hit = trace_world(x, d, far, wn);
+		vec3 light = vec3(0.0);
+		if (hit >= 0 && dot(wn, d) < 0.0) {
+			light = world_light(x + d * far, wn, hit, depth_tex, color_tex, false, true, false);
+		} else if (hit < 0) {
+			float exit = scene_exit(x, d);
+			if (exit <= f.ambient.w || !blocked(x + d * f.ambient.w, d, exit - f.ambient.w)) {
+				light = background_light(d);
+			}
+		}
+		if (k == 0 && test_inside) {
+			// Inside a shape a ray starts in finds nothing of that shape; coming back from past it, it does.
+			float back = 0.5 * (hit >= 0 ? far : f.ambient.w);
+			inside = hit >= 0 && dot(wn, d) >= 0.0 ? 1.0 : (blocked(x + d * back, -d, back * 0.999) ? 1.0 : 0.0);
+		}
+		sum += light;
+		toward += dot(light, vec3(0.2126, 0.7152, 0.0722)) * d;
+		far_sum += dot(light, vec3(0.2126, 0.7152, 0.0722)) * (hit >= 0 ? far : f.ambient.w);
+	}
+	// Its traced lights' shares and its reach, also traced before the probe is read.
+	vec4 shadow = fresh ? vec4(1.0) : probes.p[index].shadow;
+	uint reach = fresh ? 0u : uint(at.w) & 0x3fffffffu;
+	float along = f.ambient.w;
+	if (rays > 0) {
+		float blend = float(rays) / min(had_rays + float(rays), float(VOLUME_CYCLE * uint(rays)));
+		for (int k = 0; k < 4 && pc.lights.x + k < pc.lights.y; k++) {
+			// A point on the light, a different one each time.
+			float n = float(f.cache.x / period) + float(k) * 0.37;
+			vec2 xi = fract(vec2(float(h & 0xffffu), float(h >> 16u)) / 65536.0 + n * vec2(0.7548776662, 0.5698402910));
+			shadow[k] = mix(shadow[k], light_reaches(x, pc.lights.x + k, xi), max(blend, 0.125));
+		}
+		bool all_axes = fresh || had_rays == 0.0;
+		// Then (a 6) along its light's mean direction.
+		vec3 mean_direction = fresh ? vec3(0.0) : probes.p[index].direction.xyz;
+		for (uint a = 0u; a < 7u; a++) {
+			if (a < 6u ? !all_axes && a != (f.cache.x / period + i) % 6u : dot(mean_direction, mean_direction) < 1e-12) {
+				continue;
+			}
+			vec3 d = vec3(0.0);
+			d[min(a >> 1u, 2u)] = (a & 1u) == 0u ? 1.0 : -1.0;
+			d = a < 6u ? d : normalize(mean_direction);
+			float far = a < 6u ? s : f.ambient.w;
+			vec3 wn;
+			bool hit = trace_world(x, d, far, wn) >= 0;
+			if (a == 6u) {
+				along = hit ? far : f.ambient.w;
+				continue;
+			}
+			uint q = hit ? uint(clamp(far / s, 0.0, 1.0) * 31.0) : 31u;
+			reach = (reach & ~(31u << (5u * a))) | (q << (5u * a));
+		}
+	}
+	Probe probe = fresh ? Probe(vec4(0.0), vec4(0.0), at, vec4(1.0)) : probes.p[index];
+	ProbePast past = fresh ? ProbePast(vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0)) : pasts.p[index];
+	vec3 gave;
+	vec3 gave_direction;
+	if (restart) {
+		float had = probe_light(probe, past, (cycle + VOLUME_CYCLE - 1u) % VOLUME_CYCLE, gave, gave_direction);
+		probe.light = vec4(0.0);
+		past.light_before = vec4(gave, min(had, 3.0 * float(rays)));
+		past.direction_before.xyz = gave_direction;
+		past.sum = vec4(0.0);
+		past.toward = vec4(0.0);
+	}
+	if (rays > 0) {
+		past.sum += vec4(sum, float(rays));
+		past.toward.xyz += toward;
+		if (cycle == VOLUME_CYCLE - 1u) {
+			vec3 mean = past.sum.rgb / past.sum.a;
+			vec3 direction = 3.0 * past.toward.xyz / past.sum.a;
+			bool bad = any(isnan(mean)) || any(isinf(mean)) || any(isnan(direction)) || any(isinf(direction));
+			if (probe.light.a > 0.0) {
+				past.light_older.rgb = past.light_before.rgb;
+				past.direction_older.xyz = past.direction_before.xyz;
+				past.light_before.rgb = probe.light.rgb;
+				past.direction_before.xyz = probe.direction.xyz;
+				probe.light.rgb = bad ? vec3(0.0) : mean;
+				probe.direction.xyz = bad ? vec3(0.0) : direction;
+			} else {
+				// Its first if it has most of one (as the cycles before too: what it had before may be light that's gone). Else
+				// what it gives now goes before the next.
+				float had = probe_light(probe, past, cycle, gave, gave_direction);
+				if (past.sum.a >= 0.5 * float(VOLUME_CYCLE * uint(rays)) && !bad) {
+					probe.light = vec4(mean, 1.0);
+					probe.direction.xyz = direction;
+					past.light_before.rgb = mean;
+					past.direction_before.xyz = direction;
+					past.light_older.rgb = mean;
+					past.direction_older.xyz = direction;
+				} else {
+					past.light_before = vec4(gave, min(had, float(VOLUME_CYCLE * uint(rays))));
+					past.direction_before.xyz = gave_direction;
+				}
+			}
+			past.sum = vec4(0.0);
+			past.toward = vec4(0.0);
+		}
+		if (test_inside) {
+			probe.direction.w = had_rays == 0.0 ? inside : mix(probe.direction.w, inside, 0.25);
+		}
+		// How far its light comes from (luminance weighted), over its last few dozen rays.
+		float keep = had_rays == 0.0 ? 0.0 : 15.0 / 16.0;
+		past.direction_before.w = mix(dot(sum, vec3(0.2126, 0.7152, 0.0722)), past.direction_before.w, keep);
+		past.direction_older.w = mix(far_sum, past.direction_older.w, keep);
+		probe.shadow = shadow;
+		probe.at = ivec4(c, int(reach | (1u << 30u)));
+		probes.p[index] = probe;
+		pasts.p[index] = past;
+	}
+	vec3 light;
+	vec3 direction;
+	had_rays = probe_light(probe, past, cycle, light, direction);
+	light *= f.misc.z;
+	direction *= f.misc.z;
+	// Left out inside a shape; weighed in over its first rays.
+	float valid = (probe.direction.w < 0.5 ? 1.0 : 0.0) * min(had_rays / 16.0, 1.0);
+	// No more than keeps the light it gives every facing positive (see gi_volume_ambient).
+	float most = 1.5 * dot(light, vec3(0.2126, 0.7152, 0.0722));
+	if (length(direction) > most) {
+		direction *= most / max(length(direction), 1e-6);
+	}
+	vec4 l = vec4(light * valid, valid);
+	// How far its light comes from, no farther than it sees that way.
+	float from = past.direction_before.w > 0.0 ? past.direction_older.w / past.direction_before.w : 0.0;
+	vec4 o = vec4(direction, min(from, along)) * valid;
+	vec4 seen = probe.shadow * valid;
+	uint bits = uint(probe.at.w);
+	vec4 axes = vec4(float(bits & 1023u), float((bits >> 10u) & 1023u), float((bits >> 20u) & 1023u), 0.0);
+	if (level == 0) {
+		imageStore(light0, t, l);
+		imageStore(direction0, t, o);
+		imageStore(shadow0, t, seen);
+		imageStore(reach0, t, axes);
+	} else if (level == 1) {
+		imageStore(light1, t, l);
+		imageStore(direction1, t, o);
+		imageStore(shadow1, t, seen);
+		imageStore(reach1, t, axes);
+	} else {
+		imageStore(light2, t, l);
+		imageStore(direction2, t, o);
+		imageStore(shadow2, t, seen);
+		imageStore(reach2, t, axes);
+	}
+}
+)",
+	// PASS_FOG: the volumetric fog PXTGI provides (RenderSceneBuffersRD::provided_fog), marched along each texel's own
+	// ray: the screen's texels (a pc.size.w pixel square each) up to the surface their middle pixel shows, or the map's
+	// columns through its depth slices (as Godot's fog map). At each step, the light the fog scatters toward the camera:
+	// the sun, the omni and the spot lights (traced, from a point of the light), the GI volume's and the ambient light,
+	// plus its glow. The steps' offsets and the lights' points are fixed per texel, a 4 x 4 pattern PASS_FOG_BLUR evens
+	// out: nothing changes from frame to frame but the scene.
+	R"(
+#[compute]
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+@COMMON@
+layout(set = 0, binding = 0) uniform sampler2D depth_tex;
+layout(set = 0, binding = 1) uniform sampler2D normal_tex;
+layout(set = 0, binding = 2) uniform sampler2D color_tex;
+layout(set = 0, binding = 21) uniform sampler2D velocity_tex;
+layout(rgba16f, set = 0, binding = 30) uniform restrict writeonly image2D fog_out;
+layout(r32f, set = 0, binding = 31) uniform restrict writeonly image2D fog_depth_out;
+layout(rgba16f, set = 0, binding = 32) uniform restrict writeonly image3D fog_map;
+// PASS_VOLUME_FILTER's light, and PASS_VOLUME's reach
+layout(set = 0, binding = 40) uniform sampler3D volume_light0;
+layout(set = 0, binding = 41) uniform sampler3D volume_light1;
+layout(set = 0, binding = 42) uniform sampler3D volume_light2;
+layout(set = 0, binding = 46) uniform sampler3D volume_reach0;
+layout(set = 0, binding = 47) uniform sampler3D volume_reach1;
+layout(set = 0, binding = 48) uniform sampler3D volume_reach2;
+layout(push_constant, std430) uniform Params {
+	ivec4 size; // xy: the texels (the screen's, or the map's columns), z: the map's slices (0: the screen), w: a texel's pixels across
+	vec4 fog; // x: density, y: anisotropy, z: length, w: detail spread
+	vec4 scattering; // rgb: the share of the light arriving it scatters (times density), w: how much of the GI volume's it takes
+	vec4 emission; // rgb: its glow (times density), w: how much ambient light it takes
+	vec4 ambient; // rgb: the ambient light's colour, w: the sky's share of it
+	ivec4 base[3]; // each GI volume level's first lattice point; w: its spacing (float bits)
+}
+pc;
+#define SCREEN_VELOCITY false
+@SCREEN@
+@WORLD@
+
+const ivec3 VOLUME_SIZE = ivec3(32, 16, 32); // PhysXGIView::VOLUME_SIZE
+
+vec4 volume_light(int i, ivec3 t) {
+	return i == 0 ? texelFetch(volume_light0, t, 0) : (i == 1 ? texelFetch(volume_light1, t, 0) : texelFetch(volume_light2, t, 0));
+}
+
+uvec3 volume_reach(int i, ivec3 t) {
+	return uvec3((i == 0 ? texelFetch(volume_reach0, t, 0) : (i == 1 ? texelFetch(volume_reach1, t, 0) : texelFetch(volume_reach2, t, 0))).rgb + 0.5);
+}
+
+// Level i at world point x: its eight probes around x blended (trilinear), each faded out past how far it sees
+// along each axis toward x (over a quarter spacing), the light's mean (rgb) and how much of it valid probes give (a).
+vec4 volume_probes(int i, vec3 x, float spacing) {
+	vec3 q = x / spacing - 0.5;
+	vec3 c = floor(q);
+	vec3 t = q - c;
+	vec4 sum = vec4(0.0);
+	vec2 lum[8];
+	float brightest = 0.0;
+	for (int k = 0; k < 8; k++) {
+		vec3 o = vec3(k & 1, (k >> 1) & 1, k >> 2);
+		vec3 tri = mix(1.0 - t, t, o);
+		uvec3 r = volume_reach(i, ivec3(c + o) & (VOLUME_SIZE - 1));
+		vec3 sees = clamp((mix(vec3(r & 31u), vec3(r >> 5u), o) + 1.0) / 31.0 - abs(t - o), -0.25, 0.0) * 4.0 + 1.0;
+		float w = tri.x * tri.y * tri.z * sees.x * sees.y * sees.z;
+		vec4 l = volume_light(i, ivec3(c + o) & (VOLUME_SIZE - 1)) * w;
+		sum += l;
+		lum[k] = vec2(dot(l.rgb, vec3(0.2126, 0.7152, 0.0722)) / max(l.a, 1e-6), l.a);
+		brightest = max(brightest, lum[k].x);
+	}
+	if (sum.a < 1e-6) {
+		return vec4(0.0);
+	}
+	float least = 0.05 * brightest + 1e-6;
+	float log_sum = 0.0;
+	for (int k = 0; k < 8; k++) {
+		log_sum += lum[k].y * log(lum[k].x + least);
+	}
+	float mean = dot(sum.rgb, vec3(0.2126, 0.7152, 0.0722)) / sum.a + least;
+	return vec4(sum.rgb / sum.a * min(exp(log_sum / sum.a) / mean, 1.0), sum.a);
+}
+
+// The GI volume's light at x: the finest level holding it, blended into the next over its last probes.
+vec3 volume_at(vec3 x) {
+	float left = 1.0;
+	vec3 sum = vec3(0.0);
+	for (int i = 0; i < 3 && left > 0.0; i++) {
+		float spacing = intBitsToFloat(pc.base[i].w);
+		vec3 from_lo = x / spacing - 0.5 - vec3(pc.base[i].xyz);
+		vec3 to_hi = vec3(pc.base[i].xyz + VOLUME_SIZE) - 0.5 - x / spacing;
+		float w = clamp(min(min(min(from_lo.x, from_lo.y), from_lo.z), min(min(to_hi.x, to_hi.y), to_hi.z)) - 1.0, 0.0, 1.0);
+		if (w <= 0.0) {
+			continue;
+		}
+		vec4 light = volume_probes(i, x, spacing);
+		if (light.a < 1e-3) {
+			continue;
+		}
+		w *= smoothstep(0.0, 0.25, light.a);
+		sum += light.rgb * w * left;
+		left *= 1.0 - w;
+	}
+	return sum;
+}
+
+float henyey_greenstein(float cos_theta, float g) {
+	return 0.0795774715459 * (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * cos_theta, 1.5);
+}
+
+// A point of a light of radius p_size (to: toward its middle, dist away), picked by xi; the ray toward it.
+vec3 toward_light(vec3 to, float dist, float p_size, vec2 xi, out float r_reach) {
+	vec3 picked = to + across(to / max(dist, 1e-4)) * (p_size * sqrt(xi.x) * vec2(cos(6.2831853 * xi.y), sin(6.2831853 * xi.y)));
+	r_reach = length(picked) - 0.05;
+	return picked / max(length(picked), 1e-4);
+}
+
+// What the fog at world point x sends along d toward the camera, per unit length: the light it scatters (density
+// included; p_gi: the GI volume's there) and its glow. Godot's lights are pi times as bright as the trace's
+// (light_strength).
+vec3 fog_source(vec3 x, vec3 d, vec2 xi, vec3 p_gi) {
+	vec3 light = vec3(0.0);
+	float g = pc.fog.y;
+	if (f.sun_direction.w > 0.5 && f.fog_energy[4].x > 0.0) {
+		// Over the sun's disk, as wide as Godot shades it with (its wrap).
+		float c = 1.0 - f.light_size[4].x;
+		float reach;
+		vec3 l = toward_light(f.sun_direction.xyz, 1.0, sqrt(max(1.0 - c * c, 0.0)) / max(c, 1e-3), xi, reach);
+		if (!blocked(x, l, scene_exit(x, l))) {
+			light += f.sun_color.rgb * f.fog_energy[4].x * henyey_greenstein(dot(d, f.sun_direction.xyz), g);
+		}
+	}
+	for (int i = 0; i < f.counts.z; i++) {
+		float energy = f.fog_energy[i >> 2][i & 3];
+		vec3 to = f.omni_position[i].xyz - x;
+		float dist = length(to);
+		if (energy <= 0.0 || dist * f.omni_position[i].w >= 1.0) {
+			continue;
+		}
+		float nd = dist * f.omni_position[i].w;
+		nd *= nd;
+		nd *= nd;
+		nd = max(1.0 - nd, 0.0);
+		float falloff = nd * nd * pow(max(dist, 1e-4), -f.omni_color[i].w);
+		float reach;
+		vec3 l = toward_light(to, dist, f.light_size[i >> 2][i & 3], xi, reach);
+		if (falloff > 0.0 && !blocked(x, l, reach)) {
+			light += f.omni_color[i].rgb * energy * falloff * henyey_greenstein(dot(d, to / max(dist, 1e-4)), g);
+		}
+	}
+	for (int i = 0; i < f.counts.w; i++) {
+		float energy = f.fog_energy[2 + (i >> 2)][i & 3];
+		vec3 to = f.spot_position[i].xyz - x;
+		float dist = length(to);
+		if (energy <= 0.0 || dist * f.spot_position[i].w >= 1.0) {
+			continue;
+		}
+		vec3 l0 = to / max(dist, 1e-4);
+		float cos_cone = f.spot_direction[i].w;
+		float scos = max(dot(-l0, f.spot_direction[i].xyz), cos_cone);
+		float rim = max(1e-4, (1.0 - scos) / (1.0 - cos_cone));
+		float nd = dist * f.spot_position[i].w;
+		nd *= nd;
+		nd *= nd;
+		nd = max(1.0 - nd, 0.0);
+		float falloff = nd * nd * pow(max(dist, 1e-4), -f.spot_color[i].w) * (1.0 - pow(rim, f.spot_cone[i].x));
+		float reach;
+		vec3 l = toward_light(to, dist, f.light_size[2 + (i >> 2)][i & 3], xi, reach);
+		if (falloff > 0.0 && !blocked(x, l, reach)) {
+			light += f.spot_color[i].rgb * energy * falloff * henyey_greenstein(dot(d, l0), g);
+		}
+	}
+	light *= 3.14159265;
+	light += p_gi * pc.scattering.w;
+	light += mix(pc.ambient.rgb, background_light(vec3(0.0, 1.0, 0.0)), pc.ambient.w) * pc.emission.w;
+	return light * pc.scattering.rgb + pc.emission.rgb;
+}
+
+// The fog over a stretch of length p_length from step source p_source on, added to p_acc (rgb: the light sent toward the
+// camera, a: the share of what's behind that gets through), as Godot's fog integrates it.
+void fog_step(inout vec4 p_acc, vec3 p_source, float p_length) {
+	float through = exp(-pc.fog.x * p_length);
+	p_acc.rgb += (p_source - p_source * through) / max(pc.fog.x, 1e-5) * p_acc.a;
+	p_acc.a *= through;
+}
+
+// How far along a ray p_far long the fog has let through a p_share of what it lets through over all of it: steps an
+// equal share apart each add as much.
+float equal_share(float p_share, float p_far) {
+	float thick = pc.fog.x * p_far;
+	return thick < 1e-3 ? p_share * p_far : -log(1.0 - p_share * (1.0 - exp(-thick))) / pc.fog.x;
+}
+
+// The map's slice k's far end: its depth.
+float slice_depth(int k) {
+	return pc.fog.z * pow((float(k) + 0.5) / float(pc.size.z), pc.fog.w);
+}
+
+// The 4 x 4 pattern's offset at texel t, 0 to 15 (a Bayer matrix: each 4 x 4 square holds each once).
+float pattern(ivec2 t) {
+	const int bayer[16] = int[](0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5);
+	return float(bayer[(t.y & 3) * 4 + (t.x & 3)]);
+}
+
+void main() {
+	ivec2 t = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(t, pc.size.xy))) {
+		return;
+	}
+	vec3 eye = f.view_to_world[3].xyz;
+	float offset = (pattern(t) + 0.5) / 16.0;
+	float turn = pattern(t.yx + ivec2(1, 2)) / 16.0;
+	if (pc.size.z > 0) {
+		// A map column, through its slices up to the surface its middle pixel shows: a step each, the light so far at
+		// each slice's depth (none added past the surface, so none from behind a wall).
+		vec2 px = (vec2(t) + 0.5) / vec2(pc.size.xy) * vec2(f.sizes.xy) - 0.5;
+		float depth = texelFetch(depth_tex, clamp(ivec2(px + 0.5), ivec2(0), f.sizes.xy - 1), 0).r;
+		float surface = depth > 0.0 ? linear_depth(depth, f.clip.x, f.clip.y) : pc.fog.z;
+		vec3 per_z = mat3(f.view_to_world) * view_from_linear(px, 1.0, f.proj_info);
+		float along = length(per_z);
+		vec4 acc = vec4(0.0, 0.0, 0.0, 1.0);
+		float z_from = 0.0;
+		vec3 gi = vec3(0.0);
+		for (int k = 0; k < pc.size.z; k++) {
+			float z_to = min(slice_depth(k), surface);
+			if (z_to > z_from) {
+				vec2 xi = fract(vec2(offset, turn) + float(k) * vec2(0.7548776662, 0.5698402910));
+				float z = mix(z_from, z_to, offset);
+				if ((k & 1) == 0) {
+					float z_next = min(slice_depth(min(k + 1, pc.size.z - 1)), surface);
+					gi = volume_at(eye + per_z * (z_next > z_to ? 0.5 * (z + mix(z_to, z_next, offset)) : z));
+				}
+				fog_step(acc, fog_source(eye + per_z * z, per_z / along, xi, gi), (z_to - z_from) * along);
+				z_from = z_to;
+			}
+			imageStore(fog_map, ivec3(t, k), clamp(acc, vec4(0.0), vec4(65504.0)));
+		}
+		return;
+	}
+	// A screen texel: its middle pixel's ray, up to the surface it shows (the sky: the fog's length), in steps that each
+	// add an equal share. The GI volume's light changes slowly: taken once per two steps, between them (as the map's,
+	// once per two slices).
+	ivec2 px = min(t * pc.size.w + pc.size.w / 2, f.sizes.xy - 1);
+	float depth = texelFetch(depth_tex, px, 0).r;
+	float surface = depth > 0.0 ? linear_depth(depth, f.clip.x, f.clip.y) : 0.0;
+	float end = depth > 0.0 ? min(surface, pc.fog.z) : pc.fog.z;
+	vec3 per_z = mat3(f.view_to_world) * view_from_linear(vec2(px), 1.0, f.proj_info);
+	float along = length(per_z);
+	int steps = clamp(int(ceil(end * along / 0.5)), 2, 8);
+	float far = end * along;
+	vec4 acc = vec4(0.0, 0.0, 0.0, 1.0);
+	vec3 gi = vec3(0.0);
+	float from = 0.0;
+	for (int k = 0; k < steps; k++) {
+		vec2 xi = fract(vec2(offset, turn) + float(k) * vec2(0.7548776662, 0.5698402910));
+		if ((k & 1) == 0) {
+			gi = volume_at(eye + per_z / along * equal_share((float(k) + (k + 1 < steps ? 0.5 : 0.0) + offset) / float(steps), far));
+		}
+		float to = equal_share(float(k + 1) / float(steps), far);
+		fog_step(acc, fog_source(eye + per_z / along * equal_share((float(k) + offset) / float(steps), far), per_z / along, xi, gi), to - from);
+		from = to;
+	}
+	imageStore(fog_out, t, clamp(acc, vec4(0.0), vec4(65504.0)));
+	imageStore(fog_depth_out, t, vec4(surface));
+}
+)",
+	// PASS_FOG_BLUR: PASS_FOG's screen texels evened out, each blended with those around whose surface is near its own:
+	// 5 x 5, weights 1 2 2 2 1 each way (any 4 x 4 pattern averages out).
+	R"(
+#[compute]
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+@COMMON@
+layout(set = 0, binding = 0) uniform sampler2D fog_in;
+layout(set = 0, binding = 1) uniform sampler2D fog_depth;
+layout(rgba16f, set = 0, binding = 2) uniform restrict writeonly image2D fog_out;
+layout(push_constant, std430) uniform Params {
+	ivec4 size; // xy: the texels
+}
+pc;
+
+void main() {
+	ivec2 t = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(t, pc.size.xy))) {
+		return;
+	}
+	float z = texelFetch(fog_depth, t, 0).r;
+	vec4 sum = vec4(0.0);
+	float weights = 0.0;
+	for (int k = 0; k < 25; k++) {
+		ivec2 o = ivec2(k % 5, k / 5) - 2;
+		ivec2 q = clamp(t + o, ivec2(0), pc.size.xy - 1);
+		float qz = texelFetch(fog_depth, q, 0).r;
+		vec2 w2 = mix(vec2(2.0), vec2(1.0), vec2(equal(abs(o), ivec2(2))));
+		// The sky (0) only with the sky.
+		float near = (z <= 0.0 || qz <= 0.0) ? (z == qz ? 1.0 : 0.0) : max(1.0 - abs(qz - z) / (0.05 * z + 0.02), 0.0);
+		float w = w2.x * w2.y * near;
+		sum += texelFetch(fog_in, q, 0) * w;
+		weights += w;
+	}
+	imageStore(fog_out, t, sum / max(weights, 1e-6));
+}
+)",
+	// PASS_VOLUME_FILTER: the volume's light and direction (w: how far the light comes from) as published: each probe
+	// blended with the neighbours it sees (3 x 3 x 3, binomial; one is seen when each probe's reach toward the other is a
+	// whole spacing).
+	R"(
+#[compute]
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+@COMMON@
+layout(set = 0, binding = 40) uniform sampler3D light0;
+layout(set = 0, binding = 41) uniform sampler3D light1;
+layout(set = 0, binding = 42) uniform sampler3D light2;
+layout(set = 0, binding = 43) uniform sampler3D direction0;
+layout(set = 0, binding = 44) uniform sampler3D direction1;
+layout(set = 0, binding = 45) uniform sampler3D direction2;
+layout(set = 0, binding = 46) uniform sampler3D reach0;
+layout(set = 0, binding = 47) uniform sampler3D reach1;
+layout(set = 0, binding = 48) uniform sampler3D reach2;
+layout(rgba16f, set = 0, binding = 50) uniform restrict writeonly image3D out_light0;
+layout(rgba16f, set = 0, binding = 51) uniform restrict writeonly image3D out_light1;
+layout(rgba16f, set = 0, binding = 52) uniform restrict writeonly image3D out_light2;
+layout(rgba16f, set = 0, binding = 53) uniform restrict writeonly image3D out_direction0;
+layout(rgba16f, set = 0, binding = 54) uniform restrict writeonly image3D out_direction1;
+layout(rgba16f, set = 0, binding = 55) uniform restrict writeonly image3D out_direction2;
+layout(push_constant, std430) uniform Params {
+	ivec4 base[3]; // each level's first lattice point
+}
+pc;
+
+const ivec3 VOLUME_SIZE = ivec3(32, 16, 32); // PhysXGIView::VOLUME_SIZE
+
+vec4 light_at(int level, ivec3 t) {
+	return level == 0 ? texelFetch(light0, t, 0) : (level == 1 ? texelFetch(light1, t, 0) : texelFetch(light2, t, 0));
+}
+
+vec4 direction_at(int level, ivec3 t) {
+	return level == 0 ? texelFetch(direction0, t, 0) : (level == 1 ? texelFetch(direction1, t, 0) : texelFetch(direction2, t, 0));
+}
+
+uvec3 reach_at(int level, ivec3 t) {
+	return uvec3((level == 0 ? texelFetch(reach0, t, 0) : (level == 1 ? texelFetch(reach1, t, 0) : texelFetch(reach2, t, 0))).rgb + 0.5);
+}
+
+// Whether a probe of reach r sees a whole spacing each way offset o goes.
+bool clear_toward(uvec3 r, ivec3 o) {
+	for (int a = 0; a < 3; a++) {
+		if ((o[a] > 0 && (r[a] & 31u) != 31u) || (o[a] < 0 && (r[a] >> 5u) != 31u)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+void main() {
+	uint index = gl_GlobalInvocationID.y * 512u + gl_GlobalInvocationID.x;
+	uint per_level = uint(VOLUME_SIZE.x * VOLUME_SIZE.y * VOLUME_SIZE.z);
+	int level = int(index / per_level);
+	if (level >= 3) {
+		return;
+	}
+	uint i = index % per_level;
+	ivec3 t = ivec3(int(i % uint(VOLUME_SIZE.x)), int((i / uint(VOLUME_SIZE.x)) % uint(VOLUME_SIZE.y)), int(i / uint(VOLUME_SIZE.x * VOLUME_SIZE.y)));
+	ivec3 base = pc.base[level].xyz;
+	ivec3 r = t - base;
+	ivec3 c = base + r - VOLUME_SIZE * ivec3(floor(vec3(r) / vec3(VOLUME_SIZE)));
+	uvec3 reach = reach_at(level, t);
+	vec4 sum = vec4(0.0);
+	vec4 toward = vec4(0.0);
+	float weights = 0.0;
+	for (int k = 0; k < 27; k++) {
+		ivec3 o = ivec3(k % 3, (k / 3) % 3, k / 9) - 1;
+		ivec3 n = c + o - base;
+		if (k == 13 || any(lessThan(n, ivec3(0))) || any(greaterThanEqual(n, VOLUME_SIZE))) {
+			continue;
+		}
+		ivec3 tn = (c + o) & (VOLUME_SIZE - 1); // the sizes are powers of 2
+		if (!clear_toward(reach, o) || !clear_toward(reach_at(level, tn), -o)) {
+			continue;
+		}
+		vec4 l = light_at(level, tn);
+		float w = exp2(-float(abs(o.x) + abs(o.y) + abs(o.z)));
+		sum += l * w;
+		toward += direction_at(level, tn) * w;
+		weights += w;
+	}
+	vec4 l = (sum + light_at(level, t)) / (weights + 1.0);
+	vec4 d = (toward + direction_at(level, t)) / (weights + 1.0);
+	if (level == 0) {
+		imageStore(out_light0, t, l);
+		imageStore(out_direction0, t, d);
+	} else if (level == 1) {
+		imageStore(out_light1, t, l);
+		imageStore(out_direction1, t, d);
+	} else {
+		imageStore(out_light2, t, l);
+		imageStore(out_direction2, t, d);
+	}
+}
+)",
 };
 
-const char *PASS_NAMES[14] = { "atrous", "reflect", "reflect temporal", "cache", "resolve", "reflect filter", "reference", "shadow", "shadow filter", "shadow prefilter", "bright", "pt trace", "cap", "pt hold" };
+const char *PASS_NAMES[18] = { "atrous", "reflect", "reflect temporal", "cache", "resolve", "reflect filter", "reference", "shadow", "shadow filter", "shadow prefilter", "bright", "pt trace", "cap", "pt hold", "volume", "fog", "fog blur", "volume filter" };
 
 struct FrameData {
 	float view_to_world[16];
@@ -4134,6 +4852,7 @@ struct FrameData {
 	float mover_hi[8][4];
 	int32_t movers[4];
 	float nee[4];
+	float fog_energy[5][4];
 };
 
 // Fast path tracing's tiles of update_fraction pixels (1, 2, 3, 4, 6, 8, 9 or 16), whose pixels take turns, one traced a
@@ -4265,6 +4984,7 @@ PhysXGIEffect::PhysXGIEffect() {
 	set_needs_normal_roughness(true);
 	set_needs_motion_vectors(true);
 	RenderingServer::get_singleton()->compositor_effect_set_flag(get_rid(), RSE::COMPOSITOR_EFFECT_FLAG_PROVIDES_GI, true);
+	RenderingServer::get_singleton()->compositor_effect_set_flag(get_rid(), RSE::COMPOSITOR_EFFECT_FLAG_PROVIDES_FOG, true);
 	RenderingServer::get_singleton()->compositor_effect_set_callback(get_rid(), RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_OPAQUE, callable_mp(this, &PhysXGIEffect::_render));
 }
 
@@ -4300,7 +5020,7 @@ bool PhysXGIEffect::_ensure(RenderingDevice *p_rd) {
 	failed = true;
 	for (int i = 0; i < PASS_COUNT; i++) {
 		// The tracing passes twice: walking the shapes alone, and the shapes and the meshes in one loop.
-		const bool traces = i == PASS_REFLECT || i == PASS_CACHE || i == PASS_REFERENCE || i == PASS_SHADOW || i == PASS_PT_TRACE;
+		const bool traces = i == PASS_REFLECT || i == PASS_CACHE || i == PASS_REFERENCE || i == PASS_SHADOW || i == PASS_PT_TRACE || i == PASS_VOLUME || i == PASS_FOG;
 		for (int variant = 0; variant < (traces ? 2 : 1); variant++) {
 			Ref<RDShaderFile> file;
 			file.instantiate();
@@ -4311,7 +5031,11 @@ bool PhysXGIEffect::_ensure(RenderingDevice *p_rd) {
 				defines += "#define MESH_WALK\n";
 			}
 			const String source = String(SHADERS[i]).replace("@WORLD@", WORLD).replace("@COMMON@", defines + COMMON).replace("@BRIGHT@", BRIGHT).replace("@BRIGHT_SAMPLE@", BRIGHT_SAMPLE).replace("@SCREEN@", SCREEN);
-			ERR_FAIL_COND_V_MSG(file->parse_versions_from_text(source) != OK, false, vformat("PhysXGI: %s shader failed to parse.", PASS_NAMES[i]));
+			if (file->parse_versions_from_text(source) != OK) {
+				// A compile error comes back as a parse error: its first lines say where.
+				const String err = file->get_spirv().is_valid() ? file->get_spirv()->get_stage_compile_error(RD::SHADER_STAGE_COMPUTE).get_slicec('\n', 0) + " " + file->get_spirv()->get_stage_compile_error(RD::SHADER_STAGE_COMPUTE).get_slicec('\n', 1) : file->get_base_error();
+				ERR_FAIL_V_MSG(false, vformat("PhysXGI: %s shader failed to parse: %s", PASS_NAMES[i], err));
+			}
 			Ref<RDShaderSPIRV> spirv = file->get_spirv();
 			ERR_FAIL_COND_V(spirv.is_null(), false);
 			const String err = spirv->get_stage_compile_error(RD::SHADER_STAGE_COMPUTE);
@@ -4365,7 +5089,7 @@ void PhysXGIView::free_data() {
 	if (rd == nullptr) {
 		return;
 	}
-	for (RID *r : { &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &filtered[0], &filtered[1], &guide, &fill_reach, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &front_reflect_trace, &front_reflect_accum[0], &front_reflect_accum[1], &front_reflect_depth[0], &front_reflect_depth[1], &front_reflect_filtered[0], &front_reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &shadow_raw, &shadow_sums, &shadow_guide, &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1], &pt_older[0], &pt_older[1] }) {
+	for (RID *r : { &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &filtered[0], &filtered[1], &guide, &fill_reach, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &front_reflect_trace, &front_reflect_accum[0], &front_reflect_accum[1], &front_reflect_depth[0], &front_reflect_depth[1], &front_reflect_filtered[0], &front_reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &shadow_raw, &shadow_sums, &shadow_guide, &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1], &pt_older[0], &pt_older[1], &volume_probes, &volume_pasts, &volume_light[0], &volume_light[1], &volume_light[2], &volume_direction[0], &volume_direction[1], &volume_direction[2], &volume_shadow[0], &volume_shadow[1], &volume_shadow[2], &volume_reach[0], &volume_reach[1], &volume_reach[2], &volume_filtered[0], &volume_filtered[1], &volume_filtered[2], &volume_filtered[3], &volume_filtered[4], &volume_filtered[5], &fog_raw, &fog_screen, &fog_depth, &fog_map }) {
 		if (r->is_valid()) {
 			rd->free_rid(*r);
 			*r = RID();
@@ -4444,6 +5168,44 @@ void PhysXGIView::ensure(RenderingDevice *p_rd, const Size2i &p_frame, int p_tra
 		if (r.is_valid()) {
 			p_rd->texture_clear(r, Color(0, 0, 0, 0), 0, 1, 0, 1);
 		}
+	}
+}
+
+void PhysXGIView::ensure_volume(RenderingDevice *p_rd) {
+	if (volume_probes.is_valid()) {
+		return;
+	}
+	const int probes = VOLUME_LEVELS * VOLUME_SIZE[0] * VOLUME_SIZE[1] * VOLUME_SIZE[2];
+	Vector<uint8_t> zeros;
+	zeros.resize(probes * 16 * sizeof(float));
+	zeros.fill(0);
+	volume_probes = p_rd->storage_buffer_create(zeros.size(), zeros);
+	zeros.resize(probes * 24 * sizeof(float));
+	zeros.fill(0);
+	volume_pasts = p_rd->storage_buffer_create(zeros.size(), zeros);
+	RD::TextureFormat tf;
+	tf.texture_type = RD::TEXTURE_TYPE_3D;
+	tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+	tf.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+	tf.width = VOLUME_SIZE[0];
+	tf.height = VOLUME_SIZE[1];
+	tf.depth = VOLUME_SIZE[2];
+	for (int i = 0; i < VOLUME_LEVELS; i++) {
+		volume_light[i] = p_rd->texture_create(tf, RD::TextureView());
+		volume_direction[i] = p_rd->texture_create(tf, RD::TextureView());
+		volume_reach[i] = p_rd->texture_create(tf, RD::TextureView());
+		volume_filtered[i] = p_rd->texture_create(tf, RD::TextureView());
+		volume_filtered[VOLUME_LEVELS + i] = p_rd->texture_create(tf, RD::TextureView());
+		p_rd->texture_clear(volume_filtered[i], Color(0, 0, 0, 0), 0, 1, 0, 1);
+		p_rd->texture_clear(volume_filtered[VOLUME_LEVELS + i], Color(0, 0, 0, 0), 0, 1, 0, 1);
+		p_rd->texture_clear(volume_light[i], Color(0, 0, 0, 0), 0, 1, 0, 1);
+		p_rd->texture_clear(volume_direction[i], Color(0, 0, 0, 0), 0, 1, 0, 1);
+		p_rd->texture_clear(volume_reach[i], Color(0, 0, 0, 0), 0, 1, 0, 1);
+	}
+	tf.format = RD::DATA_FORMAT_R8G8B8A8_UNORM;
+	for (int i = 0; i < VOLUME_LEVELS; i++) {
+		volume_shadow[i] = p_rd->texture_create(tf, RD::TextureView());
+		p_rd->texture_clear(volume_shadow[i], Color(0, 0, 0, 0), 0, 1, 0, 1);
 	}
 }
 
@@ -4713,8 +5475,10 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		data.spot_color[i][3] = s.spot_attenuation[i];
 		data.spot_cone[i][0] = s.spot_cone_attenuation[i];
 		data.light_size[2 + i / 4][i % 4] = s.spot_size[i];
+		data.fog_energy[2 + i / 4][i % 4] = s.spot_fog[i];
 	}
 	data.light_size[4][0] = s.sun_wrap;
+	data.fog_energy[4][0] = s.sun_fog;
 	mesh_walk = s.mesh_walk;
 	data.reflect[0] = (float)s.reflection_mode;
 	data.reflect[1] = s.reflection_cutoff;
@@ -4789,6 +5553,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		data.omni_color[i][2] = s.omni_color[i].b * exposure;
 		data.omni_color[i][3] = s.omni_attenuation[i];
 		data.light_size[i / 4][i % 4] = s.omni_size[i];
+		data.fog_energy[i / 4][i % 4] = s.omni_fog[i];
 	}
 	// Traced shadows: the emissives lit as lights (the brightest, first in their order), then the lights this view draws
 	// whose shadows PXTGI traces, the suns first, then the nearest. Each gets a layer of the mask here, before Godot fills
@@ -4837,6 +5602,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		shadow_count++;
 		soft_count++;
 	}
+	const int scene_shadows = shadow_count; // the scene's lights' layers follow the emissives'
 	{
 		RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
 		const RenderDataRD *render_data = Object::cast_to<RenderDataRD>(p_render_data);
@@ -4975,6 +5741,161 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	}
 	// The bright list summed (empty without the cache pass).
 	_dispatch(rd, PASS_BRIGHT, { RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, bright_cells) }, Size2i(1, 1), nullptr, 0);
+	{
+		// The GI volume around the camera, for the transparent surfaces and the fog: levels of 0.5, 2 and 8 m.
+		v.ensure_volume(rd);
+		struct {
+			int32_t base[PhysXGIView::VOLUME_LEVELS][4];
+			float spacing[4];
+			int32_t screen[4];
+			int32_t lights[4];
+		} volume = {};
+		RenderSceneBuffersRD::GIVolume &published = buffers->gi_volume;
+		static_assert(PhysXGIView::VOLUME_LEVELS == RenderSceneBuffersRD::GI_VOLUME_LEVELS);
+		const Vector3 eye = cam_transform.origin;
+		for (int i = 0; i < PhysXGIView::VOLUME_LEVELS; i++) {
+			const float spacing = 0.5f * float(1 << (2 * i));
+			volume.spacing[i] = spacing;
+			for (int a = 0; a < 3; a++) {
+				// The point at (c + 0.5) x spacing nearest the camera in the middle.
+				const int base = int(Math::floor(eye[a] / spacing)) - PhysXGIView::VOLUME_SIZE[a] / 2;
+				volume.base[i][a] = base;
+				published.lo[i][a] = (float(base) + 0.5f) * spacing;
+				published.hi[i][a] = (float(base + PhysXGIView::VOLUME_SIZE[a]) - 0.5f) * spacing;
+			}
+			published.lo[i][3] = 1.0f / spacing;
+			published.hi[i][3] = 1.0f;
+			published.light[i] = v.volume_filtered[i];
+			published.direction[i] = v.volume_filtered[PhysXGIView::VOLUME_LEVELS + i];
+			published.shadow[i] = v.volume_shadow[i];
+			published.reach[i] = v.volume_reach[i];
+		}
+		// The first four of the scene's lights with traced shadows, a channel each.
+		volume.lights[0] = scene_shadows;
+		volume.lights[1] = MIN(shadow_count, scene_shadows + 4);
+		published.shadow_channels = 0;
+		for (int i = volume.lights[0]; i < volume.lights[1]; i++) {
+			published.shadow_channels |= uint32_t(i - scene_shadows + 1) << (4 * i);
+		}
+		for (int i = 0; i < PhysXGIView::VOLUME_LEVELS; i++) {
+			volume.base[i][3] = 4 << i; // the frames between a probe's rays: 4, 8, 16
+		}
+		volume.screen[0] = velocity.is_valid() ? 1 : 0;
+		volume.screen[1] = 1; // rays a probe takes at a time
+		Vector<RD::Uniform> uniforms = { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, bright_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 30, v.volume_probes), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 29, v.volume_pasts) };
+		for (int i = 0; i < PhysXGIView::VOLUME_LEVELS; i++) {
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 31 + i, v.volume_light[i]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 34 + i, v.volume_direction[i]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 37 + i, v.volume_shadow[i]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 40 + i, v.volume_reach[i]));
+		}
+		const int probes = PhysXGIView::VOLUME_LEVELS * PhysXGIView::VOLUME_SIZE[0] * PhysXGIView::VOLUME_SIZE[1] * PhysXGIView::VOLUME_SIZE[2];
+		_dispatch(rd, PASS_VOLUME, uniforms, Size2i(512, probes / 512), &volume, sizeof(volume));
+		Vector<RD::Uniform> filter_uniforms;
+		for (int i = 0; i < PhysXGIView::VOLUME_LEVELS; i++) {
+			filter_uniforms.push_back(sampled(40 + i, nearest_sampler, v.volume_light[i]));
+			filter_uniforms.push_back(sampled(43 + i, nearest_sampler, v.volume_direction[i]));
+			filter_uniforms.push_back(sampled(46 + i, nearest_sampler, v.volume_reach[i]));
+			filter_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 50 + i, v.volume_filtered[i]));
+			filter_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 53 + i, v.volume_filtered[PhysXGIView::VOLUME_LEVELS + i]));
+		}
+		_dispatch(rd, PASS_VOLUME_FILTER, filter_uniforms, Size2i(512, probes / 512), volume.base, sizeof(volume.base));
+
+		// The volumetric fog (COMPOSITOR_EFFECT_FLAG_PROVIDES_FOG): marched per screen texel, then evened out; and the
+		// map, for the transparent surfaces.
+		RendererSceneRenderRD *scene_render = RendererSceneRenderRD::get_singleton();
+		const RID env = p_render_data->get_environment();
+		buffers->provided_fog = RenderSceneBuffersRD::ProvidedFog();
+		if (env.is_valid() && scene_render->environment_get_volumetric_fog_enabled(env) && !projection.is_orthogonal()) {
+			const int scale = PhysXGIView::FOG_SCALE;
+			const int map_scale = PhysXGIView::FOG_MAP_SCALE;
+			const Size2i fog_size((size.x + scale - 1) / scale, (size.y + scale - 1) / scale);
+			const Size2i map_size((size.x + map_scale - 1) / map_scale, (size.y + map_scale - 1) / map_scale);
+			if (v.fog_raw.is_null() || v.fog_size != fog_size) {
+				for (RID *r : { &v.fog_raw, &v.fog_screen, &v.fog_depth, &v.fog_map }) {
+					if (r->is_valid()) {
+						rd->free_rid(*r);
+					}
+				}
+				RD::TextureFormat tf;
+				tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+				tf.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+				tf.width = fog_size.x;
+				tf.height = fog_size.y;
+				v.fog_raw = rd->texture_create(tf, RD::TextureView());
+				v.fog_screen = rd->texture_create(tf, RD::TextureView());
+				tf.format = RD::DATA_FORMAT_R32_SFLOAT;
+				v.fog_depth = rd->texture_create(tf, RD::TextureView());
+				tf.texture_type = RD::TEXTURE_TYPE_3D;
+				tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+				tf.width = map_size.x;
+				tf.height = map_size.y;
+				tf.depth = PhysXGIView::FOG_MAP_SLICES;
+				v.fog_map = rd->texture_create(tf, RD::TextureView());
+				v.fog_size = fog_size;
+			}
+			const float density = scene_render->environment_get_volumetric_fog_density(env);
+			const Color albedo = scene_render->environment_get_volumetric_fog_scattering(env).srgb_to_linear();
+			const Color glow = scene_render->environment_get_volumetric_fog_emission(env).srgb_to_linear() * scene_render->environment_get_volumetric_fog_emission_energy(env);
+			const Color ambient = scene_render->environment_get_ambient_light(env).srgb_to_linear();
+			const float length = MAX(scene_render->environment_get_volumetric_fog_length(env), 0.01f);
+			const float spread = MAX(scene_render->environment_get_volumetric_fog_detail_spread(env), 0.01f);
+			struct {
+				int32_t size[4];
+				float fog[4];
+				float scattering[4];
+				float emission[4];
+				float ambient[4];
+				int32_t base[3][4];
+			} march = {};
+			march.size[0] = fog_size.x;
+			march.size[1] = fog_size.y;
+			march.size[2] = 0;
+			march.size[3] = scale;
+			march.fog[0] = density;
+			march.fog[1] = scene_render->environment_get_volumetric_fog_anisotropy(env);
+			march.fog[2] = length;
+			march.fog[3] = spread;
+			march.scattering[0] = albedo.r * density;
+			march.scattering[1] = albedo.g * density;
+			march.scattering[2] = albedo.b * density;
+			march.scattering[3] = scene_render->environment_get_volumetric_fog_gi_inject(env);
+			march.emission[0] = glow.r * density;
+			march.emission[1] = glow.g * density;
+			march.emission[2] = glow.b * density;
+			march.emission[3] = scene_render->environment_get_volumetric_fog_ambient_inject(env) * scene_render->environment_get_ambient_light_energy(env);
+			march.ambient[0] = ambient.r;
+			march.ambient[1] = ambient.g;
+			march.ambient[2] = ambient.b;
+			march.ambient[3] = scene_render->environment_get_ambient_sky_contribution(env);
+			for (int i = 0; i < PhysXGIView::VOLUME_LEVELS; i++) {
+				for (int a = 0; a < 3; a++) {
+					march.base[i][a] = volume.base[i][a];
+				}
+				memcpy(&march.base[i][3], &volume.spacing[i], sizeof(float));
+			}
+			Vector<RD::Uniform> fog_uniforms = { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 30, v.fog_raw), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 31, v.fog_depth), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 32, v.fog_map) };
+			for (int i = 0; i < PhysXGIView::VOLUME_LEVELS; i++) {
+				fog_uniforms.push_back(sampled(40 + i, nearest_sampler, v.volume_filtered[i]));
+				fog_uniforms.push_back(sampled(46 + i, nearest_sampler, v.volume_reach[i]));
+			}
+			_dispatch(rd, PASS_FOG, fog_uniforms, fog_size, &march, sizeof(march));
+			march.size[0] = map_size.x;
+			march.size[1] = map_size.y;
+			march.size[2] = PhysXGIView::FOG_MAP_SLICES;
+			march.size[3] = map_scale;
+			_dispatch(rd, PASS_FOG, fog_uniforms, map_size, &march, sizeof(march));
+			const int32_t blur[4] = { fog_size.x, fog_size.y, 0, 0 };
+			_dispatch(rd, PASS_FOG_BLUR, { sampled(0, nearest_sampler, v.fog_raw), sampled(1, nearest_sampler, v.fog_depth), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, v.fog_screen) }, fog_size, blur, sizeof(blur));
+			RenderSceneBuffersRD::ProvidedFog &fog = buffers->provided_fog;
+			fog.screen = v.fog_screen;
+			fog.screen_depth = v.fog_depth;
+			fog.map = v.fog_map;
+			fog.length = length;
+			fog.spread = spread;
+			fog.screen_scale = scale;
+		}
+	}
 	RID light_in;
 	{
 		// A pixel of each tile traced (PASS_PT_TRACE), the others keeping their last trace's light (PASS_PT_HOLD, first),

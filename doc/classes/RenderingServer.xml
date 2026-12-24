@@ -5741,6 +5741,9 @@
 		<constant name="COMPOSITOR_EFFECT_FLAG_PROVIDES_GI" value="32" enum="CompositorEffectFlags">
 			The rendering effect writes the global illumination buffers itself, in its [constant COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_OPAQUE] callback (Forward+ only). Opaque surfaces read them as they would SDFGI's, and SDFGI and VoxelGI don't run for the viewport (transparent surfaces inside a [VoxelGI] still use it).
 		</constant>
+		<constant name="COMPOSITOR_EFFECT_FLAG_PROVIDES_FOG" value="64" enum="CompositorEffectFlags">
+			The rendering effect works out the volumetric fog itself, in its [constant COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_OPAQUE] callback (Forward+ only): Godot's own volumetric fog doesn't run for the viewport, and the surfaces and the sky read the effect's instead. [FogVolume]s are left out.
+		</constant>
 		<constant name="COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_OPAQUE" value="0" enum="CompositorEffectCallbackType">
 			The callback is called before our opaque rendering pass, but after depth prepass (if applicable).
 		</constant>

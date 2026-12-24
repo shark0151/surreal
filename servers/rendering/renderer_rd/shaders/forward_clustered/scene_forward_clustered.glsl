@@ -1059,6 +1059,42 @@ layout(location = 2) out vec2 motion_vector;
 #ifndef MODE_RENDER_DEPTH
 
 vec4 volumetric_fog_process(vec2 screen_uv, float z) {
+	if (implementation_data.volumetric_fog_screen != 0u) {
+		// The provided fog's screen texels around, those whose surface is this one (their depth near z).
+		vec2 p = gl_FragCoord.xy / float(implementation_data.volumetric_fog_screen) - 0.5;
+		ivec2 c = ivec2(floor(p));
+		vec2 t = p - vec2(c);
+		ivec2 most = textureSize(sampler2D(volumetric_fog_screen_texture, SAMPLER_NEAREST_CLAMP), 0) - 1;
+		vec4 sum = vec4(0.0);
+		float weights = 0.0;
+		for (int k = 0; k < 4; k++) {
+			ivec2 o = ivec2(k & 1, k >> 1);
+			ivec2 q = clamp(c + o, ivec2(0), most);
+			float d = texelFetch(sampler2D(volumetric_fog_screen_depth, SAMPLER_NEAREST_CLAMP), q, 0).r;
+			vec2 bi = mix(1.0 - t, t, vec2(o));
+			float w = (bi.x * bi.y + 0.001) * max(1.0 - abs(d - z) / (0.1 * z + 0.05), 0.0);
+			sum += texelFetch(sampler2D(volumetric_fog_screen_texture, SAMPLER_NEAREST_CLAMP), q, 0) * w;
+			weights += w;
+		}
+		if (weights > 1e-4) {
+			return sum / weights;
+		}
+		// None (an edge): those a texel further out.
+		for (int k = 0; k < 16; k++) {
+			ivec2 o = ivec2(k & 3, k >> 2) - 1;
+			if (all(greaterThanEqual(o, ivec2(0))) && all(lessThanEqual(o, ivec2(1)))) {
+				continue;
+			}
+			ivec2 q = clamp(c + o, ivec2(0), most);
+			float d = texelFetch(sampler2D(volumetric_fog_screen_depth, SAMPLER_NEAREST_CLAMP), q, 0).r;
+			float w = max(1.0 - abs(d - z) / (0.1 * z + 0.05), 0.0);
+			sum += texelFetch(sampler2D(volumetric_fog_screen_texture, SAMPLER_NEAREST_CLAMP), q, 0) * w;
+			weights += w;
+		}
+		if (weights > 1e-4) {
+			return sum / weights;
+		}
+	}
 	vec3 fog_pos = vec3(screen_uv, z * implementation_data.volumetric_fog_inv_length);
 	if (fog_pos.z < 0.0) {
 		return vec4(0.0, 0.0, 0.0, 1.0);
@@ -2068,6 +2104,17 @@ void fragment_shader(in SceneData scene_data) {
 
 		indirect_specular_light = spec_accum.rgb;
 		ambient_light = amb_accum.rgb;
+	}
+
+	// The GI volume an effect providing the GI keeps (RenderSceneBuffersRD::gi_volume), for those without SDFGI or VoxelGI.
+	if (sc_use_forward_gi() && implementation_data.gi_volume_hi[0].w > 0.5 && !bool(instances.data[instance_index].flags & (INSTANCE_FLAGS_USE_SDFGI | INSTANCE_FLAGS_USE_VOXEL_GI))) {
+		vec3 world_vertex = (inv_view_matrix * vec4(vertex, 1.0)).xyz;
+		vec3 world_normal = normalize(mat3(inv_view_matrix) * indirect_normal);
+		ambient_light = gi_volume_ambient(world_vertex, world_normal, ambient_light);
+#ifdef TRACED_SHADOWS
+		// From half a probe off its side the light reaches.
+		traced_shadow_volume_at = vec4(world_vertex + world_normal * (0.5 / implementation_data.gi_volume_lo[0].w), 1.0);
+#endif
 	}
 
 	if (front_layer) {

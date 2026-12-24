@@ -202,6 +202,41 @@ public:
 	uint32_t front_layer_surfaces = 0; // what the front layer drew this frame (see RB_SCOPE_FRONT_LAYER)
 	Rect2i front_layer_rect; // the internal size's pixels they may cover (their bounds on screen)
 
+	// The light around the camera that an effect providing the GI (COMPOSITOR_EFFECT_FLAG_PROVIDES_GI) keeps for the
+	// transparent surfaces: nested grids of probes, a level each, read with repeat (lattice point
+	// c, at (c + 0.5) x spacing, is texel c mod size). light: rgb the mean light arriving times the probe's validity (0 or 1), a the validity;
+	// direction: xyz 3 x the mean of its luminance times its direction, times the validity; shadow: per channel the share
+	// of a traced shadow light's light reaching the probe, times the validity. lo / hi: the grid's first and last lattice
+	// points in world space (w: 1 / spacing, and 1 for a level in use). shadow_channels: per traced shadow layer
+	// (LightData::traced_shadow), 4 bits each from the lowest, its channel + 1 (0: none).
+	static constexpr int GI_VOLUME_LEVELS = 3;
+	struct GIVolume {
+		RID light[GI_VOLUME_LEVELS];
+		RID direction[GI_VOLUME_LEVELS];
+		RID shadow[GI_VOLUME_LEVELS];
+		// How far each probe sees along each axis, in 31sts of a spacing: rgb for x, y, z, each + x 1 + - x 32.
+		RID reach[GI_VOLUME_LEVELS];
+		uint32_t shadow_channels = 0;
+		float lo[GI_VOLUME_LEVELS][4] = {};
+		float hi[GI_VOLUME_LEVELS][4] = {};
+		bool is_valid() const { return hi[0][3] > 0.5f; }
+	} gi_volume;
+
+	// The volumetric fog an effect providing it (COMPOSITOR_EFFECT_FLAG_PROVIDES_FOG) worked out this frame. screen: at a
+	// fraction of the internal size, along each texel's ray up to the surface its middle pixel shows (screen_depth: that
+	// surface's linear depth, 0 for the sky), rgb the light scattered toward the camera, a the share of what's behind
+	// that gets through. map: as Godot's own fog map (along each texel's ray, its depth slices spread over length as
+	// Godot's), for what screen isn't (transparent surfaces). The effect owns the textures.
+	struct ProvidedFog {
+		RID screen;
+		RID screen_depth;
+		RID map;
+		float length = 0.0f;
+		float spread = 1.0f;
+		uint32_t screen_scale = 0; // the internal size's pixels across a screen texel
+		bool is_valid() const { return screen.is_valid() && screen_depth.is_valid() && map.is_valid() && length > 0.0f && screen_scale > 0; }
+	} provided_fog;
+
 	RenderSceneBuffersRD();
 	virtual ~RenderSceneBuffersRD();
 

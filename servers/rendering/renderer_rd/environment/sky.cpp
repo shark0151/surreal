@@ -886,6 +886,14 @@ void sky() {
 			u.append_id(vfog);
 			uniforms.push_back(u);
 		}
+		for (int i = 1; i <= 2; i++) {
+			// The provided fog's screen texels and their depth.
+			RD::Uniform u;
+			u.binding = i;
+			u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+			u.append_id(texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
+			uniforms.push_back(u);
+		}
 
 		sky_scene_state.default_fog_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, sky_shader.default_shader_rd, SKY_SET_FOG);
 	}
@@ -984,7 +992,8 @@ SkyRD::~SkyRD() {
 	}
 }
 
-void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_size) {
+// p_provided_fog: the volumetric fog an effect provides (COMPOSITOR_EFFECT_FLAG_PROVIDES_FOG) in place of Godot's own.
+void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_size, const RenderSceneBuffersRD::ProvidedFog *p_provided_fog) {
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
 	ERR_FAIL_COND(p_render_data->environment.is_null());
 
@@ -1199,6 +1208,7 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 
 	// Setup fog variables.
 	sky_scene_state.ubo.volumetric_fog_enabled = false;
+	sky_scene_state.ubo.volumetric_fog_screen = 0;
 	if (p_render_data->render_buffers->has_custom_data(RB_SCOPE_FOG)) {
 		Ref<RendererRD::Fog::VolumetricFog> fog = p_render_data->render_buffers->get_custom_data(RB_SCOPE_FOG);
 		sky_scene_state.ubo.volumetric_fog_enabled = true;
@@ -1218,6 +1228,28 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 		}
 
 		sky_scene_state.fog_uniform_set = fog->sky_uniform_set;
+	} else if (p_provided_fog != nullptr) {
+		sky_scene_state.ubo.volumetric_fog_enabled = true;
+		sky_scene_state.ubo.volumetric_fog_inv_length = 1.0 / p_provided_fog->length;
+		sky_scene_state.ubo.volumetric_fog_detail_spread = p_provided_fog->spread > 0.0 ? 1.0 / p_provided_fog->spread : 1.0;
+		sky_scene_state.ubo.volumetric_fog_screen = 1;
+		const RID textures[3] = { p_provided_fog->map, p_provided_fog->screen, p_provided_fog->screen_depth };
+		if (!RD::get_singleton()->uniform_set_is_valid(sky_scene_state.provided_fog_uniform_set) || textures[0] != sky_scene_state.provided_fog_for[0] || textures[1] != sky_scene_state.provided_fog_for[1] || textures[2] != sky_scene_state.provided_fog_for[2]) {
+			if (RD::get_singleton()->uniform_set_is_valid(sky_scene_state.provided_fog_uniform_set)) {
+				RD::get_singleton()->free_rid(sky_scene_state.provided_fog_uniform_set);
+			}
+			Vector<RD::Uniform> uniforms;
+			for (int i = 0; i < 3; i++) {
+				RD::Uniform u;
+				u.binding = i;
+				u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+				u.append_id(textures[i]);
+				uniforms.push_back(u);
+				sky_scene_state.provided_fog_for[i] = textures[i];
+			}
+			sky_scene_state.provided_fog_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, sky_shader.default_shader_rd, SKY_SET_FOG);
+		}
+		sky_scene_state.fog_uniform_set = sky_scene_state.provided_fog_uniform_set;
 	}
 
 	sky_scene_state.view_count = p_render_data->scene_data->view_count;

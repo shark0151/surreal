@@ -96,8 +96,31 @@ public:
 	uint32_t history_serial = 0; // PXTGI3D::reset_history's count when this view last dropped its history
 	Transform3D prev_cam_transform;
 	Projection prev_projection;
+	// The GI volume (PASS_VOLUME, RenderSceneBuffersRD::gi_volume): its probes' running means, and per level the
+	// textures Godot reads.
+	static constexpr int VOLUME_LEVELS = 3;
+	static constexpr int VOLUME_SIZE[3] = { 32, 16, 32 };
+	RID volume_probes;
+	RID volume_pasts; // their cycles' means and sums (PASS_VOLUME's ProbePast)
+	RID volume_light[VOLUME_LEVELS];
+	RID volume_direction[VOLUME_LEVELS];
+	RID volume_shadow[VOLUME_LEVELS];
+	RID volume_reach[VOLUME_LEVELS];
+	RID volume_filtered[VOLUME_LEVELS * 2]; // PASS_VOLUME_FILTER's: light, then direction (what's published)
+	// The volumetric fog PXTGI provides (RenderSceneBuffersRD::provided_fog): PASS_FOG's screen texels (fog_raw, a
+	// FOG_SCALE pixel square each, and their surfaces' depth fog_depth), evened out by PASS_FOG_BLUR (fog_screen); and its
+	// map, a column per FOG_MAP_SCALE pixel square.
+	static constexpr int FOG_SCALE = 4;
+	static constexpr int FOG_MAP_SCALE = 16;
+	static constexpr int FOG_MAP_SLICES = 32;
+	RID fog_raw;
+	RID fog_screen;
+	RID fog_depth;
+	RID fog_map;
+	Size2i fog_size;
 
 	void ensure(RenderingDevice *p_rd, const Size2i &p_frame, int p_trace_shift);
+	void ensure_volume(RenderingDevice *p_rd);
 	void configure(RenderSceneBuffersRD *p_render_buffers) override {}
 	void free_data() override;
 	~PhysXGIView() { free_data(); }
@@ -107,7 +130,8 @@ public:
 // every Forward+ surface shader multiplies by its albedo (COMPOSITOR_EFFECT_FLAG_PROVIDES_GI: Godot's own GI step
 // doesn't run). The visible pixels are path traced against the collision shapes, a share of them a frame, a hit taking
 // the light last frame's image showed there or else a radiance cache's; filtered along depth and normals. Plus traced
-// reflections and traced shadows, the emissives' direct light among them.
+// reflections, traced shadows (the emissives' direct light among them), and the GI volume the transparent surfaces and
+// the volumetric fog take (PASS_VOLUME).
 class PhysXGIEffect : public CompositorEffect {
 	GDCLASS(PhysXGIEffect, CompositorEffect);
 
@@ -141,6 +165,7 @@ public:
 		Vector3 sun_direction; // toward the sun, world space
 		Color sun_color; // linear, times energy; black for none
 		float sun_wrap = 0.0f; // how far past its terminator Godot lights a sun with a size (1 - cos of its angular size)
+		float sun_fog = 0.0f; // its volumetric fog energy (as omni_fog, spot_fog)
 		// Omni lights: position and 1 / range; linear colour times energy, and the attenuation exponent.
 		static constexpr int MAX_OMNIS = 8;
 		int omni_count = 0;
@@ -149,6 +174,7 @@ public:
 		Color omni_color[MAX_OMNIS];
 		float omni_attenuation[MAX_OMNIS] = {};
 		float omni_size[MAX_OMNIS] = {}; // radius
+		float omni_fog[MAX_OMNIS] = {};
 		// Spot lights: as the omni lights, plus the direction they point, the cosine of their cone's half angle and the
 		// cone's edge falloff (1 / spot attenuation, as Godot's shader takes it).
 		static constexpr int MAX_SPOTS = 8;
@@ -161,6 +187,7 @@ public:
 		float spot_attenuation[MAX_SPOTS] = {};
 		float spot_cone_attenuation[MAX_SPOTS] = {};
 		float spot_size[MAX_SPOTS] = {};
+		float spot_fog[MAX_SPOTS] = {};
 		float intensity = 1.0f;
 		float max_distance = 8.0f;
 		float world_distance = 60.0f; // how far a GI ray goes against the collision shapes
@@ -258,6 +285,10 @@ private:
 		PASS_PT_TRACE,
 		PASS_CAP,
 		PASS_PT_HOLD,
+		PASS_VOLUME,
+		PASS_FOG,
+		PASS_FOG_BLUR,
+		PASS_VOLUME_FILTER,
 		PASS_COUNT,
 	};
 	static constexpr uint32_t REFERENCE_PATHS = 4096; // per pixel, then the reference stops tracing
