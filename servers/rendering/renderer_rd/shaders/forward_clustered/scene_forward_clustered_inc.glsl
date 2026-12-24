@@ -526,24 +526,15 @@ float gi_volume_level(int i, vec3 p, out vec3 uvw) {
 	return clamp(min(min(min(from_lo.x, from_lo.y), from_lo.z), min(min(to_hi.x, to_hi.y), to_hi.z)) - 1.0, 0.0, 1.0);
 }
 
-// Level i at world point p: its eight probes around p blended (trilinear, those that can't see p left out), the light's
-// mean (rgb) and how much of it valid probes that see p give (a); r_direction, as gi_volume_direction's over the valid
-// share (p_direction: wanted); r_lit, a shadow channel's share (p_channel, ~0u: none). A probe sees p when, along each
-// axis, all four probes on its face of the cell see clear that far (their reach): a probe past a corner or beside a
-// window sees round the wall along its own axes.
+// Level i at world point p: its eight probes around p blended (trilinear), each faded out past how far it sees along
+// each axis toward p (its reach, over a quarter spacing), the light's mean (rgb) and how much of it valid probes that
+// see p give (a); r_direction, as gi_volume_direction's over the valid share (p_direction: wanted); r_lit, a shadow
+// channel's share (p_channel, ~0u: none).
 vec4 gi_volume_probes(int i, vec3 p, bool p_direction, uint p_channel, out vec3 r_direction, out float r_lit) {
 	ivec3 size = textureSize(sampler3D(gi_volume_light[i], SAMPLER_NEAREST_REPEAT), 0);
 	vec3 q = p * implementation_data.gi_volume_lo[i].w - 0.5;
 	vec3 c = floor(q);
 	vec3 f = q - c;
-	vec3 clear_low = vec3(1.0); // the faces at the cell's low side, toward + (in spacings)
-	vec3 clear_high = vec3(1.0); // and its high side, toward -
-	for (int k = 0; k < 8; k++) {
-		vec3 o = vec3(k & 1, (k >> 1) & 1, k >> 2);
-		uvec3 r = uvec3(texelFetch(sampler3D(gi_volume_reach[i], SAMPLER_NEAREST_REPEAT), ivec3(c + o) & (size - 1), 0).rgb + 0.5);
-		clear_low = min(clear_low, mix(vec3(r & 31u) / 31.0, vec3(1.0), o));
-		clear_high = min(clear_high, mix(vec3(1.0), vec3(r >> 5u) / 31.0, o));
-	}
 	vec4 sum = vec4(0.0);
 	r_direction = vec3(0.0);
 	r_lit = 0.0;
@@ -551,7 +542,9 @@ vec4 gi_volume_probes(int i, vec3 p, bool p_direction, uint p_channel, out vec3 
 		vec3 o = vec3(k & 1, (k >> 1) & 1, k >> 2);
 		vec3 tri = mix(1.0 - f, f, o);
 		ivec3 texel = ivec3(c + o) & (size - 1); // the sizes are powers of 2
-		float w = tri.x * tri.y * tri.z * (all(lessThanEqual(abs(f - o), mix(clear_low, clear_high, o) + 1.0 / 31.0)) ? 1.0 : 0.0);
+		uvec3 r = uvec3(texelFetch(sampler3D(gi_volume_reach[i], SAMPLER_NEAREST_REPEAT), texel, 0).rgb + 0.5);
+		vec3 sees = clamp((mix(vec3(r & 31u), vec3(r >> 5u), o) + 1.0) / 31.0 - abs(f - o), -0.25, 0.0) * 4.0 + 1.0;
+		float w = tri.x * tri.y * tri.z * sees.x * sees.y * sees.z;
 		sum += texelFetch(sampler3D(gi_volume_light[i], SAMPLER_NEAREST_REPEAT), texel, 0) * w;
 		if (p_direction) {
 			r_direction += texelFetch(sampler3D(gi_volume_direction[i], SAMPLER_NEAREST_REPEAT), texel, 0).xyz * w;

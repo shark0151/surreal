@@ -108,16 +108,22 @@ public:
 	RID volume_reach[VOLUME_LEVELS];
 	RID volume_filtered[VOLUME_LEVELS * 2]; // PASS_VOLUME_FILTER's: light, then direction (what's published)
 	// The volumetric fog PXTGI provides (RenderSceneBuffersRD::provided_fog): PASS_FOG's screen texels (fog_raw, a
-	// FOG_SCALE pixel square each, and their surfaces' depth fog_depth), evened out by PASS_FOG_BLUR (fog_screen); and its
-	// map, a column per FOG_MAP_SCALE pixel square.
-	static constexpr int FOG_SCALE = 4;
+	// fog_scale pixel square each, and their surfaces' depth fog_depth), evened out by PASS_FOG_BLUR (fog_screen); and its
+	// map, a column per FOG_MAP_SCALE pixel square. Screen and depth by current, last frame's kept (fog_drawn) for taking
+	// its fog out of last frame's image.
+	int fog_scale = 4;
 	static constexpr int FOG_MAP_SCALE = 16;
 	static constexpr int FOG_MAP_SLICES = 32;
 	RID fog_raw;
-	RID fog_screen;
-	RID fog_depth;
+	RID fog_screen[2];
+	RID fog_depth[2];
 	RID fog_map;
 	Size2i fog_size;
+	bool fog_drawn[2] = {};
+	// The sun map PASS_FOG traces when the sun lights the fog: over a square around the camera, how far toward the sun
+	// the first thing its light meets lies; sun_map_size texels a side.
+	RID sun_map;
+	int sun_map_size = 0;
 
 	void ensure(RenderingDevice *p_rd, const Size2i &p_frame, int p_trace_shift);
 	void ensure_volume(RenderingDevice *p_rd);
@@ -213,6 +219,9 @@ public:
 		int light_change_age = 1 << 20; // frames since the light sources changed (0: this frame): the GI follows quickly for a while
 		int reflection_mode = 2; // 0: Godot's own, 1: screen space, 2: screen space then the collision shapes, 3: and the probes
 		float reflection_cutoff = 0.5f; // rougher surfaces keep Godot's reflection (probes, sky)
+		int fog_scale = 4; // a fog screen texel's side in pixels
+		int fog_steps = 8; // the most steps a fog screen texel's ray is marched in
+		int fog_sun_map = 512; // the sun map's side in texels (0: none, the fog traces the sun)
 		// Reflection probes that override the GI buffers inside their box (Godot's scene shader replaces them there):
 		// world-to-local, the inner half extents where the override is whole, what they override (1 ambient, 2
 		// reflections).
@@ -305,6 +314,8 @@ private:
 	RID mip_sampler;
 	RID nearest_sampler;
 	RID data_buffer; // the frame's matrices
+	// Last frame's provided fog (screen, depth), bound for every pass at 60 and 61 (any texture when there was none).
+	RID prev_fog[2];
 	RID primitive_buffer;
 	int primitive_capacity = 0;
 	uint64_t primitives_uploaded = UINT64_MAX;

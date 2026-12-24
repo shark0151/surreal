@@ -35,6 +35,7 @@
 
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
+#include "core/io/file_access.h"
 #include "core/math/convex_hull.h"
 #include "core/math/geometry_3d.h"
 #include "core/math/triangle_mesh.h"
@@ -55,6 +56,7 @@
 #include "scene/main/viewport.h"
 #include "scene/main/window.h"
 #include "scene/resources/3d/box_shape_3d.h"
+#include "scene/resources/compressed_texture.h"
 #include "scene/resources/3d/capsule_shape_3d.h"
 #include "scene/resources/3d/concave_polygon_shape_3d.h"
 #include "scene/resources/3d/convex_polygon_shape_3d.h"
@@ -143,30 +145,104 @@ constexpr float SEE_THROUGH_OPACITY = 0.5f;
 // doesn't keep growing with textures long gone).
 HashMap<ObjectID, Color> texture_averages;
 
-// A texture's average colour (linear): a masked emission's overall glow.
+// An imported texture's largest mip of at most p_side pixels a side, read from its file: a 4K albedo's full image would
+// be read back from the GPU and decompressed whole. Null when the file can't be read that way.
+Ref<Image> texture_mip(const Ref<Texture2D> &p_texture, int p_side) {
+	const Ref<CompressedTexture2D> compressed = p_texture;
+	if (compressed.is_null()) {
+		return Ref<Image>();
+	}
+	Ref<FileAccess> f = FileAccess::open(compressed->get_load_path(), FileAccess::READ);
+	if (f.is_null()) {
+		return Ref<Image>();
+	}
+	uint8_t magic[4];
+	f->get_buffer(magic, 4);
+	if (magic[0] != 'G' || magic[1] != 'S' || magic[2] != 'T' || magic[3] != '2') {
+		return Ref<Image>();
+	}
+	f->seek(32); // version, size, flags, mipmap limit, reserved
+	const uint32_t data_format = f->get_32();
+	const int w = f->get_16();
+	const int h = f->get_16();
+	const int mipmaps = int(f->get_32());
+	const Image::Format format = Image::Format(f->get_32());
+	if (w <= 0 || h <= 0 || format >= Image::FORMAT_MAX) {
+		return Ref<Image>();
+	}
+	int level = 0;
+	while (level < mipmaps && MAX(w >> level, h >> level) > p_side) {
+		level++;
+	}
+	Ref<Image> image;
+	if (data_format == CompressedTexture2D::DATA_FORMAT_IMAGE) {
+		int mw = 0;
+		int mh = 0;
+		const int64_t offset = Image::get_image_mipmap_offset_and_dimensions(w, h, format, level, mw, mh);
+		Vector<uint8_t> data;
+		data.resize(Image::get_image_data_size(mw, mh, format, false));
+		f->seek(f->get_position() + offset);
+		if (f->get_buffer(data.ptrw(), data.size()) != uint64_t(data.size())) {
+			return Ref<Image>();
+		}
+		image = Image::create_from_data(mw, mh, false, format, data);
+	} else if (data_format == CompressedTexture2D::DATA_FORMAT_PNG || data_format == CompressedTexture2D::DATA_FORMAT_WEBP) {
+		for (int i = 0; i <= level; i++) { // each mip stored on its own, after its size
+			const uint32_t size = f->get_32();
+			if (i < level) {
+				f->seek(f->get_position() + size);
+				continue;
+			}
+			Vector<uint8_t> data;
+			data.resize(size);
+			f->get_buffer(data.ptrw(), size);
+			if (data_format == CompressedTexture2D::DATA_FORMAT_PNG && Image::png_unpacker) {
+				image = Image::png_unpacker(data);
+			} else if (data_format == CompressedTexture2D::DATA_FORMAT_WEBP && Image::webp_unpacker) {
+				image = Image::webp_unpacker(data);
+			}
+		}
+	}
+	if (image.is_valid() && image->is_compressed()) {
+		image->decompress();
+	}
+	return image.is_valid() && !image->is_empty() && !image->is_compressed() ? image : Ref<Image>();
+}
+
+// A texture's average colour (linear), weighted by its alpha (the holes of a cut-out leaf are not its colour), and its
+// average alpha.
 Color texture_average(const Ref<Texture2D> &p_texture) {
 	HashMap<ObjectID, Color> &known = texture_averages;
 	if (const Color *c = known.getptr(p_texture->get_instance_id())) {
 		return *c;
 	}
 	Color average(1, 1, 1);
-	Ref<Image> image = p_texture->get_image();
-	if (image.is_valid() && !image->is_empty()) {
-		image = image->duplicate();
-		if (image->is_compressed()) {
-			image->decompress();
+	Ref<Image> image = texture_mip(p_texture, 64);
+	if (image.is_null()) {
+		image = p_texture->get_image();
+		if (image.is_valid() && !image->is_empty()) {
+			image = image->duplicate();
+			if (image->is_compressed()) {
+				image->decompress();
+			}
 		}
+	}
+	if (image.is_valid() && !image->is_empty()) {
 		const int w = image->get_width();
 		const int h = image->get_height();
 		Color sum(0, 0, 0, 0);
-		int n = 0;
+		Color weighted(0, 0, 0, 0);
 		for (int y = 0; y < 32; y++) {
 			for (int x = 0; x < 32; x++) {
-				sum += image->get_pixel((x * 2 + 1) * w / 64, (y * 2 + 1) * h / 64).srgb_to_linear();
-				n++;
+				const Color c = image->get_pixel((x * 2 + 1) * w / 64, (y * 2 + 1) * h / 64).srgb_to_linear();
+				sum += c;
+				weighted += Color(c.r, c.g, c.b, 1.0f) * c.a;
 			}
 		}
-		average = sum / float(n);
+		average = sum / 1024.0f;
+		if (weighted.a > 0.0f) {
+			average = Color(weighted.r / weighted.a, weighted.g / weighted.a, weighted.b / weighted.a, average.a);
+		}
 	}
 	known.insert(p_texture->get_instance_id(), average);
 	return average;
@@ -179,15 +255,38 @@ const StringName &meta_traced() {
 	return name;
 }
 
-// Whether a mesh asked to be traced as its triangles: a skinned one with "pxtgi_traced" in its metadata, true (about
-// 3000 triangles) or the number of triangles to trace it with.
-bool wants_traced(const MeshInstance3D *p_mesh) {
-	return p_mesh->has_meta(meta_traced()) && bool(p_mesh->get_meta(meta_traced())) && p_mesh->get_mesh().is_valid() && p_mesh->get_skin_reference().is_valid();
+// The node whose "pxtgi_traced" a skinned mesh takes: its own, else its nearest ancestor's (a character's body or model
+// root). None when no node asks, or the nearest says false.
+Node *traced_root(const MeshInstance3D *p_mesh) {
+	if (p_mesh->get_mesh().is_null() || p_mesh->get_skin_reference().is_null()) {
+		return nullptr;
+	}
+	for (Node *node = const_cast<MeshInstance3D *>(p_mesh); node != nullptr; node = node->get_parent()) {
+		if (node->has_meta(meta_traced())) {
+			return bool(node->get_meta(meta_traced())) ? node : nullptr;
+		}
+	}
+	return nullptr;
 }
 
-int traced_budget(const MeshInstance3D *p_mesh) {
-	const Variant value = p_mesh->get_meta(meta_traced(), true);
-	return value.get_type() == Variant::INT && int(value) > 1 ? int(value) : 3000;
+bool wants_traced(const MeshInstance3D *p_mesh) {
+	return traced_root(p_mesh) != nullptr;
+}
+
+// A traced root's triangles up close: its "pxtgi_traced" if a number, else p_default.
+int traced_budget(const Node *p_root, int p_default) {
+	const Variant value = p_root->get_meta(meta_traced(), true);
+	return value.get_type() == Variant::INT && int(value) > 1 ? int(value) : p_default;
+}
+
+// The body a traced mesh is in (the nearest above it): its own shapes give way to the mesh.
+const CollisionObject3D *traced_body(const MeshInstance3D *p_mesh) {
+	for (const Node *node = p_mesh->get_parent(); node != nullptr; node = node->get_parent()) {
+		if (const CollisionObject3D *body = Object::cast_to<CollisionObject3D>(node)) {
+			return Object::cast_to<Area3D>(body) || Object::cast_to<PhysicalBone3D>(body) ? nullptr : body;
+		}
+	}
+	return nullptr;
 }
 
 const StringName &meta_albedo() {
@@ -376,6 +475,11 @@ void mesh_look(MeshInstance3D *p_mesh, Color &r_albedo, Color &r_emission) {
 			albedo = Color(material->get_meta(meta_albedo())).srgb_to_linear();
 		} else if (base.is_valid()) {
 			albedo = base->get_albedo().srgb_to_linear();
+			const Ref<Texture2D> texture = base->get_texture(BaseMaterial3D::TEXTURE_ALBEDO);
+			if (texture.is_valid()) {
+				const Color average = texture_average(texture);
+				albedo = Color(albedo.r * average.r, albedo.g * average.g, albedo.b * average.b, albedo.a);
+			}
 		} else {
 			known = false;
 		}
@@ -406,22 +510,47 @@ void mesh_look(MeshInstance3D *p_mesh, Color &r_albedo, Color &r_emission) {
 	}
 }
 
-// The first MeshInstance3D among p_node's children.
+// Whether a mesh is drawn: a hidden marker gives no body its look.
+bool is_shown_mesh(const MeshInstance3D *p_mesh) {
+	return p_mesh->is_visible_in_tree() && p_mesh->get_mesh().is_valid();
+}
+
+// The first shown mesh (is_shown_mesh) among p_node's children.
 MeshInstance3D *first_mesh_child(const Node *p_node) {
 	for (int i = 0; i < p_node->get_child_count(); i++) {
-		if (MeshInstance3D *mesh = Object::cast_to<MeshInstance3D>(p_node->get_child(i))) {
+		MeshInstance3D *mesh = Object::cast_to<MeshInstance3D>(p_node->get_child(i));
+		if (mesh != nullptr && is_shown_mesh(mesh)) {
 			return mesh;
 		}
 	}
 	return nullptr;
 }
 
-// The mesh a body belongs to: the first mesh under it, else the mesh it sits under (a model with its collision body as
-// a child), else the first mesh beside it (in a group of up to 8), else none.
+// The nearest shown mesh under a body, not in another body: its own child, else one deeper in its model.
+MeshInstance3D *first_mesh_under(Node *p_body) {
+	LocalVector<Node *> queue;
+	queue.push_back(p_body);
+	for (uint32_t i = 0; i < queue.size() && i < 256; i++) {
+		if (MeshInstance3D *mesh = first_mesh_child(queue[i])) {
+			return mesh;
+		}
+		for (int j = 0; j < queue[i]->get_child_count(); j++) {
+			Node *child = queue[i]->get_child(j);
+			if (!Object::cast_to<CollisionObject3D>(child)) {
+				queue.push_back(child);
+			}
+		}
+	}
+	return nullptr;
+}
+
+// The mesh a body belongs to: the first shown mesh under it, else the mesh it sits under (a model with its collision body
+// as a child), else the first one beside it (in a group of up to 8), else none.
 MeshInstance3D *body_mesh(Node *p_body) {
-	MeshInstance3D *mesh = first_mesh_child(p_body);
+	MeshInstance3D *mesh = first_mesh_under(p_body);
 	if (mesh == nullptr) {
 		mesh = Object::cast_to<MeshInstance3D>(p_body->get_parent());
+		mesh = mesh != nullptr && is_shown_mesh(mesh) ? mesh : nullptr;
 	}
 	// A mesh beside it only in a small group (a model node holding its mesh and its body), not among the thousands of
 	// bodies a spawner keeps under one node.
@@ -1063,178 +1192,241 @@ const PXTGI3D::GeometryBlock *PXTGI3D::_geometry_for(const CollisionShape3D *p_n
 	return stored->type ? stored : nullptr;
 }
 
-// A traced skinned mesh, read once: per surface the coarsest of its LODs that keeps its share of the triangle budget
-// (a mirror's view of a character needs its shape, not its detail), the vertices those use with their bone influences,
-// each triangle's color, and a tree over them at rest.
-bool PXTGI3D::_build_traced(MeshInstance3D *p_mesh, TracedMesh &r_traced) {
+// The build a traced mesh takes (made if new): by its mesh resource and its surfaces' materials (a character tinted by
+// an override has its own colors). 0 when it can't be traced.
+uint64_t PXTGI3D::_traced_build(MeshInstance3D *p_mesh) {
+	const Ref<Mesh> mesh = p_mesh->get_mesh();
+	uint64_t key = hash_murmur3_one_64(mesh->get_instance_id());
+	for (int i = 0; i < mesh->get_surface_count(); i++) {
+		const Ref<Material> material = surface_material(p_mesh, i);
+		key = hash_murmur3_one_64(material.is_valid() ? uint64_t(material->get_instance_id()) : 0, key);
+	}
+	key = MAX(key, uint64_t(1));
+	if (traced_builds.has(key)) {
+		return traced_builds[key].levels.is_empty() ? 0 : key;
+	}
+	TracedBuild build;
+	_build_traced(p_mesh, build);
+	traced_builds.insert(key, build); // empty if it can't be traced: not read again
+	return build.levels.is_empty() ? 0 : key;
+}
+
+// A traced skinned mesh read once into its levels (TracedBuild): for each, the vertices its triangles use with their
+// bone influences, each triangle's color, and a tree over them at rest.
+bool PXTGI3D::_build_traced(MeshInstance3D *p_mesh, TracedBuild &r_build) {
 	const Ref<Mesh> mesh = p_mesh->get_mesh();
 	const Ref<SkinReference> skin_ref = p_mesh->get_skin_reference();
 	if (mesh.is_null() || skin_ref.is_null() || skin_ref->get_skin().is_null()) {
 		return false;
 	}
-	r_traced.mesh = p_mesh->get_instance_id();
-	r_traced.mesh_resource = mesh->get_instance_id();
-	r_traced.budget = traced_budget(p_mesh);
 	struct SurfaceRead {
-		Array arrays;
-		PackedInt32Array indices;
-		int surface = 0;
+		PackedVector3Array vertices;
+		PackedInt32Array bones;
+		PackedFloat32Array weights;
+		PackedVector2Array uvs;
+		LocalVector<PackedInt32Array> lods; // [0] every triangle, then finer to coarser
+		Color tint;
+		bool has_color = false;
+		Ref<Image> image;
+		Vector2 uv_scale = Vector2(1, 1);
+		Vector2 uv_offset;
 	};
 	LocalVector<SurfaceRead> surfaces;
-	int total = 0;
+	HashMap<ObjectID, Ref<Image>> images;
+	int levels = 0;
 	for (int s = 0; s < mesh->get_surface_count(); s++) {
 		if (mesh->surface_get_primitive_type(s) != Mesh::PRIMITIVE_TRIANGLES) {
 			continue;
 		}
+		const Array arrays = mesh->surface_get_arrays(s);
 		SurfaceRead read;
-		read.arrays = mesh->surface_get_arrays(s);
-		const PackedVector3Array vertices = read.arrays[Mesh::ARRAY_VERTEX];
-		const PackedInt32Array bones = read.arrays[Mesh::ARRAY_BONES];
-		if (vertices.is_empty() || bones.size() < vertices.size()) {
+		read.vertices = arrays[Mesh::ARRAY_VERTEX];
+		read.bones = arrays[Mesh::ARRAY_BONES];
+		read.weights = arrays[Mesh::ARRAY_WEIGHTS];
+		read.uvs = arrays[Mesh::ARRAY_TEX_UV];
+		if (read.vertices.is_empty() || read.bones.size() < read.vertices.size()) {
 			continue;
 		}
-		read.indices = read.arrays[Mesh::ARRAY_INDEX];
-		if (read.indices.is_empty()) {
-			for (int k = 0; k < vertices.size(); k++) {
-				read.indices.push_back(k);
+		PackedInt32Array indices = arrays[Mesh::ARRAY_INDEX];
+		if (indices.is_empty()) {
+			for (int k = 0; k < read.vertices.size(); k++) {
+				indices.push_back(k);
 			}
 		}
-		read.surface = s;
-		total += read.indices.size() / 3;
-		surfaces.push_back(read);
-	}
-	if (total == 0) {
-		return false;
-	}
-	HashMap<ObjectID, Ref<Image>> images;
-	Vector<Vector3> corner_positions;
-	LocalVector<int> corner_vertices;
-	LocalVector<Color> colors; // per triangle, alpha 0: none
-	for (const SurfaceRead &read : surfaces) {
-		const int surface = read.surface;
-		const PackedVector3Array vertices = read.arrays[Mesh::ARRAY_VERTEX];
-		const PackedInt32Array bones = read.arrays[Mesh::ARRAY_BONES];
-		const PackedFloat32Array weights = read.arrays[Mesh::ARRAY_WEIGHTS];
-		const PackedVector2Array uvs = read.arrays[Mesh::ARRAY_TEX_UV];
-		const int influences = bones.size() / vertices.size();
-		r_traced.influences = influences;
-		// The coarsest LOD keeping this surface's share of the budget.
-		PackedInt32Array indices = read.indices;
-		const int wanted = MAX(64, int(int64_t(r_traced.budget) * (read.indices.size() / 3) / total));
-		const Dictionary lods = mesh->surface_get_lods(surface);
+		read.lods.push_back(indices);
+		const Dictionary lods = mesh->surface_get_lods(s);
+		LocalVector<PackedInt32Array> sorted;
 		for (const Variant &key : lods.keys()) {
 			const PackedInt32Array lod = lods[key];
-			if (lod.size() / 3 >= wanted && lod.size() < indices.size()) {
-				indices = lod;
+			if (lod.size() >= 3 && lod.size() < indices.size()) {
+				sorted.push_back(lod);
 			}
+		}
+		struct LargerFirst {
+			bool operator()(const PackedInt32Array &p_a, const PackedInt32Array &p_b) const { return p_a.size() > p_b.size(); }
+		};
+		sorted.sort_custom<LargerFirst>();
+		for (const PackedInt32Array &lod : sorted) {
+			read.lods.push_back(lod);
 		}
 		// The surface's color: a "pxtgi_albedo" tag, else a BaseMaterial3D's albedo, by its texture at each triangle.
-		const Ref<Material> material = surface_material(p_mesh, surface);
+		const Ref<Material> material = surface_material(p_mesh, s);
 		const Ref<BaseMaterial3D> base = material;
-		bool has_color = false;
-		Color tint;
-		Ref<Image> image;
-		Vector2 uv_scale(1, 1);
-		Vector2 uv_offset;
 		if (material.is_valid() && material->has_meta(meta_albedo())) {
-			tint = Color(material->get_meta(meta_albedo())).srgb_to_linear();
-			has_color = true;
+			read.tint = Color(material->get_meta(meta_albedo())).srgb_to_linear();
+			read.has_color = true;
 		} else if (base.is_valid()) {
-			tint = base->get_albedo().srgb_to_linear();
-			has_color = true;
+			read.tint = base->get_albedo().srgb_to_linear();
+			read.has_color = true;
 			const Ref<Texture2D> texture = base->get_texture(BaseMaterial3D::TEXTURE_ALBEDO);
-			if (texture.is_valid() && uvs.size() == vertices.size()) {
+			if (texture.is_valid() && read.uvs.size() == read.vertices.size()) {
 				if (const Ref<Image> *known = images.getptr(texture->get_instance_id())) {
-					image = *known;
+					read.image = *known;
 				} else {
-					image = texture->get_image();
-					if (image.is_valid() && !image->is_empty()) {
-						image = image->duplicate();
-						if (image->is_compressed()) {
-							image->decompress();
+					// A triangle's color, at its middle: a 512 mip is plenty.
+					read.image = texture_mip(texture, 512);
+					if (read.image.is_null()) {
+						read.image = texture->get_image();
+						if (read.image.is_valid() && !read.image->is_empty()) {
+							read.image = read.image->duplicate();
+							if (read.image->is_compressed()) {
+								read.image->decompress();
+							}
 						}
 					}
-					images.insert(texture->get_instance_id(), image);
+					images.insert(texture->get_instance_id(), read.image);
 				}
-				uv_scale = Vector2(base->get_uv1_scale().x, base->get_uv1_scale().y);
-				uv_offset = Vector2(base->get_uv1_offset().x, base->get_uv1_offset().y);
+				read.uv_scale = Vector2(base->get_uv1_scale().x, base->get_uv1_scale().y);
+				read.uv_offset = Vector2(base->get_uv1_offset().x, base->get_uv1_offset().y);
 			}
 		}
-		HashMap<int, int> remap; // surface vertex -> traced vertex
-		for (int t = 0; t + 2 < indices.size(); t += 3) {
-			for (int c = 0; c < 3; c++) {
-				const int v = indices[t + c];
-				ERR_FAIL_INDEX_V(v, vertices.size(), false);
-				const int *known = remap.getptr(v);
-				int at;
-				if (known) {
-					at = *known;
-				} else {
-					at = r_traced.rest.size();
-					remap.insert(v, at);
-					r_traced.rest.push_back(vertices[v]);
-					for (int k = 0; k < influences; k++) {
-						r_traced.bones.push_back(bones[v * influences + k]);
-						r_traced.weights.push_back(v * influences + k < weights.size() ? weights[v * influences + k] : 0.0f);
-					}
-				}
-				corner_vertices.push_back(at);
-				corner_positions.push_back(vertices[v]);
-			}
-			Color color = tint;
-			if (image.is_valid() && !image->is_empty()) {
-				const Vector2 uv = ((uvs[indices[t]] + uvs[indices[t + 1]] + uvs[indices[t + 2]]) / 3.0f) * uv_scale + uv_offset;
-				const int w = image->get_width();
-				const int h = image->get_height();
-				const int x = CLAMP(int(Math::fposmod(uv.x, 1.0f) * w), 0, w - 1);
-				const int y = CLAMP(int(Math::fposmod(uv.y, 1.0f) * h), 0, h - 1);
-				color = color * image->get_pixel(x, y).srgb_to_linear();
-			}
-			color.a = has_color ? 1.0f : 0.0f;
-			colors.push_back(color);
-		}
+		surfaces.push_back(read);
 	}
-	if (colors.is_empty()) {
+	if (surfaces.is_empty()) {
 		return false;
 	}
-	LocalVector<TriangleItem> items;
-	items.resize(colors.size());
-	for (uint32_t i = 0; i < items.size(); i++) {
-		AABB b(corner_positions[i * 3], Vector3());
-		b.expand_to(corner_positions[i * 3 + 1]);
-		b.expand_to(corner_positions[i * 3 + 2]);
-		items[i] = { b, b.get_center(), int(i), b.position, b.position + b.size };
+	for (const SurfaceRead &read : surfaces) {
+		levels = MAX(levels, int(read.lods.size()));
 	}
-	build_triangle_tree(items, 0, items.size(), corner_positions, r_traced.nodes, r_traced.triangles);
-	// The leaves take the triangles in the items' final order: their corners and colors follow it.
-	r_traced.corners.resize(items.size() * 3);
-	float *tris = r_traced.triangles.ptrw();
-	for (uint32_t k = 0; k < items.size(); k++) {
-		const int t = items[k].index;
-		for (int c = 0; c < 3; c++) {
-			r_traced.corners[k * 3 + c] = corner_vertices[t * 3 + c];
+	for (int level = 0; level < levels; level++) {
+		TracedLevel traced;
+		Vector<Vector3> corner_positions;
+		LocalVector<int> corner_vertices;
+		LocalVector<Color> colors; // per triangle, alpha 0: none
+		for (const SurfaceRead &read : surfaces) {
+			const PackedInt32Array &indices = read.lods[MIN(level, int(read.lods.size()) - 1)];
+			const int influences = read.bones.size() / read.vertices.size();
+			traced.influences = influences;
+			HashMap<int, int> remap; // surface vertex -> traced vertex
+			for (int t = 0; t + 2 < indices.size(); t += 3) {
+				for (int c = 0; c < 3; c++) {
+					const int v = indices[t + c];
+					ERR_FAIL_INDEX_V(v, read.vertices.size(), false);
+					const int *known = remap.getptr(v);
+					int at;
+					if (known) {
+						at = *known;
+					} else {
+						at = traced.rest.size();
+						remap.insert(v, at);
+						traced.rest.push_back(read.vertices[v]);
+						for (int k = 0; k < influences; k++) {
+							traced.bones.push_back(read.bones[v * influences + k]);
+							traced.weights.push_back(v * influences + k < read.weights.size() ? read.weights[v * influences + k] : 0.0f);
+						}
+					}
+					corner_vertices.push_back(at);
+					corner_positions.push_back(read.vertices[v]);
+				}
+				Color color = read.tint;
+				if (read.image.is_valid() && !read.image->is_empty()) {
+					const Vector2 uv = ((read.uvs[indices[t]] + read.uvs[indices[t + 1]] + read.uvs[indices[t + 2]]) / 3.0f) * read.uv_scale + read.uv_offset;
+					const int w = read.image->get_width();
+					const int h = read.image->get_height();
+					const int x = CLAMP(int(Math::fposmod(uv.x, 1.0f) * w), 0, w - 1);
+					const int y = CLAMP(int(Math::fposmod(uv.y, 1.0f) * h), 0, h - 1);
+					color = color * read.image->get_pixel(x, y).srgb_to_linear();
+				}
+				color.a = read.has_color ? 1.0f : 0.0f;
+				colors.push_back(color);
+			}
 		}
-		const Color &color = colors[t];
-		const bool has = color.a > 0.5f;
-		tris[k * 12 + 3] = has ? color.r + 1.0f : 0.0f;
-		tris[k * 12 + 7] = has ? color.g + 1.0f : 0.0f;
-		tris[k * 12 + 11] = has ? color.b + 1.0f : 0.0f;
+		if (colors.is_empty()) {
+			return false;
+		}
+		LocalVector<TriangleItem> items;
+		items.resize(colors.size());
+		for (uint32_t i = 0; i < items.size(); i++) {
+			AABB b(corner_positions[i * 3], Vector3());
+			b.expand_to(corner_positions[i * 3 + 1]);
+			b.expand_to(corner_positions[i * 3 + 2]);
+			items[i] = { b, b.get_center(), int(i), b.position, b.position + b.size };
+		}
+		build_triangle_tree(items, 0, items.size(), corner_positions, traced.nodes, traced.triangles);
+		// The leaves take the triangles in the items' final order: their corners and colors follow it.
+		traced.corners.resize(items.size() * 3);
+		float *tris = traced.triangles.ptrw();
+		for (uint32_t k = 0; k < items.size(); k++) {
+			const int t = items[k].index;
+			for (int c = 0; c < 3; c++) {
+				traced.corners[k * 3 + c] = corner_vertices[t * 3 + c];
+			}
+			const Color &color = colors[t];
+			const bool has = color.a > 0.5f;
+			tris[k * 12 + 3] = has ? color.r + 1.0f : 0.0f;
+			tris[k * 12 + 7] = has ? color.g + 1.0f : 0.0f;
+			tris[k * 12 + 11] = has ? color.b + 1.0f : 0.0f;
+		}
+		r_build.levels.push_back(traced);
 	}
 	return true;
 }
 
+// The level a traced mesh is drawn at for a camera at p_eye: the coarsest whose share of its root's triangles is at
+// least what the root's budget allows there (all of it up to traced_mesh_full_distance, then falling with the square
+// of the distance, as its size on screen does). Kept within 10% of the distance it was picked at, so it doesn't
+// flicker across a step. Every triangle for the path-traced reference.
+int PXTGI3D::_traced_level(const TracedMesh &p_traced, const Vector3 &p_eye) const {
+	const TracedBuild *build = traced_builds.getptr(p_traced.build);
+	if (path_traced_reference || build == nullptr) {
+		return 0;
+	}
+	const Node *root = ObjectDB::get_instance<Node>(p_traced.root);
+	const Node3D *root_3d = Object::cast_to<Node3D>(root);
+	const float distance = root_3d ? root_3d->get_global_position().distance_to(p_eye) : p_traced.bounds.get_center().distance_to(p_eye);
+	const int budget = root ? traced_budget(root, traced_mesh_triangles) : traced_mesh_triangles;
+	const LocalVector<TracedLevel> &levels = build->levels;
+	auto pick = [&](float p_distance) {
+		const float near = traced_mesh_full_distance;
+		const float wanted = float(budget) * p_traced.share * MIN(1.0f, near * near / MAX(p_distance * p_distance, 1e-4f));
+		int level = 0;
+		while (level + 1 < int(levels.size()) && float(levels[level + 1].corners.size() / 3) >= wanted) {
+			level++;
+		}
+		return level;
+	};
+	const int finest = pick(distance / 1.1f);
+	const int coarsest = pick(distance * 1.1f);
+	return p_traced.level < finest || p_traced.level > coarsest ? pick(distance) : p_traced.level;
+}
+
 // A traced mesh in this frame's pose: its triangles skinned into world space (as Godot skins it: each vertex by its
-// bones' global poses times their bind poses, then the mesh's transform), its tree refit around them. False when it
-// isn't drawn (gone, hidden, no skeleton).
-bool PXTGI3D::_skin_traced(TracedMesh &r_traced, float *r_nodes, float *r_triangles) {
+// bones' global poses times their bind poses, then the mesh's transform), its tree refit around them. Not when it isn't
+// drawn (gone, hidden, no skeleton), nor when its pose is the one it was last skinned in.
+PXTGI3D::SkinResult PXTGI3D::_skin_traced(TracedMesh &r_traced, float *r_nodes, float *r_triangles) {
 	MeshInstance3D *mesh = ObjectDB::get_instance<MeshInstance3D>(r_traced.mesh);
+	const TracedBuild *build = traced_builds.getptr(r_traced.build);
+	if (build == nullptr) {
+		return SKIN_NOT_DRAWN;
+	}
+	const TracedLevel &level = build->levels[r_traced.level];
 	if (mesh == nullptr || !mesh->is_inside_tree() || !mesh->is_visible_in_tree() || mesh->get_skin_reference().is_null()) {
-		return false;
+		return SKIN_NOT_DRAWN;
 	}
 	Skeleton3D *skeleton = Object::cast_to<Skeleton3D>(mesh->get_node_or_null(mesh->get_skeleton_path()));
 	const Ref<Skin> skin = mesh->get_skin_reference()->get_skin();
 	if (skeleton == nullptr || skin.is_null()) {
-		return false;
+		return SKIN_NOT_DRAWN;
 	}
 	const Transform3D to_world = mesh->get_global_transform();
 	LocalVector<Transform3D> binds;
@@ -1246,26 +1438,32 @@ bool PXTGI3D::_skin_traced(TracedMesh &r_traced, float *r_nodes, float *r_triang
 		}
 		binds[i] = to_world * (bone >= 0 && bone < skeleton->get_bone_count() ? skeleton->get_bone_global_pose(bone) * skin->get_bind_pose(i) : Transform3D());
 	}
+	// The same pose as last frame (a character standing still): nothing to skin, and the GI's history stands.
+	const uint32_t pose = MAX(hash_murmur3_buffer(binds.ptr(), binds.size() * sizeof(Transform3D)), uint32_t(1));
+	if (pose == r_traced.pose) {
+		return SKIN_SAME;
+	}
+	r_traced.pose = pose;
 	LocalVector<Vector3> posed;
-	posed.resize(r_traced.rest.size());
-	const int influences = r_traced.influences;
-	for (uint32_t v = 0; v < r_traced.rest.size(); v++) {
+	posed.resize(level.rest.size());
+	const int influences = level.influences;
+	for (uint32_t v = 0; v < level.rest.size(); v++) {
 		Vector3 p;
 		float total = 0.0f;
 		for (int k = 0; k < influences; k++) {
-			const float w = r_traced.weights[v * influences + k];
-			const int b = r_traced.bones[v * influences + k];
+			const float w = level.weights[v * influences + k];
+			const int b = level.bones[v * influences + k];
 			if (w > 0.0f && b >= 0 && b < int(binds.size())) {
-				p += binds[b].xform(r_traced.rest[v]) * w;
+				p += binds[b].xform(level.rest[v]) * w;
 				total += w;
 			}
 		}
-		posed[v] = total > 0.0f ? p / total : to_world.xform(r_traced.rest[v]);
+		posed[v] = total > 0.0f ? p / total : to_world.xform(level.rest[v]);
 	}
-	const int triangle_count = r_traced.corners.size() / 3;
+	const int triangle_count = level.corners.size() / 3;
 	for (int k = 0; k < triangle_count; k++) {
 		for (int c = 0; c < 3; c++) {
-			const Vector3 &p = posed[r_traced.corners[k * 3 + c]];
+			const Vector3 &p = posed[level.corners[k * 3 + c]];
 			float *out = r_triangles + k * 12 + c * 4;
 			out[0] = p.x;
 			out[1] = p.y;
@@ -1273,7 +1471,7 @@ bool PXTGI3D::_skin_traced(TracedMesh &r_traced, float *r_nodes, float *r_triang
 		}
 	}
 	// Refit: a leaf's box from its triangles, an inner node's from its children (they come after it).
-	const int node_count = r_traced.nodes.size() / 8;
+	const int node_count = level.nodes.size() / 8;
 	for (int node = node_count - 1; node >= 0; node--) {
 		float *o = r_nodes + node * 8;
 		int a;
@@ -1304,7 +1502,7 @@ bool PXTGI3D::_skin_traced(TracedMesh &r_traced, float *r_nodes, float *r_triang
 		o[6] = hi.z;
 	}
 	r_traced.bounds = AABB(Vector3(r_nodes[0], r_nodes[1], r_nodes[2]), Vector3(r_nodes[4] - r_nodes[0], r_nodes[5] - r_nodes[1], r_nodes[6] - r_nodes[2]));
-	return true;
+	return SKIN_MOVED;
 }
 
 // What the GI looks at: the scene (in the editor, the scene being edited, not the editor's own nodes).
@@ -1320,6 +1518,7 @@ void PXTGI3D::_track_all(Node *p_root) {
 	looks.clear();
 	texture_averages.clear();
 	surface_areas.clear();
+	traced_builds.clear();
 	collect(p_root, tracked);
 	tracked_root = p_root->get_instance_id();
 	tracked_changed = true;
@@ -1553,20 +1752,50 @@ void PXTGI3D::_rescan() {
 	look_order.clear();
 	glow_order.clear();
 	entry_of.clear();
+	HashMap<ObjectID, int> old_levels; // a traced mesh keeps its level across a rescan
+	for (const TracedMesh &traced : traced_meshes) {
+		old_levels.insert(traced.mesh, traced.level);
+	}
 	traced_meshes.clear();
 	traced_nodes.clear();
 	glass_of.clear();
 	glass_wholes.clear();
-	// The skeletons of the meshes traced as their triangles: their physical bones' capsules are left out (the mesh
-	// stands for the character; the capsules would poke through it).
+	// The meshes traced as their triangles. Their skeletons' physical bones' capsules and their bodies' own shapes are
+	// left out: the mesh stands for the character, and the shapes would poke through it.
+	HashMap<ObjectID, TracedMesh> traced_found;
+	HashMap<ObjectID, int> root_triangles; // all the triangles of a root's traced meshes
 	HashSet<ObjectID> traced_skeletons;
+	HashSet<ObjectID> traced_bodies;
 	for (const ObjectID &id : tracked) {
 		MeshInstance3D *mesh = ObjectDB::get_instance<MeshInstance3D>(id);
-		if (mesh != nullptr && wants_traced(mesh)) {
-			if (Skeleton3D *skeleton = Object::cast_to<Skeleton3D>(mesh->get_node_or_null(mesh->get_skeleton_path()))) {
-				traced_skeletons.insert(skeleton->get_instance_id());
-			}
+		Node *root = mesh != nullptr ? traced_root(mesh) : nullptr;
+		if (root == nullptr) {
+			continue;
 		}
+		traced_nodes.insert(id);
+		const uint64_t build = _traced_build(mesh);
+		if (build == 0) {
+			continue;
+		}
+		TracedMesh traced;
+		traced.mesh = id;
+		traced.root = root->get_instance_id();
+		traced.build = build;
+		const LocalVector<TracedLevel> &levels = traced_builds[build].levels;
+		const int *old_level = old_levels.getptr(id);
+		traced.level = old_level ? MIN(*old_level, int(levels.size()) - 1) : int(levels.size()) - 1;
+		traced.share = float(levels[0].corners.size() / 3);
+		root_triangles[traced.root] += levels[0].corners.size() / 3;
+		traced_found.insert(id, traced);
+		if (Skeleton3D *skeleton = Object::cast_to<Skeleton3D>(mesh->get_node_or_null(mesh->get_skeleton_path()))) {
+			traced_skeletons.insert(skeleton->get_instance_id());
+		}
+		if (const CollisionObject3D *body = traced_body(mesh)) {
+			traced_bodies.insert(body->get_instance_id());
+		}
+	}
+	for (KeyValue<ObjectID, TracedMesh> &E : traced_found) {
+		E.value.share /= float(MAX(root_triangles[E.value.root], 1));
 	}
 	for (const ObjectID &id : tracked) {
 		Node *n = ObjectDB::get_instance<Node>(id);
@@ -1603,19 +1832,10 @@ void PXTGI3D::_rescan() {
 		entry.emission = look->second;
 		entry.may_glow = glows;
 		if (MeshInstance3D *mesh = Object::cast_to<MeshInstance3D>(n)) {
-			if (wants_traced(mesh)) {
+			if (const TracedMesh *traced = traced_found.getptr(id)) {
 				// A skinned mesh traced as its triangles (its glow, if any, isn't: it lights nothing).
-				TracedMesh *built = traced_built.getptr(id);
-				if (built == nullptr || built->mesh_resource != mesh->get_mesh()->get_instance_id() || built->budget != traced_budget(mesh)) {
-					TracedMesh fresh;
-					if (!_build_traced(mesh, fresh)) {
-						continue;
-					}
-					built = &traced_built.insert(id, fresh)->value;
-				}
-				traced_nodes.insert(id);
 				entry.traced = traced_meshes.size();
-				traced_meshes.push_back(*built);
+				traced_meshes.push_back(*traced);
 				entry.geometry_type = 5;
 				entry.emission = Color(0, 0, 0);
 				entry_of.insert(id, shapes.size());
@@ -1630,6 +1850,9 @@ void PXTGI3D::_rescan() {
 			entry.mesh_proxy = true;
 		} else {
 			CollisionShape3D *cs = Object::cast_to<CollisionShape3D>(n);
+			if (traced_bodies.has(cs->get_parent()->get_instance_id())) {
+				continue;
+			}
 			if (const PhysicalBone3D *bone = Object::cast_to<PhysicalBone3D>(cs->get_parent())) {
 				const Skeleton3D *skeleton = bone->get_skeleton();
 				if (skeleton != nullptr && traced_skeletons.has(skeleton->get_instance_id())) {
@@ -1762,19 +1985,25 @@ void PXTGI3D::_rescan() {
 			entry.geometry_b = at.y;
 		}
 	}
-	// The traced meshes' trees and triangles, after the static geometry (rewritten in place every frame).
+	_lay_out_traced();
+}
+
+// The traced meshes' trees and triangles at their levels, after the static geometry (skinned in place every frame).
+void PXTGI3D::_lay_out_traced() {
 	dynamic_geometry.clear();
 	for (ShapeEntry &entry : shapes) {
 		if (entry.traced < 0) {
 			continue;
 		}
 		TracedMesh &traced = traced_meshes[entry.traced];
+		const TracedLevel &level = traced_builds[traced.build].levels[traced.level];
 		traced.at = dynamic_geometry.size();
+		traced.pose = 0; // at rest here until skinned
 		const int base = (geometry.size() + traced.at) / 4;
 		entry.geometry_a = base;
-		entry.geometry_b = base + traced.nodes.size() / 4;
-		dynamic_geometry.append_array(traced.nodes);
-		dynamic_geometry.append_array(traced.triangles);
+		entry.geometry_b = base + level.nodes.size() / 4;
+		dynamic_geometry.append_array(level.nodes);
+		dynamic_geometry.append_array(level.triangles);
 	}
 	dynamic_version = ++versions;
 }
@@ -1941,7 +2170,7 @@ static bool moved_bodies_reported() {
 // tree; otherwise only the shapes on bodies PhysX moved are rewritten, placed from the bodies' poses (and a slice of
 // every shape each frame from its node, to catch bodies moved outside the simulation and shapes edited, hidden or
 // disabled) and the tree is refit around them, rebuilt after a while of motion to stay tight.
-void PXTGI3D::_update_primitives(PhysXGIEffect::Snapshot &r_snapshot) {
+void PXTGI3D::_update_primitives(PhysXGIEffect::Snapshot &r_snapshot, const Vector3 &p_eye) {
 	constexpr int PF = PhysXGIEffect::PRIMITIVE_FLOATS;
 	bool rebuild = false;
 	// The shapes found again when tracked nodes came or went, at most every 10 frames (a stream of spawned debris
@@ -1954,6 +2183,19 @@ void PXTGI3D::_update_primitives(PhysXGIEffect::Snapshot &r_snapshot) {
 	if (rebuild) {
 		movers.clear(); // the shapes are numbered anew
 	}
+	// Each traced mesh at the level its distance calls for: laid out again when one changes.
+	bool relaid = false;
+	for (TracedMesh &traced : traced_meshes) {
+		const int level = _traced_level(traced, p_eye);
+		if (level != traced.level) {
+			traced.level = level;
+			relaid = true;
+		}
+	}
+	if (relaid) {
+		_lay_out_traced();
+		rebuild = true;
+	}
 	LocalVector<Pair<int, AABB>> moved; // the shapes that moved this frame, and their bounds before
 	// The traced meshes in this frame's pose, in place in their part of the geometry (its own upload); a mesh not drawn
 	// keeps its last pose, and its shape goes untraced.
@@ -1964,7 +2206,7 @@ void PXTGI3D::_update_primitives(PhysXGIEffect::Snapshot &r_snapshot) {
 		}
 		TracedMesh &traced = traced_meshes[entry.traced];
 		float *nodes = dynamic_geometry.ptrw() + traced.at;
-		if (_skin_traced(traced, nodes, nodes + traced.nodes.size())) {
+		if (_skin_traced(traced, nodes, nodes + traced_builds[traced.build].levels[traced.level].nodes.size()) == SKIN_MOVED) {
 			entry.local_bounds = traced.bounds;
 			skinned = true;
 		}
@@ -2199,11 +2441,14 @@ void PXTGI3D::_publish() {
 	s.cache_history = cache_history;
 	s.reflection_mode = reflection_mode;
 	s.reflection_cutoff = reflection_cutoff;
+	s.fog_scale = fog_resolution;
+	s.fog_steps = fog_steps;
+	s.fog_sun_map = fog_sun_map;
 
-	_update_primitives(s);
 	const Camera3D *camera = get_viewport() ? get_viewport()->get_camera_3d() : nullptr;
-	// Where the lights and emissives are chosen around (and lights faded from, as Godot fades them with distance): the
-	// camera drawing the scene; in the editor, the 3D view last looked through, not a camera in the edited scene.
+	// Where the lights and emissives are chosen around (and lights faded from, as Godot fades them with distance), and
+	// the traced meshes' detail from: the camera drawing the scene; in the editor, the 3D view last looked through, not
+	// a camera in the edited scene.
 	Vector3 eye = camera ? camera->get_global_position() : get_global_position();
 	Vector3 eye_forward = camera ? -camera->get_global_basis().get_column(2).normalized() : Vector3(0, 0, -1);
 #ifdef TOOLS_ENABLED
@@ -2215,6 +2460,7 @@ void PXTGI3D::_publish() {
 		}
 	}
 #endif
+	_update_primitives(s, eye);
 	{
 		// The emissives sampled directly (up to MAX_EMISSIVES), and how often each is picked: by the light each could give
 		// what the camera sees -- its glow times its largest face over the squared distance to the view (the first
@@ -2600,6 +2846,16 @@ PackedStringArray PXTGI3D::get_configuration_warnings() const {
 	return warnings;
 }
 
+// The nearest of 1, 2, 4 and 8 pixels a fog texel at or under p_value.
+void PXTGI3D::set_fog_resolution(int p_value) {
+	fog_resolution = p_value >= 8 ? 8 : (p_value >= 4 ? 4 : (p_value >= 2 ? 2 : 1));
+}
+
+// Off (0), or 256, 512 or 1024 texels a side: the nearest at or under p_value.
+void PXTGI3D::set_fog_sun_map(int p_value) {
+	fog_sun_map = p_value >= 1024 ? 1024 : (p_value >= 512 ? 512 : (p_value >= 256 ? 256 : 0));
+}
+
 void PXTGI3D::set_update_fraction(int p_value) {
 	// The fractions there are tiles for.
 	static const int fractions[] = { 1, 2, 3, 4, 6, 8, 9, 16 };
@@ -2640,12 +2896,23 @@ void PXTGI3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_reflection_mode"), &PXTGI3D::get_reflection_mode);
 	ClassDB::bind_method(D_METHOD("set_reflection_roughness_cutoff", "roughness"), &PXTGI3D::set_reflection_roughness_cutoff);
 	ClassDB::bind_method(D_METHOD("get_reflection_roughness_cutoff"), &PXTGI3D::get_reflection_roughness_cutoff);
+	ClassDB::bind_method(D_METHOD("set_fog_resolution", "pixels"), &PXTGI3D::set_fog_resolution);
+	ClassDB::bind_method(D_METHOD("get_fog_resolution"), &PXTGI3D::get_fog_resolution);
+	ClassDB::bind_method(D_METHOD("set_fog_steps", "steps"), &PXTGI3D::set_fog_steps);
+	ClassDB::bind_method(D_METHOD("get_fog_steps"), &PXTGI3D::get_fog_steps);
+	ClassDB::bind_method(D_METHOD("set_traced_mesh_triangles", "triangles"), &PXTGI3D::set_traced_mesh_triangles);
+	ClassDB::bind_method(D_METHOD("get_traced_mesh_triangles"), &PXTGI3D::get_traced_mesh_triangles);
+	ClassDB::bind_method(D_METHOD("set_traced_mesh_full_distance", "distance"), &PXTGI3D::set_traced_mesh_full_distance);
+	ClassDB::bind_method(D_METHOD("get_traced_mesh_full_distance"), &PXTGI3D::get_traced_mesh_full_distance);
+	ClassDB::bind_method(D_METHOD("set_fog_sun_map", "size"), &PXTGI3D::set_fog_sun_map);
+	ClassDB::bind_method(D_METHOD("get_fog_sun_map"), &PXTGI3D::get_fog_sun_map);
 	ClassDB::bind_method(D_METHOD("set_debug", "mode"), &PXTGI3D::set_debug);
 	ClassDB::bind_method(D_METHOD("get_debug"), &PXTGI3D::get_debug);
 	ClassDB::bind_method(D_METHOD("set_debug_view", "view"), &PXTGI3D::set_debug_view);
 	ClassDB::bind_method(D_METHOD("get_debug_view"), &PXTGI3D::get_debug_view);
 	ClassDB::bind_method(D_METHOD("reset_history", "cache"), &PXTGI3D::reset_history, DEFVAL(false));
 	ClassDB::bind_method(D_METHOD("get_debug_stats"), &PXTGI3D::get_debug_stats);
+	ADD_GROUP("GI", "");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "intensity", PROPERTY_HINT_RANGE, "0,4,0.01,or_greater"), "set_intensity", "get_intensity");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "max_distance", PROPERTY_HINT_RANGE, "0.1,20,0.1,or_greater"), "set_max_distance", "get_max_distance");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "world_ray_distance", PROPERTY_HINT_RANGE, "1,100,0.5,or_greater,suffix:m"), "set_world_ray_distance", "get_world_ray_distance");
@@ -2656,9 +2923,19 @@ void PXTGI3D::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "filter_width", PROPERTY_HINT_RANGE, "0,8,0.05"), "set_filter_width", "get_filter_width");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "multi_bounce"), "set_multi_bounce", "get_multi_bounce");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "cache_history", PROPERTY_HINT_RANGE, "1,256,1"), "set_cache_history", "get_cache_history");
+	ADD_GROUP("Shadows", "");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "traced_shadows"), "set_traced_shadows", "get_traced_shadows");
+	ADD_GROUP("Traced Meshes", "traced_mesh_");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "traced_mesh_triangles", PROPERTY_HINT_RANGE, "100,100000,100,or_greater"), "set_traced_mesh_triangles", "get_traced_mesh_triangles");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "traced_mesh_full_distance", PROPERTY_HINT_RANGE, "0.5,100,0.5,or_greater,suffix:m"), "set_traced_mesh_full_distance", "get_traced_mesh_full_distance");
+	ADD_GROUP("Reflections", "reflection_");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "reflection_mode", PROPERTY_HINT_ENUM, "Godot,Screen Space,Traced,Traced + Probes"), "set_reflection_mode", "get_reflection_mode");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "reflection_roughness_cutoff", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_reflection_roughness_cutoff", "get_reflection_roughness_cutoff");
+	ADD_GROUP("Fog", "fog_");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "fog_resolution", PROPERTY_HINT_ENUM, "Full:1,Half:2,Quarter:4,Eighth:8"), "set_fog_resolution", "get_fog_resolution");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "fog_steps", PROPERTY_HINT_RANGE, "2,16,1"), "set_fog_steps", "get_fog_steps");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "fog_sun_map", PROPERTY_HINT_ENUM, "Off:0,256:256,512:512,1024:1024"), "set_fog_sun_map", "get_fog_sun_map");
+	ADD_GROUP("Debug", "");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "path_traced_reference"), "set_path_traced_reference", "get_path_traced_reference");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "debug", PROPERTY_HINT_ENUM, "Off:0,Last Frame:1,Round Trip:2,World Position:5,GI Only:6,Shadow Mask:7"), "set_debug", "get_debug");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "debug_view", PROPERTY_HINT_ENUM, "Off:0,Cache:2,Stats:3"), "set_debug_view", "get_debug_view");

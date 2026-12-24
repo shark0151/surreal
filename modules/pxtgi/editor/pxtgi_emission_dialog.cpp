@@ -252,7 +252,7 @@ void PXTGIEmissionDialog::_measured(const Array &p_results) {
 		item->set_text(COLUMN_NOTES, String("; ").join(notes));
 		item->set_tooltip_text(COLUMN_NOTES, String("\n").join(notes));
 	}
-	status->set_text(vformat("Off screen, PXTGI can't read a ShaderMaterial's glow or colors, nor the colors of a material's albedo texture: it bounces light off them as gray (or the material's albedo color) and gets no light from their glow. "
+	status->set_text(vformat("Off screen, PXTGI can't read a ShaderMaterial's glow or colors: it bounces light off them as gray and gets no light from their glow. "
 							 "%d of the untagged materials glow, and %d have colors it can't read. The ticked ones get a pxtgi_emission tag of the glow shown (which you can edit: it should be what the material draws) and a pxtgi_albedo of the color shown. "
 							 "Tags are measured once: measure again after changing a material's textures or glow.",
 			glowing, albedos));
@@ -366,7 +366,7 @@ bool EditorInspectorPluginPXTGI::can_handle(Object *p_object) {
 void EditorInspectorPluginPXTGI::parse_begin(Object *p_object) {
 	Button *find = memnew(Button);
 	find->set_text("Measure Materials...");
-	find->set_tooltip_text("PXTGI can't read a ShaderMaterial's glow or colors, nor a texture's colors: measure the scene's untagged materials and tag them with a pxtgi_emission and pxtgi_albedo of what they draw.");
+	find->set_tooltip_text("PXTGI can't read a ShaderMaterial's glow or colors: measure the scene's untagged materials and tag them with a pxtgi_emission and pxtgi_albedo of what they draw.");
 	PXTGIEmissionDialog *target = dialog;
 	find->connect(SceneStringName(pressed), callable_mp(target, &PXTGIEmissionDialog::popup_for_scene));
 	add_custom_control(find);

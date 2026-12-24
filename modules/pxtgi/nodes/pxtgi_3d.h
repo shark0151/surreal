@@ -82,6 +82,11 @@ class PXTGI3D : public Node3D {
 	int cache_history = 32;
 	int reflection_mode = 2;
 	float reflection_cutoff = 0.5f;
+	int fog_resolution = 4;
+	int fog_steps = 8;
+	int fog_sun_map = 512;
+	int traced_mesh_triangles = 12000;
+	float traced_mesh_full_distance = 5.0f;
 	ObjectID attached_world;
 
 	// The collision shapes found in the scene (rescanned now and then), each with its body's albedo and emission;
@@ -112,31 +117,49 @@ class PXTGI3D : public Node3D {
 		Vector3 extents;
 		int traced = -1; // a skinned mesh traced as its triangles (its index in traced_meshes), not a collision shape
 	};
-	// A skinned mesh that asked to be traced (a "pxtgi_traced" true in its metadata: a character seen in a mirror): its
-	// coarsest LOD with enough triangles, skinned every frame on the CPU into world space, its tree built once at rest
-	// and refit to the pose. Each triangle carries its color (its surface's albedo, by its texture where the material has
-	// one), so a mirror shows the character's own shape and colors.
-	struct TracedMesh {
-		ObjectID mesh;
-		ObjectID mesh_resource;
+	// A skinned mesh traced as its triangles (a "pxtgi_traced" in its metadata or an ancestor's: a character), at a level
+	// of detail picked by its distance from the camera: skinned every frame on the CPU into world space, its tree built
+	// once at rest and refit to the pose. Each triangle carries its color (its surface's albedo, by its texture where the
+	// material has one), so a mirror shows the character's own shape and colors.
+	struct TracedLevel {
 		LocalVector<Vector3> rest; // the vertices the triangles use, in the mesh's space
 		LocalVector<int> bones; // influences per vertex, as many as weights: skin bind indices
 		LocalVector<float> weights;
 		int influences = 4;
 		LocalVector<int> corners; // three per triangle, in the tree's leaf order: indices into rest
-		Vector<float> nodes; // the tree (8 floats a node), refit every frame
+		Vector<float> nodes; // the tree at rest (8 floats a node)
 		Vector<float> triangles; // 12 floats a triangle: three corners, each w its color channel plus 1 (0: none)
+	};
+	// A mesh resource with its materials, read once and shared by its instances: [0] every triangle, then each of its
+	// LODs (every surface at its LOD k, or its coarsest).
+	struct TracedBuild {
+		LocalVector<TracedLevel> levels;
+	};
+	HashMap<uint64_t, TracedBuild> traced_builds; // kept across rescans (building one reads the mesh)
+	struct TracedMesh {
+		ObjectID mesh;
+		ObjectID root; // the node whose "pxtgi_traced" it takes: its distance picks the level
+		uint64_t build = 0; // in traced_builds
+		int level = 1;
+		float share = 1.0f; // its triangles' share of its root's (at full detail)
 		AABB bounds; // world space, this frame's
 		int at = 0; // where its tree starts in dynamic_geometry (floats)
-		int budget = 0; // the triangles it was built for
+		uint32_t pose = 0; // its bones' poses when last skinned (0: not skinned where it's laid out)
 	};
 	LocalVector<TracedMesh> traced_meshes;
-	HashMap<ObjectID, TracedMesh> traced_built; // by mesh instance: kept across rescans (building one reads the mesh)
+	uint64_t _traced_build(MeshInstance3D *p_mesh);
+	bool _build_traced(MeshInstance3D *p_mesh, TracedBuild &r_build);
+	enum SkinResult {
+		SKIN_NOT_DRAWN,
+		SKIN_SAME,
+		SKIN_MOVED,
+	};
+	SkinResult _skin_traced(TracedMesh &r_traced, float *r_nodes, float *r_triangles);
+	int _traced_level(const TracedMesh &p_traced, const Vector3 &p_eye) const;
+	void _lay_out_traced();
 	HashSet<ObjectID> traced_nodes; // the meshes traced since the last rescan: their flag changing means finding them again
 	Vector<float> dynamic_geometry; // the traced meshes' trees and triangles, after the static geometry
 	uint64_t dynamic_version = 0;
-	bool _build_traced(MeshInstance3D *p_mesh, TracedMesh &r_traced);
-	bool _skin_traced(TracedMesh &r_traced, float *r_nodes, float *r_triangles);
 	// Hull planes, or a mesh's tree and triangles, built once per shape resource.
 	struct GeometryBlock {
 		int type = 0;
@@ -245,7 +268,7 @@ class PXTGI3D : public Node3D {
 	bool _write_entry(int p_index, float *r_out, AABB &r_bounds) const;
 	bool _refresh_entry(int p_index, float *r_out, AABB &r_bounds);
 	bool _entry_frame(int p_index, Transform3D &r_to_world, AABB &r_local) const;
-	void _update_primitives(PhysXGIEffect::Snapshot &r_snapshot);
+	void _update_primitives(PhysXGIEffect::Snapshot &r_snapshot, const Vector3 &p_eye);
 
 	static void _set_traced_shadow(RID p_light, bool p_traced);
 	void _update_traced_shadows();
@@ -297,6 +320,16 @@ public:
 	int get_reflection_mode() const { return reflection_mode; }
 	void set_reflection_roughness_cutoff(float p_value) { reflection_cutoff = CLAMP(p_value, 0.0f, 1.0f); }
 	float get_reflection_roughness_cutoff() const { return reflection_cutoff; }
+	void set_fog_resolution(int p_value);
+	int get_fog_resolution() const { return fog_resolution; }
+	void set_fog_steps(int p_value) { fog_steps = CLAMP(p_value, 2, 16); }
+	int get_fog_steps() const { return fog_steps; }
+	void set_fog_sun_map(int p_value);
+	int get_fog_sun_map() const { return fog_sun_map; }
+	void set_traced_mesh_triangles(int p_value) { traced_mesh_triangles = MAX(p_value, 100); }
+	int get_traced_mesh_triangles() const { return traced_mesh_triangles; }
+	void set_traced_mesh_full_distance(float p_value) { traced_mesh_full_distance = MAX(p_value, 0.5f); }
+	float get_traced_mesh_full_distance() const { return traced_mesh_full_distance; }
 	void set_debug(int p_value) { debug = p_value; }
 	int get_debug() const { return debug; }
 	void set_debug_view(int p_value);

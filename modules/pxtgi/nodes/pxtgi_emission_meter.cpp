@@ -405,12 +405,8 @@ Dictionary PXTGIEmissionMeter::find_untagged_albedo(Node *p_root) {
 			if (material.is_null() || material->has_meta(meta_albedo)) {
 				continue;
 			}
-			// PXTGI reads a BaseMaterial3D's albedo color, but not its texture's colors; nothing of a ShaderMaterial's.
-			const Ref<BaseMaterial3D> base = material;
-			if (base.is_valid() && base->get_texture(BaseMaterial3D::TEXTURE_ALBEDO).is_null()) {
-				continue;
-			}
-			if (base.is_null() && Ref<ShaderMaterial>(material).is_null()) {
+			// PXTGI reads a BaseMaterial3D's albedo (its texture's average included), nothing of a ShaderMaterial's.
+			if (Ref<ShaderMaterial>(material).is_null()) {
 				continue;
 			}
 			Array users = found.get(material, Array());
