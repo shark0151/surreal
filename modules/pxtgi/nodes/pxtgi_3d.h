@@ -116,11 +116,16 @@ class PXTGI3D : public Node3D {
 		float type = 0.0f;
 		Vector3 extents;
 		int traced = -1; // a skinned mesh traced as its triangles (its index in traced_meshes), not a collision shape
+		// A mesh traced as its triangles where it stands: its levels (static_levels, 0: not one), the one traced now, and
+		// the node whose "pxtgi_traced" budget it takes (itself when none).
+		uint64_t mesh_levels = 0;
+		int level = 0;
+		ObjectID root;
 	};
-	// A skinned mesh traced as its triangles (a "pxtgi_traced" in its metadata or an ancestor's: a character), at a level
-	// of detail picked by its distance from the camera: skinned every frame on the CPU into world space, its tree built
-	// once at rest and refit to the pose. Each triangle carries its color (its surface's albedo, by its texture where the
-	// material has one), so a mirror shows the character's own shape and colors.
+	// A shown skinned mesh, traced as its triangles (unless a "pxtgi_traced" false says not to), at a level of detail
+	// picked by its character's distance from the camera: skinned on the CPU into world space when its pose changes, its
+	// tree built once at rest and refit to the pose. Each triangle carries its color (its surface's albedo, by its texture
+	// where the material has one), so a mirror shows the character's own shape and colors.
 	struct TracedLevel {
 		LocalVector<Vector3> rest; // the vertices the triangles use, in the mesh's space
 		LocalVector<int> bones; // influences per vertex, as many as weights: skin bind indices
@@ -138,7 +143,7 @@ class PXTGI3D : public Node3D {
 	HashMap<uint64_t, TracedBuild> traced_builds; // kept across rescans (building one reads the mesh)
 	struct TracedMesh {
 		ObjectID mesh;
-		ObjectID root; // the node whose "pxtgi_traced" it takes: its distance picks the level
+		ObjectID root; // its character (traced_root): its distance picks the level
 		uint64_t build = 0; // in traced_builds
 		int level = 1;
 		float share = 1.0f; // its triangles' share of its root's (at full detail)
@@ -158,6 +163,7 @@ class PXTGI3D : public Node3D {
 	int _traced_level(const TracedMesh &p_traced, const Vector3 &p_eye) const;
 	void _lay_out_traced();
 	HashSet<ObjectID> traced_nodes; // the meshes traced since the last rescan: their flag changing means finding them again
+	HashSet<ObjectID> static_nodes; // the meshes static_root took at the last rescan, likewise
 	Vector<float> dynamic_geometry; // the traced meshes' trees and triangles, after the static geometry
 	uint64_t dynamic_version = 0;
 	// Hull planes, or a mesh's tree and triangles, built once per shape resource.
@@ -170,6 +176,9 @@ class PXTGI3D : public Node3D {
 		bool cut = false; // mesh: its body's glass is left out
 	};
 	HashMap<uint64_t, GeometryBlock> geometry_blocks; // by its shape's instance id, or that and the glass left out
+	HashMap<uint64_t, LocalVector<int>> static_levels; // a mesh's triangles at each level, by _static_build's key (empty: none)
+	static uint64_t static_level_key(uint64_t p_base, int p_level) { return hash_murmur3_one_64(uint64_t(p_level), p_base); }
+	uint64_t _static_build(MeshInstance3D *p_mesh);
 	Vector<float> geometry;
 	uint64_t geometry_version = 0;
 	HashMap<uint64_t, Vector2i> geometry_placed; // where each block is in geometry: ShapeEntry's geometry_a, geometry_b
