@@ -520,6 +520,14 @@ void Fog::VolumetricFog::init(const Vector3i &fog_size, RID p_sky_shader) {
 		u.append_id(fog_map);
 		uniforms.push_back(u);
 	}
+	for (int i = 1; i <= 2; i++) {
+		// The sky's provided fog's screen texels (SkyRD::setup_sky), unused.
+		RD::Uniform u;
+		u.binding = i;
+		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+		u.append_id(RendererRD::TextureStorage::get_singleton()->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
+		uniforms.push_back(u);
+	}
 
 	sky_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, p_sky_shader, RendererRD::SkyRD::SKY_SET_FOG);
 }

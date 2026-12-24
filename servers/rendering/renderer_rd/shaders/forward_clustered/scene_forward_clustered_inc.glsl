@@ -348,7 +348,7 @@ struct ImplementationData {
 	bool volumetric_fog_enabled;
 	float volumetric_fog_inv_length;
 	float volumetric_fog_detail_spread;
-	uint volumetric_fog_pad;
+	uint volumetric_fog_screen; // the provided fog's screen texels' size in pixels (0: none, or not for these surfaces)
 
 	vec4 gi_volume_lo[3]; // RenderSceneBuffersRD::gi_volume's (hi's w: 0 for a level not in use)
 	vec4 gi_volume_hi[3];
@@ -511,6 +511,10 @@ layout(set = 1, binding = 42) uniform texture3D gi_volume_light[3];
 layout(set = 1, binding = 43) uniform texture3D gi_volume_direction[3];
 layout(set = 1, binding = 44) uniform texture3D gi_volume_shadow[3];
 layout(set = 1, binding = 45) uniform texture3D gi_volume_reach[3]; // per probe, how far it sees along each axis
+
+// The provided fog's screen texels and their surfaces' linear depths (RenderSceneBuffersRD::provided_fog).
+layout(set = 1, binding = 46) uniform texture2D volumetric_fog_screen_texture;
+layout(set = 1, binding = 47) uniform texture2D volumetric_fog_screen_depth;
 
 // How much of world point p's result level i gives (the finest level holding p, blended into the next over its last
 // two probes), and where p is in its textures.

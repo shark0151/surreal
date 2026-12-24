@@ -180,6 +180,8 @@ private:
 	void _update_render_base_uniform_set();
 	RID _setup_sdfgi_render_pass_uniform_set(RID p_albedo_texture, RID p_emission_texture, RID p_emission_aniso_texture, RID p_geom_facing_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index);
 	bool _gi_volume_in_use(const RenderDataRD *p_render_data);
+	bool _fog_provider(const RenderDataRD *p_render_data);
+	bool _provided_fog_in_use(const RenderDataRD *p_render_data);
 	RID _setup_render_pass_uniform_set(RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index, bool p_use_directional_shadow_atlas = false, bool p_use_front_layer = false);
 
 	struct BestFitNormal {
@@ -331,7 +333,7 @@ private:
 			uint32_t volumetric_fog_enabled;
 			float volumetric_fog_inv_length;
 			float volumetric_fog_detail_spread;
-			uint32_t volumetric_fog_pad;
+			uint32_t volumetric_fog_screen; // 1: the opaque surfaces take the provided fog's screen texels (RenderSceneBuffersRD::provided_fog)
 
 			float gi_volume_lo[RenderSceneBuffersRD::GI_VOLUME_LEVELS][4]; // RenderSceneBuffersRD::gi_volume's
 			float gi_volume_hi[RenderSceneBuffersRD::GI_VOLUME_LEVELS][4];

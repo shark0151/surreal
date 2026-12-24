@@ -107,10 +107,17 @@ public:
 	RID volume_shadow[VOLUME_LEVELS];
 	RID volume_reach[VOLUME_LEVELS];
 	RID volume_filtered[VOLUME_LEVELS * 2]; // PASS_VOLUME_FILTER's: light, then direction (what's published)
-	RID fog_shadow; // PASS_FOG_SHADOW's, at the fog's froxel count (fog_shadow_size)
-	RID fog_far; // PASS_FOG_FAR's, a texel per froxel column
-	RID fog_far_prev; // fog_far as it was last frame
-	Vector3i fog_shadow_size;
+	// The volumetric fog PXTGI provides (RenderSceneBuffersRD::provided_fog): PASS_FOG's screen texels (fog_raw, a
+	// FOG_SCALE pixel square each, and their surfaces' depth fog_depth), evened out by PASS_FOG_BLUR (fog_screen); and its
+	// map, a column per FOG_MAP_SCALE pixel square.
+	static constexpr int FOG_SCALE = 4;
+	static constexpr int FOG_MAP_SCALE = 16;
+	static constexpr int FOG_MAP_SLICES = 32;
+	RID fog_raw;
+	RID fog_screen;
+	RID fog_depth;
+	RID fog_map;
+	Size2i fog_size;
 
 	void ensure(RenderingDevice *p_rd, const Size2i &p_frame, int p_trace_shift);
 	void ensure_volume(RenderingDevice *p_rd);
@@ -158,6 +165,7 @@ public:
 		Vector3 sun_direction; // toward the sun, world space
 		Color sun_color; // linear, times energy; black for none
 		float sun_wrap = 0.0f; // how far past its terminator Godot lights a sun with a size (1 - cos of its angular size)
+		float sun_fog = 0.0f; // its volumetric fog energy (as omni_fog, spot_fog)
 		// Omni lights: position and 1 / range; linear colour times energy, and the attenuation exponent.
 		static constexpr int MAX_OMNIS = 8;
 		int omni_count = 0;
@@ -166,6 +174,7 @@ public:
 		Color omni_color[MAX_OMNIS];
 		float omni_attenuation[MAX_OMNIS] = {};
 		float omni_size[MAX_OMNIS] = {}; // radius
+		float omni_fog[MAX_OMNIS] = {};
 		// Spot lights: as the omni lights, plus the direction they point, the cosine of their cone's half angle and the
 		// cone's edge falloff (1 / spot attenuation, as Godot's shader takes it).
 		static constexpr int MAX_SPOTS = 8;
@@ -178,6 +187,7 @@ public:
 		float spot_attenuation[MAX_SPOTS] = {};
 		float spot_cone_attenuation[MAX_SPOTS] = {};
 		float spot_size[MAX_SPOTS] = {};
+		float spot_fog[MAX_SPOTS] = {};
 		float intensity = 1.0f;
 		float max_distance = 8.0f;
 		float world_distance = 60.0f; // how far a GI ray goes against the collision shapes
@@ -276,8 +286,8 @@ private:
 		PASS_CAP,
 		PASS_PT_HOLD,
 		PASS_VOLUME,
-		PASS_FOG_SHADOW,
-		PASS_FOG_FAR,
+		PASS_FOG,
+		PASS_FOG_BLUR,
 		PASS_VOLUME_FILTER,
 		PASS_COUNT,
 	};

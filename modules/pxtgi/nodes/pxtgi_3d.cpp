@@ -2341,6 +2341,7 @@ void PXTGI3D::_publish() {
 	// The sun: the brightest directional light Godot draws on surfaces (a hidden one, or a sky-only moon, isn't).
 	s.sun_color = Color(0, 0, 0);
 	s.sun_wrap = 0.0f;
+	s.sun_fog = 0.0f;
 	for (const ObjectID &id : suns) {
 		DirectionalLight3D *light = ObjectDB::get_instance<DirectionalLight3D>(id);
 		if (light_presence(light, eye) <= 0.0f || light->get_sky_mode() == DirectionalLight3D::SKY_MODE_SKY_ONLY) {
@@ -2354,6 +2355,7 @@ void PXTGI3D::_publish() {
 			const float size = light->get_param(Light3D::PARAM_SIZE);
 			const bool soft = size > 0.0f && light->has_shadow() && light->get_param(Light3D::PARAM_SHADOW_BLUR) > 0.0f;
 			s.sun_wrap = soft ? 1.0f - Math::cos(Math::deg_to_rad(size)) : 0.0f;
+			s.sun_fog = light->get_param(Light3D::PARAM_VOLUMETRIC_FOG_ENERGY);
 		}
 	}
 	s.omni_count = 0;
@@ -2365,6 +2367,7 @@ void PXTGI3D::_publish() {
 		s.omni_color[i] = light_strength(omni) * l.second;
 		s.omni_attenuation[i] = omni->get_param(Light3D::PARAM_ATTENUATION);
 		s.omni_size[i] = MAX(omni->get_param(Light3D::PARAM_SIZE), 0.0f);
+		s.omni_fog[i] = omni->get_param(Light3D::PARAM_VOLUMETRIC_FOG_ENERGY);
 	}
 	s.spot_count = 0;
 	for (const Pair<Light3D *, float> &l : nearest_lights(spots, eye, PhysXGIEffect::Snapshot::MAX_SPOTS)) {
@@ -2379,6 +2382,7 @@ void PXTGI3D::_publish() {
 		s.spot_attenuation[i] = spot->get_param(Light3D::PARAM_ATTENUATION);
 		s.spot_cone_attenuation[i] = 1.0f / MAX(spot->get_param(Light3D::PARAM_SPOT_ATTENUATION), 0.001f);
 		s.spot_size[i] = MAX(spot->get_param(Light3D::PARAM_SIZE), 0.0f);
+		s.spot_fog[i] = spot->get_param(Light3D::PARAM_VOLUMETRIC_FOG_ENERGY);
 	}
 	// Reflection probes: inside their box Godot's scene shader replaces the GI buffers' ambient (ambient mode other
 	// than Disabled) and reflections (intensity above 0) with the probe's, so those pixels needn't be traced. Only

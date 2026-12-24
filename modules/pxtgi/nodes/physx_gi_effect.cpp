@@ -148,6 +148,9 @@ layout(set = 0, binding = 9, std140) uniform Frame {
 	// The emissives not lit as lights, their direct light in one shadow layer: x the layer (-1: none), y what its
 	// samples' weights are scaled by (to fit the filter's half floats).
 	vec4 nee;
+	// The lights' volumetric fog energy: the omni lights' (0 and 1, four to a vec4), the spot lights' (2 and 3); x of 4:
+	// the sun's.
+	vec4 fog_energy[5];
 }
 f;
 
@@ -4095,8 +4098,7 @@ void main() {
 	// level's probes take their rays every few frames (the coarser, the fewer), a workgroup at a time, and a shadow ray
 	// to each of the first four lights with traced shadows (their running share of the light reaching the probe). Its reach
 	// along each axis, up to a spacing (a ray an update, all six while it's new), lets those taking the volume leave out
-	// probes behind a wall; how far its light comes from (no farther than it sees along the light's mean direction), the
-	// froxels that can't see that far that way.
+	// probes behind a wall; how far its light comes from (no farther than it sees along the light's mean direction).
 	R"(
 #[compute]
 #version 450
@@ -4391,9 +4393,12 @@ void main() {
 	}
 }
 )",
-	// PASS_FOG_SHADOW: per froxel of the volumetric fog, at its centre (the fog's own grid), whether each of the scene's
-	// first three lights with traced shadows reaches it (RenderSceneBuffersRD::gi_volume.froxel_shadow, a channel each),
-	// and (a) the share of the GI volume's light there it sees.
+	// PASS_FOG: the volumetric fog PXTGI provides (RenderSceneBuffersRD::provided_fog), marched along each texel's own
+	// ray: the screen's texels (a pc.size.w pixel square each) up to the surface their middle pixel shows, or the map's
+	// columns through its depth slices (as Godot's fog map). At each step, the light the fog scatters toward the camera:
+	// the sun, the omni and the spot lights (traced, from a point of the light), the GI volume's and the ambient light,
+	// plus its glow. The steps' offsets and the lights' points are fixed per texel, a 4 x 4 pattern PASS_FOG_BLUR evens
+	// out: nothing changes from frame to frame but the scene.
 	R"(
 #[compute]
 #version 450
@@ -4403,22 +4408,23 @@ layout(set = 0, binding = 0) uniform sampler2D depth_tex;
 layout(set = 0, binding = 1) uniform sampler2D normal_tex;
 layout(set = 0, binding = 2) uniform sampler2D color_tex;
 layout(set = 0, binding = 21) uniform sampler2D velocity_tex;
-layout(rgba8, set = 0, binding = 30) uniform restrict writeonly image3D froxel_shadow;
-layout(set = 0, binding = 23) uniform sampler2D froxel_far; // PASS_FOG_FAR's
-// PASS_VOLUME_FILTER's
+layout(rgba16f, set = 0, binding = 30) uniform restrict writeonly image2D fog_out;
+layout(r32f, set = 0, binding = 31) uniform restrict writeonly image2D fog_depth_out;
+layout(rgba16f, set = 0, binding = 32) uniform restrict writeonly image3D fog_map;
+// PASS_VOLUME_FILTER's light, and PASS_VOLUME's reach
 layout(set = 0, binding = 40) uniform sampler3D volume_light0;
 layout(set = 0, binding = 41) uniform sampler3D volume_light1;
 layout(set = 0, binding = 42) uniform sampler3D volume_light2;
-layout(set = 0, binding = 43) uniform sampler3D volume_direction0;
-layout(set = 0, binding = 44) uniform sampler3D volume_direction1;
-layout(set = 0, binding = 45) uniform sampler3D volume_direction2;
+layout(set = 0, binding = 46) uniform sampler3D volume_reach0;
+layout(set = 0, binding = 47) uniform sampler3D volume_reach1;
+layout(set = 0, binding = 48) uniform sampler3D volume_reach2;
 layout(push_constant, std430) uniform Params {
-	ivec4 size; // xyz: the fog's froxels; w: 1 to take a different point of each light every frame (the fog blends frames)
-	vec4 frustum; // xy: the fog's half size at the camera, zw: at its far end
-	vec4 depth; // x: the fog's length, y: its depth spread
-	ivec4 lights; // the traced shadow layers of the scene's lights: x the first, y past the last (a channel each, to 3)
-	ivec4 base[3]; // each GI volume level's first lattice point
-	vec4 spacing; // xyz: each level's
+	ivec4 size; // xy: the texels (the screen's, or the map's columns), z: the map's slices (0: the screen), w: a texel's pixels across
+	vec4 fog; // x: density, y: anisotropy, z: length, w: detail spread
+	vec4 scattering; // rgb: the share of the light arriving it scatters (times density), w: how much of the GI volume's it takes
+	vec4 emission; // rgb: its glow (times density), w: how much ambient light it takes
+	vec4 ambient; // rgb: the ambient light's colour, w: the sky's share of it
+	ivec4 base[3]; // each GI volume level's first lattice point; w: its spacing (float bits)
 }
 pc;
 #define SCREEN_VELOCITY false
@@ -4427,217 +4433,264 @@ pc;
 
 const ivec3 VOLUME_SIZE = ivec3(32, 16, 32); // PhysXGIView::VOLUME_SIZE
 
-// The GI volume's light at x (rgb) and its direction (xyz) and distance (w), from the finest level with x's whole cell.
-bool volume_at(vec3 x, out vec4 r_light, out vec4 r_direction, out float r_spacing) {
-	for (int i = 0; i < 3; i++) {
-		vec3 q = x / pc.spacing[i] - 0.5;
-		ivec3 c = ivec3(floor(q));
-		if (any(lessThan(c, pc.base[i].xyz)) || any(greaterThanEqual(c + 1, pc.base[i].xyz + VOLUME_SIZE))) {
+vec4 volume_light(int i, ivec3 t) {
+	return i == 0 ? texelFetch(volume_light0, t, 0) : (i == 1 ? texelFetch(volume_light1, t, 0) : texelFetch(volume_light2, t, 0));
+}
+
+uvec3 volume_reach(int i, ivec3 t) {
+	return uvec3((i == 0 ? texelFetch(volume_reach0, t, 0) : (i == 1 ? texelFetch(volume_reach1, t, 0) : texelFetch(volume_reach2, t, 0))).rgb + 0.5);
+}
+
+// Level i at world point x: its eight probes around x blended (trilinear), each faded out past how far it sees
+// along each axis toward x (over a quarter spacing), the light's mean (rgb) and how much of it valid probes give (a).
+vec4 volume_probes(int i, vec3 x, float spacing) {
+	vec3 q = x / spacing - 0.5;
+	vec3 c = floor(q);
+	vec3 t = q - c;
+	vec4 sum = vec4(0.0);
+	vec2 lum[8];
+	float brightest = 0.0;
+	for (int k = 0; k < 8; k++) {
+		vec3 o = vec3(k & 1, (k >> 1) & 1, k >> 2);
+		vec3 tri = mix(1.0 - t, t, o);
+		uvec3 r = volume_reach(i, ivec3(c + o) & (VOLUME_SIZE - 1));
+		vec3 sees = clamp((mix(vec3(r & 31u), vec3(r >> 5u), o) + 1.0) / 31.0 - abs(t - o), -0.25, 0.0) * 4.0 + 1.0;
+		float w = tri.x * tri.y * tri.z * sees.x * sees.y * sees.z;
+		vec4 l = volume_light(i, ivec3(c + o) & (VOLUME_SIZE - 1)) * w;
+		sum += l;
+		lum[k] = vec2(dot(l.rgb, vec3(0.2126, 0.7152, 0.0722)) / max(l.a, 1e-6), l.a);
+		brightest = max(brightest, lum[k].x);
+	}
+	if (sum.a < 1e-6) {
+		return vec4(0.0);
+	}
+	float least = 0.05 * brightest + 1e-6;
+	float log_sum = 0.0;
+	for (int k = 0; k < 8; k++) {
+		log_sum += lum[k].y * log(lum[k].x + least);
+	}
+	float mean = dot(sum.rgb, vec3(0.2126, 0.7152, 0.0722)) / sum.a + least;
+	return vec4(sum.rgb / sum.a * min(exp(log_sum / sum.a) / mean, 1.0), sum.a);
+}
+
+// The GI volume's light at x: the finest level holding it, blended into the next over its last probes.
+vec3 volume_at(vec3 x) {
+	float left = 1.0;
+	vec3 sum = vec3(0.0);
+	for (int i = 0; i < 3 && left > 0.0; i++) {
+		float spacing = intBitsToFloat(pc.base[i].w);
+		vec3 from_lo = x / spacing - 0.5 - vec3(pc.base[i].xyz);
+		vec3 to_hi = vec3(pc.base[i].xyz + VOLUME_SIZE) - 0.5 - x / spacing;
+		float w = clamp(min(min(min(from_lo.x, from_lo.y), from_lo.z), min(min(to_hi.x, to_hi.y), to_hi.z)) - 1.0, 0.0, 1.0);
+		if (w <= 0.0) {
 			continue;
 		}
-		vec3 t = q - vec3(c);
-		vec4 l = vec4(0.0);
-		vec4 d = vec4(0.0);
-		for (int k = 0; k < 8; k++) {
-			ivec3 o = ivec3(k & 1, (k >> 1) & 1, k >> 2);
-			vec3 tri = mix(1.0 - t, t, vec3(o));
-			float w = tri.x * tri.y * tri.z;
-			ivec3 texel = (c + o) & (VOLUME_SIZE - 1); // the sizes are powers of 2
-			l += (i == 0 ? texelFetch(volume_light0, texel, 0) : (i == 1 ? texelFetch(volume_light1, texel, 0) : texelFetch(volume_light2, texel, 0))) * w;
-			d += (i == 0 ? texelFetch(volume_direction0, texel, 0) : (i == 1 ? texelFetch(volume_direction1, texel, 0) : texelFetch(volume_direction2, texel, 0))) * w;
+		vec4 light = volume_probes(i, x, spacing);
+		if (light.a < 1e-3) {
+			continue;
 		}
-		if (l.a < 1e-3) {
-			return false;
-		}
-		r_light = l / l.a;
-		r_direction = d / l.a;
-		r_spacing = pc.spacing[i];
-		return true;
+		w *= smoothstep(0.0, 0.25, light.a);
+		sum += light.rgb * w * left;
+		left *= 1.0 - w;
 	}
-	return false;
+	return sum;
 }
 
-// A screen position froxel_far packs in one float.
-vec2 froxel_uv(float p_packed) {
-	float v = floor(p_packed / 4096.0);
-	return vec2(p_packed - v * 4096.0, v) / 4095.0;
+float henyey_greenstein(float cos_theta, float g) {
+	return 0.0795774715459 * (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * cos_theta, 1.5);
 }
 
-// The slice (fractional) at linear depth p_depth.
-float froxel_slice(float p_depth) {
-	return pow(p_depth / pc.depth.x, 1.0 / pc.depth.y) * float(pc.size.z);
+// A point of a light of radius p_size (to: toward its middle, dist away), picked by xi; the ray toward it.
+vec3 toward_light(vec3 to, float dist, float p_size, vec2 xi, out float r_reach) {
+	vec3 picked = to + across(to / max(dist, 1e-4)) * (p_size * sqrt(xi.x) * vec2(cos(6.2831853 * xi.y), sin(6.2831853 * xi.y)));
+	r_reach = length(picked) - 0.05;
+	return picked / max(length(picked), 1e-4);
 }
 
-// The froxel column pos is lit as (froxel_far's). Past every surface its own pixels show, only pixels beside it see a
-// froxel (the fog is sampled linearly across columns): there, the column of it and its neighbours that sees deepest.
-// r_hidden: no pixel sees the froxel.
-vec4 froxel_column(ivec3 pos, out bool r_hidden) {
-	vec4 column = texelFetch(froxel_far, pos.xy, 0);
-	r_hidden = false;
-	if (float(pos.z) > froxel_slice(column.r) + 0.5) {
-		for (int k = 0; k < 9; k++) {
-			vec4 c = texelFetch(froxel_far, clamp(pos.xy + ivec2(k % 3 - 1, k / 3 - 1), ivec2(0), pc.size.xy - 1), 0);
-			column = c.r > column.r ? c : column;
+// What the fog at world point x sends along d toward the camera, per unit length: the light it scatters (density
+// included; p_gi: the GI volume's there) and its glow. Godot's lights are pi times as bright as the trace's
+// (light_strength).
+vec3 fog_source(vec3 x, vec3 d, vec2 xi, vec3 p_gi) {
+	vec3 light = vec3(0.0);
+	float g = pc.fog.y;
+	if (f.sun_direction.w > 0.5 && f.fog_energy[4].x > 0.0) {
+		// Over the sun's disk, as wide as Godot shades it with (its wrap).
+		float c = 1.0 - f.light_size[4].x;
+		float reach;
+		vec3 l = toward_light(f.sun_direction.xyz, 1.0, sqrt(max(1.0 - c * c, 0.0)) / max(c, 1e-3), xi, reach);
+		if (!blocked(x, l, scene_exit(x, l))) {
+			light += f.sun_color.rgb * f.fog_energy[4].x * henyey_greenstein(dot(d, f.sun_direction.xyz), g);
 		}
-		r_hidden = float(pos.z) > froxel_slice(column.r) + 0.5;
 	}
-	return column;
+	for (int i = 0; i < f.counts.z; i++) {
+		float energy = f.fog_energy[i >> 2][i & 3];
+		vec3 to = f.omni_position[i].xyz - x;
+		float dist = length(to);
+		if (energy <= 0.0 || dist * f.omni_position[i].w >= 1.0) {
+			continue;
+		}
+		float nd = dist * f.omni_position[i].w;
+		nd *= nd;
+		nd *= nd;
+		nd = max(1.0 - nd, 0.0);
+		float falloff = nd * nd * pow(max(dist, 1e-4), -f.omni_color[i].w);
+		float reach;
+		vec3 l = toward_light(to, dist, f.light_size[i >> 2][i & 3], xi, reach);
+		if (falloff > 0.0 && !blocked(x, l, reach)) {
+			light += f.omni_color[i].rgb * energy * falloff * henyey_greenstein(dot(d, to / max(dist, 1e-4)), g);
+		}
+	}
+	for (int i = 0; i < f.counts.w; i++) {
+		float energy = f.fog_energy[2 + (i >> 2)][i & 3];
+		vec3 to = f.spot_position[i].xyz - x;
+		float dist = length(to);
+		if (energy <= 0.0 || dist * f.spot_position[i].w >= 1.0) {
+			continue;
+		}
+		vec3 l0 = to / max(dist, 1e-4);
+		float cos_cone = f.spot_direction[i].w;
+		float scos = max(dot(-l0, f.spot_direction[i].xyz), cos_cone);
+		float rim = max(1e-4, (1.0 - scos) / (1.0 - cos_cone));
+		float nd = dist * f.spot_position[i].w;
+		nd *= nd;
+		nd *= nd;
+		nd = max(1.0 - nd, 0.0);
+		float falloff = nd * nd * pow(max(dist, 1e-4), -f.spot_color[i].w) * (1.0 - pow(rim, f.spot_cone[i].x));
+		float reach;
+		vec3 l = toward_light(to, dist, f.light_size[2 + (i >> 2)][i & 3], xi, reach);
+		if (falloff > 0.0 && !blocked(x, l, reach)) {
+			light += f.spot_color[i].rgb * energy * falloff * henyey_greenstein(dot(d, l0), g);
+		}
+	}
+	light *= 3.14159265;
+	light += p_gi * pc.scattering.w;
+	light += mix(pc.ambient.rgb, background_light(vec3(0.0, 1.0, 0.0)), pc.ambient.w) * pc.emission.w;
+	return light * pc.scattering.rgb + pc.emission.rgb;
+}
+
+// The fog over a stretch of length p_length from step source p_source on, added to p_acc (rgb: the light sent toward the
+// camera, a: the share of what's behind that gets through), as Godot's fog integrates it.
+void fog_step(inout vec4 p_acc, vec3 p_source, float p_length) {
+	float through = exp(-pc.fog.x * p_length);
+	p_acc.rgb += (p_source - p_source * through) / max(pc.fog.x, 1e-5) * p_acc.a;
+	p_acc.a *= through;
+}
+
+// How far along a ray p_far long the fog has let through a p_share of what it lets through over all of it: steps an
+// equal share apart each add as much.
+float equal_share(float p_share, float p_far) {
+	float thick = pc.fog.x * p_far;
+	return thick < 1e-3 ? p_share * p_far : -log(1.0 - p_share * (1.0 - exp(-thick))) / pc.fog.x;
+}
+
+// The map's slice k's far end: its depth.
+float slice_depth(int k) {
+	return pc.fog.z * pow((float(k) + 0.5) / float(pc.size.z), pc.fog.w);
+}
+
+// The 4 x 4 pattern's offset at texel t, 0 to 15 (a Bayer matrix: each 4 x 4 square holds each once).
+float pattern(ivec2 t) {
+	const int bayer[16] = int[](0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5);
+	return float(bayer[(t.y & 3) * 4 + (t.x & 3)]);
 }
 
 void main() {
-	uint index = gl_GlobalInvocationID.y * 512u + gl_GlobalInvocationID.x;
-	uint per_slice = uint(pc.size.x * pc.size.y);
-	ivec3 pos = ivec3(int(index % uint(pc.size.x)), int((index / uint(pc.size.x)) % uint(pc.size.y)), int(index / per_slice));
-	if (pos.z >= pc.size.z) {
+	ivec2 t = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(t, pc.size.xy))) {
 		return;
 	}
-	// The froxel's centre, as the fog places it; with jitter, a different point of it every frame, as the fog does.
-	uint h = hash_u(index ^ 0x85ebca6bu);
-	uint g = hash_u(h);
-	vec3 o = pc.size.w != 0 ? fract(vec3(float(g & 0x3ffu), float((g >> 10u) & 0x3ffu), float(g >> 20u)) / 1024.0 + float(f.cache.x) * vec3(0.8191725134, 0.6710436067, 0.5497004779)) : vec3(0.5);
-	vec3 unit = (vec3(pos) + o) / vec3(pc.size.xyz);
-	unit.z = pow(unit.z, pc.depth.y);
-	vec3 view = vec3((unit.xy * 2.0 - 1.0) * mix(pc.frustum.xy, pc.frustum.zw, vec2(unit.z)), -pc.depth.x * unit.z);
-	view.y = -view.y;
-	// Where the fog lights it (as the fog places it): past the nearest surface the froxel's pixels show, along the
-	// farthest one's ray, in front of that surface; while in reach of the nearest surface, also just in front of it,
-	// lit only where both are. Where no pixel sees it, the fog doesn't light it.
-	bool hidden;
-	vec4 column = froxel_column(pos, hidden);
-	if (hidden) {
-		imageStore(froxel_shadow, pos, vec4(0.0));
-		return;
-	}
-	bool two = false;
-	vec3 near_view = vec3(0.0);
-	if (-view.z > column.b) {
-		if (float(pos.z) < floor(froxel_slice(column.b)) + 1.5) {
-			float z = max(column.b * 0.99 - 0.02, 0.01);
-			near_view = vec3((froxel_uv(column.a) * 2.0 - 1.0) * pc.frustum.zw * (z / pc.depth.x), -z);
-			near_view.y = -near_view.y;
-			two = true;
-		}
-		// The pixel's own ray: the fog's froxels widen from the near plane's size, not from a point.
-		view.xy = (froxel_uv(column.g) * 2.0 - 1.0) * pc.frustum.zw * (-view.z / pc.depth.x);
-		view.y = -view.y;
-	}
-	float most = column.r * 0.99 - 0.02;
-	if (-view.z > most) {
-		view *= max(most, 0.01) / -view.z;
-	}
-	vec3 x = (f.view_to_world * vec4(view, 1.0)).xyz;
-	vec3 near_x = (f.view_to_world * vec4(near_view, 1.0)).xyz;
-	vec4 lit = vec4(1.0);
-	for (int k = 0; k < 3 && pc.lights.x + k < pc.lights.y; k++) {
-		float n = pc.size.w != 0 ? float(f.cache.x) + float(k) * 0.37 : 0.0;
-		vec2 xi = pc.size.w != 0 ? fract(vec2(float(h & 0xffffu), float(h >> 16u)) / 65536.0 + n * vec2(0.7548776662, 0.5698402910)) : vec2(0.0);
-		lit[k] = light_reaches(x, pc.lights.x + k, xi);
-		if (two && lit[k] > 0.0) {
-			lit[k] = light_reaches(near_x, pc.lights.x + k, xi);
-		}
-	}
-	// The probes' light that comes from one way (their direction's share of it), if the froxel can't see as far that way
-	// as it comes from: beside a wall's end, what the probes in front of the opening see inside.
-	vec4 light;
-	vec4 direction;
-	float spacing;
-	if (volume_at(x, light, direction, spacing)) {
-		float lum = dot(light.rgb, vec3(0.2126, 0.7152, 0.0722));
-		float toward = length(direction.xyz);
-		float share = lum > 0.0 ? clamp(toward / (1.5 * lum), 0.0, 1.0) : 0.0;
-		// x may be nearer the surfaces the light comes from than the probes: those aren't in the way.
-		float reach = direction.w - spacing;
-		if (share > 0.05 && reach > 0.0) {
-			float t = reach;
-			vec3 wn;
-			if (trace_world(x, direction.xyz / toward, t, wn) >= 0) {
-				lit.a = mix(1.0 - share, 1.0, smoothstep(0.25, 1.0, t / reach));
+	vec3 eye = f.view_to_world[3].xyz;
+	float offset = (pattern(t) + 0.5) / 16.0;
+	float turn = pattern(t.yx + ivec2(1, 2)) / 16.0;
+	if (pc.size.z > 0) {
+		// A map column, through its slices up to the surface its middle pixel shows: a step each, the light so far at
+		// each slice's depth (none added past the surface, so none from behind a wall).
+		vec2 px = (vec2(t) + 0.5) / vec2(pc.size.xy) * vec2(f.sizes.xy) - 0.5;
+		float depth = texelFetch(depth_tex, clamp(ivec2(px + 0.5), ivec2(0), f.sizes.xy - 1), 0).r;
+		float surface = depth > 0.0 ? linear_depth(depth, f.clip.x, f.clip.y) : pc.fog.z;
+		vec3 per_z = mat3(f.view_to_world) * view_from_linear(px, 1.0, f.proj_info);
+		float along = length(per_z);
+		vec4 acc = vec4(0.0, 0.0, 0.0, 1.0);
+		float z_from = 0.0;
+		vec3 gi = vec3(0.0);
+		for (int k = 0; k < pc.size.z; k++) {
+			float z_to = min(slice_depth(k), surface);
+			if (z_to > z_from) {
+				vec2 xi = fract(vec2(offset, turn) + float(k) * vec2(0.7548776662, 0.5698402910));
+				float z = mix(z_from, z_to, offset);
+				if ((k & 1) == 0) {
+					float z_next = min(slice_depth(min(k + 1, pc.size.z - 1)), surface);
+					gi = volume_at(eye + per_z * (z_next > z_to ? 0.5 * (z + mix(z_to, z_next, offset)) : z));
+				}
+				fog_step(acc, fog_source(eye + per_z * z, per_z / along, xi, gi), (z_to - z_from) * along);
+				z_from = z_to;
 			}
+			imageStore(fog_map, ivec3(t, k), clamp(acc, vec4(0.0), vec4(65504.0)));
 		}
+		return;
 	}
-	imageStore(froxel_shadow, pos, lit);
+	// A screen texel: its middle pixel's ray, up to the surface it shows (the sky: the fog's length), in steps that each
+	// add an equal share. The GI volume's light changes slowly: taken once per two steps, between them (as the map's,
+	// once per two slices).
+	ivec2 px = min(t * pc.size.w + pc.size.w / 2, f.sizes.xy - 1);
+	float depth = texelFetch(depth_tex, px, 0).r;
+	float surface = depth > 0.0 ? linear_depth(depth, f.clip.x, f.clip.y) : 0.0;
+	float end = depth > 0.0 ? min(surface, pc.fog.z) : pc.fog.z;
+	vec3 per_z = mat3(f.view_to_world) * view_from_linear(vec2(px), 1.0, f.proj_info);
+	float along = length(per_z);
+	int steps = clamp(int(ceil(end * along / 0.5)), 2, 8);
+	float far = end * along;
+	vec4 acc = vec4(0.0, 0.0, 0.0, 1.0);
+	vec3 gi = vec3(0.0);
+	float from = 0.0;
+	for (int k = 0; k < steps; k++) {
+		vec2 xi = fract(vec2(offset, turn) + float(k) * vec2(0.7548776662, 0.5698402910));
+		if ((k & 1) == 0) {
+			gi = volume_at(eye + per_z / along * equal_share((float(k) + (k + 1 < steps ? 0.5 : 0.0) + offset) / float(steps), far));
+		}
+		float to = equal_share(float(k + 1) / float(steps), far);
+		fog_step(acc, fog_source(eye + per_z / along * equal_share((float(k) + offset) / float(steps), far), per_z / along, xi, gi), to - from);
+		from = to;
+	}
+	imageStore(fog_out, t, clamp(acc, vec4(0.0), vec4(65504.0)));
+	imageStore(fog_depth_out, t, vec4(surface));
 }
 )",
-	// PASS_FOG_FAR: per froxel column of the volumetric fog, the farthest surface its pixels show (r, linear depth; the
-	// far plane for the sky) and the nearest (b), each with its pixel's screen position (g, a: 0 to 4095 across plus
-	// 4096 x 0 to 4095 down). A workgroup a column.
+	// PASS_FOG_BLUR: PASS_FOG's screen texels evened out, each blended with those around whose surface is near its own:
+	// 5 x 5, weights 1 2 2 2 1 each way (any 4 x 4 pattern averages out).
 	R"(
 #[compute]
 #version 450
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 @COMMON@
-layout(set = 0, binding = 0) uniform sampler2D depth_tex;
-layout(rgba32f, set = 0, binding = 31) uniform restrict writeonly image2D froxel_far;
+layout(set = 0, binding = 0) uniform sampler2D fog_in;
+layout(set = 0, binding = 1) uniform sampler2D fog_depth;
+layout(rgba16f, set = 0, binding = 2) uniform restrict writeonly image2D fog_out;
 layout(push_constant, std430) uniform Params {
-	ivec4 size; // xy: the fog's froxels across and down
+	ivec4 size; // xy: the texels
 }
 pc;
 
-shared float s_far[64];
-shared float s_near[64];
-shared uint s_far_at[64];
-shared uint s_near_at[64];
-
-// Pixel x | y << 16 as froxel_far keeps it.
-float pack_uv(uint p_at) {
-	uvec2 q = uvec2((vec2(p_at & 0xffffu, p_at >> 16u) + 0.5) / vec2(f.sizes.xy) * 4095.0 + 0.5);
-	return float(q.x + q.y * 4096u);
-}
-
 void main() {
-	ivec2 c = ivec2(gl_WorkGroupID.xy);
-	ivec2 lo = c * f.sizes.xy / pc.size.xy;
-	ivec2 hi = min(((c + 1) * f.sizes.xy + pc.size.xy - 1) / pc.size.xy, f.sizes.xy);
-	// Reverse-Z: the farthest, the least depth. Every pixel (a surface seen at a grazing angle changes depth fast), a
-	// 2 x 2 block a fetch.
-	float least = 1.0;
-	float most = 0.0;
-	uint far_at = uint(lo.x) | (uint(lo.y) << 16u);
-	uint near_at = far_at;
-	vec2 texel = 1.0 / vec2(f.sizes.xy);
-	const ivec2 corner[4] = ivec2[](ivec2(0, 1), ivec2(1, 1), ivec2(1, 0), ivec2(0, 0)); // textureGather's order
-	for (int y = lo.y + 2 * int(gl_LocalInvocationID.y); y < hi.y; y += 16) {
-		for (int x = lo.x + 2 * int(gl_LocalInvocationID.x); x < hi.x; x += 16) {
-			vec4 d4 = textureGather(depth_tex, vec2(x + 1, y + 1) * texel, 0);
-			for (int k = 0; k < 4; k++) {
-				ivec2 px = ivec2(x, y) + corner[k];
-				if (px.x >= hi.x || px.y >= hi.y) {
-					continue;
-				}
-				uint at = uint(px.x) | (uint(px.y) << 16u);
-				if (d4[k] < least) {
-					least = d4[k];
-					far_at = at;
-				}
-				if (d4[k] > most) {
-					most = d4[k];
-					near_at = at;
-				}
-			}
-		}
+	ivec2 t = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(t, pc.size.xy))) {
+		return;
 	}
-	uint i = gl_LocalInvocationIndex;
-	s_far[i] = least;
-	s_near[i] = most;
-	s_far_at[i] = far_at;
-	s_near_at[i] = near_at;
-	barrier();
-	for (uint step = 32u; step > 0u; step >>= 1u) {
-		if (i < step) {
-			if (s_far[i + step] < s_far[i]) {
-				s_far[i] = s_far[i + step];
-				s_far_at[i] = s_far_at[i + step];
-			}
-			if (s_near[i + step] > s_near[i]) {
-				s_near[i] = s_near[i + step];
-				s_near_at[i] = s_near_at[i + step];
-			}
-		}
-		barrier();
+	float z = texelFetch(fog_depth, t, 0).r;
+	vec4 sum = vec4(0.0);
+	float weights = 0.0;
+	for (int k = 0; k < 25; k++) {
+		ivec2 o = ivec2(k % 5, k / 5) - 2;
+		ivec2 q = clamp(t + o, ivec2(0), pc.size.xy - 1);
+		float qz = texelFetch(fog_depth, q, 0).r;
+		vec2 w2 = mix(vec2(2.0), vec2(1.0), vec2(equal(abs(o), ivec2(2))));
+		// The sky (0) only with the sky.
+		float near = (z <= 0.0 || qz <= 0.0) ? (z == qz ? 1.0 : 0.0) : max(1.0 - abs(qz - z) / (0.05 * z + 0.02), 0.0);
+		float w = w2.x * w2.y * near;
+		sum += texelFetch(fog_in, q, 0) * w;
+		weights += w;
 	}
-	if (i == 0u) {
-		imageStore(froxel_far, c, vec4(linear_depth(s_far[0], f.clip.x, f.clip.y), pack_uv(s_far_at[0]), linear_depth(s_near[0], f.clip.x, f.clip.y), pack_uv(s_near_at[0])));
-	}
+	imageStore(fog_out, t, sum / max(weights, 1e-6));
 }
 )",
 	// PASS_VOLUME_FILTER: the volume's light and direction (w: how far the light comes from) as published: each probe
@@ -4740,7 +4793,7 @@ void main() {
 )",
 };
 
-const char *PASS_NAMES[18] = { "atrous", "reflect", "reflect temporal", "cache", "resolve", "reflect filter", "reference", "shadow", "shadow filter", "shadow prefilter", "bright", "pt trace", "cap", "pt hold", "volume", "fog shadow", "fog far", "volume filter" };
+const char *PASS_NAMES[18] = { "atrous", "reflect", "reflect temporal", "cache", "resolve", "reflect filter", "reference", "shadow", "shadow filter", "shadow prefilter", "bright", "pt trace", "cap", "pt hold", "volume", "fog", "fog blur", "volume filter" };
 
 struct FrameData {
 	float view_to_world[16];
@@ -4800,6 +4853,7 @@ struct FrameData {
 	float mover_hi[8][4];
 	int32_t movers[4];
 	float nee[4];
+	float fog_energy[5][4];
 };
 
 // Fast path tracing's tiles of update_fraction pixels (1, 2, 3, 4, 6, 8, 9 or 16), whose pixels take turns, one traced a
@@ -4931,6 +4985,7 @@ PhysXGIEffect::PhysXGIEffect() {
 	set_needs_normal_roughness(true);
 	set_needs_motion_vectors(true);
 	RenderingServer::get_singleton()->compositor_effect_set_flag(get_rid(), RSE::COMPOSITOR_EFFECT_FLAG_PROVIDES_GI, true);
+	RenderingServer::get_singleton()->compositor_effect_set_flag(get_rid(), RSE::COMPOSITOR_EFFECT_FLAG_PROVIDES_FOG, true);
 	RenderingServer::get_singleton()->compositor_effect_set_callback(get_rid(), RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_OPAQUE, callable_mp(this, &PhysXGIEffect::_render));
 }
 
@@ -4966,7 +5021,7 @@ bool PhysXGIEffect::_ensure(RenderingDevice *p_rd) {
 	failed = true;
 	for (int i = 0; i < PASS_COUNT; i++) {
 		// The tracing passes twice: walking the shapes alone, and the shapes and the meshes in one loop.
-		const bool traces = i == PASS_REFLECT || i == PASS_CACHE || i == PASS_REFERENCE || i == PASS_SHADOW || i == PASS_PT_TRACE || i == PASS_VOLUME || i == PASS_FOG_SHADOW;
+		const bool traces = i == PASS_REFLECT || i == PASS_CACHE || i == PASS_REFERENCE || i == PASS_SHADOW || i == PASS_PT_TRACE || i == PASS_VOLUME || i == PASS_FOG;
 		for (int variant = 0; variant < (traces ? 2 : 1); variant++) {
 			Ref<RDShaderFile> file;
 			file.instantiate();
@@ -5035,7 +5090,7 @@ void PhysXGIView::free_data() {
 	if (rd == nullptr) {
 		return;
 	}
-	for (RID *r : { &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &filtered[0], &filtered[1], &guide, &fill_reach, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &front_reflect_trace, &front_reflect_accum[0], &front_reflect_accum[1], &front_reflect_depth[0], &front_reflect_depth[1], &front_reflect_filtered[0], &front_reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &shadow_raw, &shadow_sums, &shadow_guide, &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1], &pt_older[0], &pt_older[1], &volume_probes, &volume_pasts, &volume_light[0], &volume_light[1], &volume_light[2], &volume_direction[0], &volume_direction[1], &volume_direction[2], &volume_shadow[0], &volume_shadow[1], &volume_shadow[2], &volume_reach[0], &volume_reach[1], &volume_reach[2], &volume_filtered[0], &volume_filtered[1], &volume_filtered[2], &volume_filtered[3], &volume_filtered[4], &volume_filtered[5], &fog_shadow, &fog_far, &fog_far_prev }) {
+	for (RID *r : { &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &filtered[0], &filtered[1], &guide, &fill_reach, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &front_reflect_trace, &front_reflect_accum[0], &front_reflect_accum[1], &front_reflect_depth[0], &front_reflect_depth[1], &front_reflect_filtered[0], &front_reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &shadow_raw, &shadow_sums, &shadow_guide, &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1], &pt_older[0], &pt_older[1], &volume_probes, &volume_pasts, &volume_light[0], &volume_light[1], &volume_light[2], &volume_direction[0], &volume_direction[1], &volume_direction[2], &volume_shadow[0], &volume_shadow[1], &volume_shadow[2], &volume_reach[0], &volume_reach[1], &volume_reach[2], &volume_filtered[0], &volume_filtered[1], &volume_filtered[2], &volume_filtered[3], &volume_filtered[4], &volume_filtered[5], &fog_raw, &fog_screen, &fog_depth, &fog_map }) {
 		if (r->is_valid()) {
 			rd->free_rid(*r);
 			*r = RID();
@@ -5421,8 +5476,10 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		data.spot_color[i][3] = s.spot_attenuation[i];
 		data.spot_cone[i][0] = s.spot_cone_attenuation[i];
 		data.light_size[2 + i / 4][i % 4] = s.spot_size[i];
+		data.fog_energy[2 + i / 4][i % 4] = s.spot_fog[i];
 	}
 	data.light_size[4][0] = s.sun_wrap;
+	data.fog_energy[4][0] = s.sun_fog;
 	mesh_walk = s.mesh_walk;
 	data.reflect[0] = (float)s.reflection_mode;
 	data.reflect[1] = s.reflection_cutoff;
@@ -5497,6 +5554,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		data.omni_color[i][2] = s.omni_color[i].b * exposure;
 		data.omni_color[i][3] = s.omni_attenuation[i];
 		data.light_size[i / 4][i % 4] = s.omni_size[i];
+		data.fog_energy[i / 4][i % 4] = s.omni_fog[i];
 	}
 	// Traced shadows: the emissives lit as lights (the brightest, first in their order), then the lights this view draws
 	// whose shadows PXTGI traces, the suns first, then the nearest. Each gets a layer of the mask here, before Godot fills
@@ -5744,94 +5802,99 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		}
 		_dispatch(rd, PASS_VOLUME_FILTER, filter_uniforms, Size2i(512, probes / 512), volume.base, sizeof(volume.base));
 
-		// The fog's: the farthest surface each froxel column's pixels show, and those lights reaching each froxel, on the
-		// grid it had last frame (its size rarely changes; the fog checks it's the same before reading them).
+		// The volumetric fog (COMPOSITOR_EFFECT_FLAG_PROVIDES_FOG): marched per screen texel, then evened out; and the
+		// map, for the transparent surfaces.
 		RendererSceneRenderRD *scene_render = RendererSceneRenderRD::get_singleton();
 		const RID env = p_render_data->get_environment();
-		published.froxel_shadow = RID();
-		published.froxel_far = RID();
-		published.froxel_far_prev = RID();
-		if (env.is_valid() && scene_render->environment_get_volumetric_fog_enabled(env) && buffers->has_custom_data(RB_SCOPE_FOG) && !projection.is_orthogonal()) {
-			Ref<RendererRD::Fog::VolumetricFog> fog = buffers->get_custom_data(RB_SCOPE_FOG);
-			const Vector3i size(fog->width, fog->height, fog->depth);
-			if (v.fog_shadow.is_null() || v.fog_shadow_size != size) {
-				if (v.fog_shadow.is_valid()) {
-					rd->free_rid(v.fog_shadow);
-				}
-				RD::TextureFormat tf;
-				tf.texture_type = RD::TEXTURE_TYPE_3D;
-				tf.format = RD::DATA_FORMAT_R8G8B8A8_UNORM;
-				tf.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
-				tf.width = size.x;
-				tf.height = size.y;
-				tf.depth = size.z;
-				v.fog_shadow = rd->texture_create(tf, RD::TextureView());
-				v.fog_shadow_size = size;
-				for (RID *r : { &v.fog_far, &v.fog_far_prev }) {
+		buffers->provided_fog = RenderSceneBuffersRD::ProvidedFog();
+		if (env.is_valid() && scene_render->environment_get_volumetric_fog_enabled(env) && !projection.is_orthogonal()) {
+			const int scale = PhysXGIView::FOG_SCALE;
+			const int map_scale = PhysXGIView::FOG_MAP_SCALE;
+			const Size2i fog_size((size.x + scale - 1) / scale, (size.y + scale - 1) / scale);
+			const Size2i map_size((size.x + map_scale - 1) / map_scale, (size.y + map_scale - 1) / map_scale);
+			if (v.fog_raw.is_null() || v.fog_size != fog_size) {
+				for (RID *r : { &v.fog_raw, &v.fog_screen, &v.fog_depth, &v.fog_map }) {
 					if (r->is_valid()) {
 						rd->free_rid(*r);
 					}
 				}
-				tf.texture_type = RD::TEXTURE_TYPE_2D;
-				tf.format = RD::DATA_FORMAT_R32G32B32A32_SFLOAT;
-				tf.depth = 1;
-				tf.usage_bits |= RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
-				v.fog_far = rd->texture_create(tf, RD::TextureView());
-				v.fog_far_prev = rd->texture_create(tf, RD::TextureView());
-				rd->texture_clear(v.fog_far, Color(0, 0, 0, 0), 0, 1, 0, 1);
+				RD::TextureFormat tf;
+				tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+				tf.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+				tf.width = fog_size.x;
+				tf.height = fog_size.y;
+				v.fog_raw = rd->texture_create(tf, RD::TextureView());
+				v.fog_screen = rd->texture_create(tf, RD::TextureView());
+				tf.format = RD::DATA_FORMAT_R32_SFLOAT;
+				v.fog_depth = rd->texture_create(tf, RD::TextureView());
+				tf.texture_type = RD::TEXTURE_TYPE_3D;
+				tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+				tf.width = map_size.x;
+				tf.height = map_size.y;
+				tf.depth = PhysXGIView::FOG_MAP_SLICES;
+				v.fog_map = rd->texture_create(tf, RD::TextureView());
+				v.fog_size = fog_size;
 			}
-			rd->texture_copy(v.fog_far, v.fog_far_prev, Vector3(), Vector3(), Vector3(size.x, size.y, 1), 0, 0, 0, 0);
-			// The fog's frustum, as Fog::volumetric_fog_update makes it.
-			const float fog_end = scene_render->environment_get_volumetric_fog_length(env);
-			const Vector2 near_size = projection.get_viewport_half_extents();
-			const Vector2 far_size = near_size.lerp(projection.get_far_plane_half_extents(), (fog_end - projection.get_z_near()) / (projection.get_z_far() - projection.get_z_near()));
-			const Vector2 begin = near_size.maxf(0.001);
+			const float density = scene_render->environment_get_volumetric_fog_density(env);
+			const Color albedo = scene_render->environment_get_volumetric_fog_scattering(env).srgb_to_linear();
+			const Color glow = scene_render->environment_get_volumetric_fog_emission(env).srgb_to_linear() * scene_render->environment_get_volumetric_fog_emission_energy(env);
+			const Color ambient = scene_render->environment_get_ambient_light(env).srgb_to_linear();
+			const float length = MAX(scene_render->environment_get_volumetric_fog_length(env), 0.01f);
+			const float spread = MAX(scene_render->environment_get_volumetric_fog_detail_spread(env), 0.01f);
 			struct {
 				int32_t size[4];
-				float frustum[4];
-				float depth[4];
-				int32_t lights[4];
+				float fog[4];
+				float scattering[4];
+				float emission[4];
+				float ambient[4];
 				int32_t base[3][4];
-				float spacing[4];
-			} froxels = {};
-			froxels.size[0] = size.x;
-			froxels.size[1] = size.y;
-			froxels.size[2] = size.z;
-			froxels.size[3] = scene_render->environment_get_volumetric_fog_temporal_reprojection(env) ? 1 : 0;
-			froxels.frustum[0] = begin.x;
-			froxels.frustum[1] = begin.y;
-			froxels.frustum[2] = far_size.x;
-			froxels.frustum[3] = far_size.y;
-			froxels.depth[0] = fog_end;
-			froxels.depth[1] = scene_render->environment_get_volumetric_fog_detail_spread(env);
-			froxels.lights[0] = volume.lights[0];
-			froxels.lights[1] = MIN(volume.lights[1], volume.lights[0] + 3);
+			} march = {};
+			march.size[0] = fog_size.x;
+			march.size[1] = fog_size.y;
+			march.size[2] = 0;
+			march.size[3] = scale;
+			march.fog[0] = density;
+			march.fog[1] = scene_render->environment_get_volumetric_fog_anisotropy(env);
+			march.fog[2] = length;
+			march.fog[3] = spread;
+			march.scattering[0] = albedo.r * density;
+			march.scattering[1] = albedo.g * density;
+			march.scattering[2] = albedo.b * density;
+			march.scattering[3] = scene_render->environment_get_volumetric_fog_gi_inject(env);
+			march.emission[0] = glow.r * density;
+			march.emission[1] = glow.g * density;
+			march.emission[2] = glow.b * density;
+			march.emission[3] = scene_render->environment_get_volumetric_fog_ambient_inject(env) * scene_render->environment_get_ambient_light_energy(env);
+			march.ambient[0] = ambient.r;
+			march.ambient[1] = ambient.g;
+			march.ambient[2] = ambient.b;
+			march.ambient[3] = scene_render->environment_get_ambient_sky_contribution(env);
 			for (int i = 0; i < PhysXGIView::VOLUME_LEVELS; i++) {
 				for (int a = 0; a < 3; a++) {
-					froxels.base[i][a] = volume.base[i][a];
+					march.base[i][a] = volume.base[i][a];
 				}
-				froxels.spacing[i] = volume.spacing[i];
+				memcpy(&march.base[i][3], &volume.spacing[i], sizeof(float));
 			}
-			const int32_t columns[4] = { size.x, size.y, 0, 0 };
-			_dispatch(rd, PASS_FOG_FAR, { sampled(0, nearest_sampler, depth), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 31, v.fog_far) }, Size2i(size.x * 8, size.y * 8), columns, sizeof(columns));
-			Vector<RD::Uniform> fog_uniforms = { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 30, v.fog_shadow), sampled(23, nearest_sampler, v.fog_far) };
+			Vector<RD::Uniform> fog_uniforms = { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 30, v.fog_raw), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 31, v.fog_depth), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 32, v.fog_map) };
 			for (int i = 0; i < PhysXGIView::VOLUME_LEVELS; i++) {
 				fog_uniforms.push_back(sampled(40 + i, nearest_sampler, v.volume_filtered[i]));
-				fog_uniforms.push_back(sampled(43 + i, nearest_sampler, v.volume_filtered[PhysXGIView::VOLUME_LEVELS + i]));
+				fog_uniforms.push_back(sampled(46 + i, nearest_sampler, v.volume_reach[i]));
 			}
-			const int count = size.x * size.y * size.z;
-			_dispatch(rd, PASS_FOG_SHADOW, fog_uniforms, Size2i(512, (count + 511) / 512), &froxels, sizeof(froxels));
-			published.froxel_shadow = v.fog_shadow;
-			published.froxel_far = v.fog_far;
-			published.froxel_far_prev = v.fog_far_prev;
-			for (int i = 0; i < 3; i++) {
-				published.froxel_size[i] = size[i];
-			}
-			for (int i = 0; i < 4; i++) {
-				published.froxel_frustum[i] = froxels.frustum[i];
-			}
-			published.froxel_depth[0] = froxels.depth[0];
-			published.froxel_depth[1] = froxels.depth[1];
+			_dispatch(rd, PASS_FOG, fog_uniforms, fog_size, &march, sizeof(march));
+			march.size[0] = map_size.x;
+			march.size[1] = map_size.y;
+			march.size[2] = PhysXGIView::FOG_MAP_SLICES;
+			march.size[3] = map_scale;
+			_dispatch(rd, PASS_FOG, fog_uniforms, map_size, &march, sizeof(march));
+			const int32_t blur[4] = { fog_size.x, fog_size.y, 0, 0 };
+			_dispatch(rd, PASS_FOG_BLUR, { sampled(0, nearest_sampler, v.fog_raw), sampled(1, nearest_sampler, v.fog_depth), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, v.fog_screen) }, fog_size, blur, sizeof(blur));
+			RenderSceneBuffersRD::ProvidedFog &fog = buffers->provided_fog;
+			fog.screen = v.fog_screen;
+			fog.screen_depth = v.fog_depth;
+			fog.map = v.fog_map;
+			fog.length = length;
+			fog.spread = spread;
+			fog.screen_scale = scale;
 		}
 	}
 	RID light_in;

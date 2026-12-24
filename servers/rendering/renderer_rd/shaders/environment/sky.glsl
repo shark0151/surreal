@@ -79,7 +79,7 @@ layout(set = 0, binding = 2, std140) uniform SkySceneData {
 	float z_far; // 4 - 52
 	uint directional_light_count; // 4 - 56
 	bool fog_use_legacy_blending; // 4 - 60
-	uint pad1; // 4 - 64
+	uint volumetric_fog_screen; // 4 - 64 (1: take the provided fog's screen texels)
 }
 sky_scene_data;
 
@@ -115,6 +115,9 @@ layout(set = 2, binding = 2) uniform texture2D quarter_res;
 #endif
 
 layout(set = 3, binding = 0) uniform texture3D volumetric_fog_texture;
+// The provided fog's screen texels and their surfaces' linear depths, 0 for the sky's (volumetric_fog_screen).
+layout(set = 3, binding = 1) uniform texture2D volumetric_fog_screen_texture;
+layout(set = 3, binding = 2) uniform texture2D volumetric_fog_screen_depth;
 
 #ifdef USE_CUBEMAP_PASS
 #define AT_CUBEMAP_PASS true
@@ -153,6 +156,40 @@ vec4 volumetric_fog_process(vec2 screen_uv) {
 	vec3 fog_pos = vec3(reprojected.xy / reprojected.w, 1.0) * 0.5 + 0.5;
 #else
 	vec3 fog_pos = vec3(screen_uv, 1.0);
+	if (sky_scene_data.volumetric_fog_screen != 0u) {
+		// The provided fog's screen texels around that show the sky.
+		ivec2 size = textureSize(sampler2D(volumetric_fog_screen_texture, SAMPLER_NEAREST_CLAMP), 0);
+		vec2 p = screen_uv * vec2(size) - 0.5;
+		ivec2 c = ivec2(floor(p));
+		vec2 t = p - vec2(c);
+		vec4 sum = vec4(0.0);
+		float weights = 0.0;
+		for (int k = 0; k < 4; k++) {
+			ivec2 o = ivec2(k & 1, k >> 1);
+			ivec2 q = clamp(c + o, ivec2(0), size - 1);
+			vec2 bi = mix(1.0 - t, t, vec2(o));
+			float w = (bi.x * bi.y + 0.001) * (texelFetch(sampler2D(volumetric_fog_screen_depth, SAMPLER_NEAREST_CLAMP), q, 0).r <= 0.0 ? 1.0 : 0.0);
+			sum += texelFetch(sampler2D(volumetric_fog_screen_texture, SAMPLER_NEAREST_CLAMP), q, 0) * w;
+			weights += w;
+		}
+		if (weights > 1e-4) {
+			return sum / weights;
+		}
+		// None (an edge): those a texel further out.
+		for (int k = 0; k < 16; k++) {
+			ivec2 o = ivec2(k & 3, k >> 2) - 1;
+			if (all(greaterThanEqual(o, ivec2(0))) && all(lessThanEqual(o, ivec2(1)))) {
+				continue;
+			}
+			ivec2 q = clamp(c + o, ivec2(0), size - 1);
+			float w = texelFetch(sampler2D(volumetric_fog_screen_depth, SAMPLER_NEAREST_CLAMP), q, 0).r <= 0.0 ? 1.0 : 0.0;
+			sum += texelFetch(sampler2D(volumetric_fog_screen_texture, SAMPLER_NEAREST_CLAMP), q, 0) * w;
+			weights += w;
+		}
+		if (weights > 1e-4) {
+			return sum / weights;
+		}
+	}
 #endif
 
 	return texture(sampler3D(volumetric_fog_texture, SAMPLER_LINEAR_CLAMP), fog_pos);

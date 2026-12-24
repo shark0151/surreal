@@ -766,6 +766,7 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 
 	scene_state.ubo.gi_upscale_for_msaa = false;
 	scene_state.ubo.volumetric_fog_enabled = false;
+	scene_state.ubo.volumetric_fog_screen = 0;
 
 	// The GI volume, while the effect that keeps it provides the GI.
 	const bool gi_volume = _gi_volume_in_use(p_render_data);
@@ -799,6 +800,12 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 			} else {
 				scene_state.ubo.volumetric_fog_detail_spread = 1.0;
 			}
+		} else if (!p_no_fog && _provided_fog_in_use(p_render_data)) {
+			// The opaque surfaces are the ones its screen texels are for; the rest take its map.
+			scene_state.ubo.volumetric_fog_enabled = true;
+			scene_state.ubo.volumetric_fog_inv_length = 1.0 / rd->provided_fog.length;
+			scene_state.ubo.volumetric_fog_detail_spread = rd->provided_fog.spread > 0.0 ? 1.0 / rd->provided_fog.spread : 1.0;
+			scene_state.ubo.volumetric_fog_screen = p_opaque_render_buffers ? rd->provided_fog.screen_scale : 0;
 		}
 	}
 
@@ -1801,7 +1808,14 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 	if (rb_data.is_valid()) {
 		RENDER_TIMESTAMP("Update Volumetric Fog");
 		bool directional_shadows = RendererRD::LightStorage::get_singleton()->has_directional_shadows(directional_light_count);
-		_update_volumetric_fog(rb, p_render_data->environment, p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform, p_render_data->scene_data->prev_cam_transform.affine_inverse(), p_render_data->shadow_atlas, directional_light_count, directional_shadows, positional_light_count, p_render_data->voxel_gi_count, *p_render_data->fog_volumes, _gi_volume_in_use(p_render_data));
+		if (_fog_provider(p_render_data)) {
+			// An effect works the fog out instead.
+			if (rb->has_custom_data(RB_SCOPE_FOG)) {
+				rb->set_custom_data(RB_SCOPE_FOG, Ref<RenderBufferCustomDataRD>());
+			}
+		} else {
+			_update_volumetric_fog(rb, p_render_data->environment, p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform, p_render_data->scene_data->prev_cam_transform.affine_inverse(), p_render_data->shadow_atlas, directional_light_count, directional_shadows, positional_light_count, p_render_data->voxel_gi_count, *p_render_data->fog_volumes, _gi_volume_in_use(p_render_data));
+		}
 	}
 }
 
@@ -2184,7 +2198,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			case RSE::ENV_BG_COLOR: {
 				clear_color = bg_mode == RSE::ENV_BG_CLEAR_COLOR ? p_default_bg_color : environment_get_bg_color(p_render_data->environment);
 
-				if (!p_render_data->transparent_bg && (rb->has_custom_data(RB_SCOPE_FOG) || environment_get_fog_enabled(p_render_data->environment))) {
+				if (!p_render_data->transparent_bg && (rb->has_custom_data(RB_SCOPE_FOG) || _provided_fog_in_use(p_render_data) || environment_get_fog_enabled(p_render_data->environment))) {
 					draw_sky_fog_only = true;
 					RendererRD::MaterialStorage::get_singleton()->material_set_param(sky.sky_scene_state.fog_material, "clear_color", Variant(clear_color));
 				}
@@ -2220,7 +2234,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			RD::get_singleton()->draw_command_begin_label("Setup Sky");
 
 			// Setup our sky render information for this frame/viewport
-			sky.setup_sky(p_render_data, screen_size);
+			sky.setup_sky(p_render_data, screen_size, _provided_fog_in_use(p_render_data) ? &rb->provided_fog : nullptr);
 
 			sky_brightness_multiplier *= bg_energy_multiplier;
 
@@ -3622,6 +3636,25 @@ bool RenderForwardClustered::_gi_volume_in_use(const RenderDataRD *p_render_data
 	return true;
 }
 
+// Whether a pre-opaque effect works the volumetric fog out (COMPOSITOR_EFFECT_FLAG_PROVIDES_FOG): Godot's own doesn't run.
+bool RenderForwardClustered::_fog_provider(const RenderDataRD *p_render_data) {
+	if (p_render_data == nullptr || p_render_data->render_buffers.is_null() || p_render_data->reflection_probe.is_valid()) {
+		return false;
+	}
+	return _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_PROVIDES_FOG, RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_OPAQUE);
+}
+
+// Whether the surfaces and the sky take the provided fog: the environment has volumetric fog, and the effect has
+// worked it out.
+bool RenderForwardClustered::_provided_fog_in_use(const RenderDataRD *p_render_data) {
+	if (!_fog_provider(p_render_data) || !is_environment(p_render_data->environment) || !environment_get_volumetric_fog_enabled(p_render_data->environment)) {
+		return false;
+	}
+	const RenderSceneBuffersRD::ProvidedFog &fog = p_render_data->render_buffers->provided_fog;
+	RD *rd = RD::get_singleton();
+	return fog.is_valid() && rd->texture_is_valid(fog.screen) && rd->texture_is_valid(fog.screen_depth) && rd->texture_is_valid(fog.map);
+}
+
 RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index, bool p_use_directional_shadow_atlas, bool p_use_front_layer) {
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
@@ -3957,11 +3990,27 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 			if (vfog.is_null()) {
 				vfog = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_3D_WHITE);
 			}
+		} else if (rb_data.is_valid() && _provided_fog_in_use(p_render_data)) {
+			vfog = rb->provided_fog.map;
 		} else {
 			vfog = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_3D_WHITE);
 		}
 		u.append_id(vfog);
 		uniforms.push_back(u);
+	}
+	{
+		// The provided fog's screen texels and their depth (RenderSceneBuffersRD::provided_fog).
+		const bool provided = rb_data.is_valid() && _provided_fog_in_use(p_render_data);
+		RD::Uniform screen;
+		screen.binding = 46;
+		screen.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+		screen.append_id(provided ? rb->provided_fog.screen : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
+		uniforms.push_back(screen);
+		RD::Uniform depth;
+		depth.binding = 47;
+		depth.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+		depth.append_id(provided ? rb->provided_fog.screen_depth : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
+		uniforms.push_back(depth);
 	}
 	{
 		RD::Uniform u;

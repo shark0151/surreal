@@ -231,6 +231,21 @@ public:
 		bool is_valid() const { return hi[0][3] > 0.5f; }
 	} gi_volume;
 
+	// The volumetric fog an effect providing it (COMPOSITOR_EFFECT_FLAG_PROVIDES_FOG) worked out this frame. screen: at a
+	// fraction of the internal size, along each texel's ray up to the surface its middle pixel shows (screen_depth: that
+	// surface's linear depth, 0 for the sky), rgb the light scattered toward the camera, a the share of what's behind
+	// that gets through. map: as Godot's own fog map (along each texel's ray, its depth slices spread over length as
+	// Godot's), for what screen isn't (transparent surfaces). The effect owns the textures.
+	struct ProvidedFog {
+		RID screen;
+		RID screen_depth;
+		RID map;
+		float length = 0.0f;
+		float spread = 1.0f;
+		uint32_t screen_scale = 0; // the internal size's pixels across a screen texel
+		bool is_valid() const { return screen.is_valid() && screen_depth.is_valid() && map.is_valid() && length > 0.0f && screen_scale > 0; }
+	} provided_fog;
+
 	RenderSceneBuffersRD();
 	virtual ~RenderSceneBuffersRD();
 
