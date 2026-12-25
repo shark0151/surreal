@@ -3367,6 +3367,23 @@ pc;
 const int SEARCH = 4;
 const int TAPS = 16;
 
+// Whether a shape that moved lately (f.mover_lo / hi, grown by grow) lies on the way from o along d, up to t_max.
+bool mover_between(vec3 o, vec3 d, float t_max, float grow) {
+	vec3 inv = 1.0 / vec3(abs(d.x) < 1e-6 ? 1e-6 : d.x, abs(d.y) < 1e-6 ? 1e-6 : d.y, abs(d.z) < 1e-6 ? 1e-6 : d.z);
+	for (int i = 0; i < f.movers.x; i++) {
+		vec3 a = (f.mover_lo[i].xyz - grow - o) * inv;
+		vec3 b = (f.mover_hi[i].xyz + grow - o) * inv;
+		vec3 near = min(a, b);
+		vec3 far = max(a, b);
+		float t0 = max(max(near.x, near.y), near.z);
+		float t1 = min(min(far.x, far.y), far.z);
+		if (t1 >= max(t0, 0.0) && t0 <= t_max) {
+			return true;
+		}
+	}
+	return false;
+}
+
 // The width of the penumbra a blocker t away casts across the light: a sun's (size: the tangent of its half angle), or
 // a light's of radius size, to_light away.
 float penumbra_width(float t, float size, bool sun, float to_light) {
@@ -3441,7 +3458,9 @@ void main() {
 			// The last 3 frames' at the same surface: from the four texels around pp, each only if it held this surface.
 			vec3 hist = vec3(-1.0);
 			float was = -1.0; // their mean
-			if (kept && on_screen(pp)) {
+			// Not where a shape that moved lately stands between here and the light: the shadow may have moved with it,
+			// and the last frames' would trail behind it.
+			if (kept && on_screen(pp) && !mover_between(xw, lc, sun ? 1e4 : to_light, sun ? 0.0 : size)) {
 				vec2 tc = pp - 0.5;
 				ivec2 base = ivec2(floor(tc));
 				vec2 fr = tc - vec2(base);
