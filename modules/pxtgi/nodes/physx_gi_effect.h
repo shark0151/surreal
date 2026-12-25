@@ -81,6 +81,7 @@ public:
 	int shadow_layers = 0;
 	LocalVector<uint64_t> shadow_layer_lights; // what each soft layer's history is for (as the shadow selection keys it)
 	bool shadow_reference = false; // the history holds the reference's sums
+	int shadow_frames = 0; // the frames the history averages (Snapshot::traced_shadow_frames)
 	Size2i reference_size;
 	uint32_t reference_samples = 0; // paths a pixel summed so far
 	uint32_t reference_key = 0; // the view, shapes and lights they were for
@@ -199,6 +200,8 @@ public:
 		float world_distance = 60.0f; // how far a GI ray goes against the collision shapes
 		int rays_per_texel = 16;
 		int new_probe_rays = 32; // a new GI volume probe's extra rays in its first turn
+		int traced_shadow_rays = 1; // a light with a size: rays a pixel a frame
+		int traced_shadow_frames = 4; // and the frames its shadow averages
 		int update_fraction = 4; // each pixel is traced every this many frames
 		int trace_resolution = 2; // the GI's pixels: 0 the frame's, 1 half as many each way, 2 a quarter
 		float filter_width = 1.0f; // how far the spatial filter reaches, a multiple of its default (0: off)

@@ -2810,6 +2810,8 @@ void PXTGI3D::_publish() {
 	s.multi_bounce = multi_bounce;
 	s.rays_per_texel = rays_per_texel;
 	s.new_probe_rays = new_probe_rays;
+	s.traced_shadow_rays = traced_shadow_rays;
+	s.traced_shadow_frames = traced_shadow_frames;
 	s.reference = path_traced_reference;
 	s.emissive_lights = emissive_lights;
 	s.update_fraction = update_fraction;
@@ -3276,6 +3278,10 @@ void PXTGI3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_path_traced_reference"), &PXTGI3D::get_path_traced_reference);
 	ClassDB::bind_method(D_METHOD("set_traced_shadows", "enabled"), &PXTGI3D::set_traced_shadows);
 	ClassDB::bind_method(D_METHOD("get_traced_shadows"), &PXTGI3D::get_traced_shadows);
+	ClassDB::bind_method(D_METHOD("set_traced_shadow_rays", "rays"), &PXTGI3D::set_traced_shadow_rays);
+	ClassDB::bind_method(D_METHOD("get_traced_shadow_rays"), &PXTGI3D::get_traced_shadow_rays);
+	ClassDB::bind_method(D_METHOD("set_traced_shadow_frames", "frames"), &PXTGI3D::set_traced_shadow_frames);
+	ClassDB::bind_method(D_METHOD("get_traced_shadow_frames"), &PXTGI3D::get_traced_shadow_frames);
 	ClassDB::bind_method(D_METHOD("set_reflection_mode", "mode"), &PXTGI3D::set_reflection_mode);
 	ClassDB::bind_method(D_METHOD("get_reflection_mode"), &PXTGI3D::get_reflection_mode);
 	ClassDB::bind_method(D_METHOD("set_reflection_roughness_cutoff", "roughness"), &PXTGI3D::set_reflection_roughness_cutoff);
@@ -3310,6 +3316,8 @@ void PXTGI3D::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "cache_history", PROPERTY_HINT_RANGE, "1,256,1"), "set_cache_history", "get_cache_history");
 	ADD_GROUP("Shadows", "");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "traced_shadows"), "set_traced_shadows", "get_traced_shadows");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "traced_shadow_rays", PROPERTY_HINT_RANGE, "1,8,1"), "set_traced_shadow_rays", "get_traced_shadow_rays");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "traced_shadow_frames", PROPERTY_HINT_RANGE, "1,16,1"), "set_traced_shadow_frames", "get_traced_shadow_frames");
 	ADD_GROUP("Traced Meshes", "traced_mesh_");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "traced_mesh_triangles", PROPERTY_HINT_RANGE, "100,100000,100,or_greater"), "set_traced_mesh_triangles", "get_traced_mesh_triangles");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "traced_mesh_full_distance", PROPERTY_HINT_RANGE, "0.5,100,0.5,or_greater,suffix:m"), "set_traced_mesh_full_distance", "get_traced_mesh_full_distance");

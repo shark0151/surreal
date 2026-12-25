@@ -72,6 +72,8 @@ class PXTGI3D : public Node3D {
 	bool multi_bounce = true;
 	bool path_traced_reference = false;
 	bool traced_shadows = true;
+	int traced_shadow_rays = 1;
+	int traced_shadow_frames = 4;
 	// The lights whose shadows this node has the renderer trace instead of mapping (their RenderingServer lights).
 	HashSet<RID> traced_shadow_lights;
 	int update_fraction = 4;
@@ -332,6 +334,10 @@ public:
 	bool get_path_traced_reference() const { return path_traced_reference; }
 	void set_traced_shadows(bool p_value) { traced_shadows = p_value; }
 	bool get_traced_shadows() const { return traced_shadows; }
+	void set_traced_shadow_rays(int p_value) { traced_shadow_rays = CLAMP(p_value, 1, 8); }
+	int get_traced_shadow_rays() const { return traced_shadow_rays; }
+	void set_traced_shadow_frames(int p_value) { traced_shadow_frames = CLAMP(p_value, 1, 16); }
+	int get_traced_shadow_frames() const { return traced_shadow_frames; }
 	void set_reflection_mode(int p_value) {
 		reflection_mode = CLAMP(p_value, 0, 3);
 		update_configuration_warnings();
