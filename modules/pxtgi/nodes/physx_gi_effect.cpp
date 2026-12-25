@@ -456,10 +456,19 @@ int emissive_at(vec3 w) {
 	return -1;
 }
 
-// The light emissive i gives x (normal n) if nothing is in the way, as the GI buffer holds light (irradiance / pi): its
-// glow times the share of x's cosine-weighted hemisphere its faces cover, each cut at x's horizon (Lambert's formula for
-// a polygon, exact for a diffuse surface).
-vec3 emissive_light_exact(vec3 x, vec3 n, int i) {
+)"
+					   R"(
+// The light emissive i gives x (normal n) if nothing is in the way. r_light as the GI buffer holds light (irradiance /
+// pi): its glow times the share of x's cosine-weighted hemisphere its faces cover, each cut at x's horizon (Lambert's
+// formula for a polygon, exact for a diffuse surface). r_reflected, when p_sharpness > 0, as a reflection buffer holds
+// it: its glow averaged over the specular lobe around r (a spherical Gaussian of p_sharpness, as GGX is fitted; p_norm
+// its normalization over 2 pi, lobe_norm), each face a Gaussian of the solid angle and direction its vector form factor
+// gives (as a sphere's, Heitz 2017).
+float lobe_norm(float p_sharpness) {
+	return p_sharpness / (1.0 - exp(-2.0 * p_sharpness));
+}
+
+void emissive_exact(vec3 x, vec3 n, vec3 r, float p_sharpness, float p_norm, int i, out vec3 r_light, out vec3 r_reflected) {
 	bool seen[3];
 	vec3 fc[3];
 	vec3 fu[3];
@@ -467,6 +476,7 @@ vec3 emissive_light_exact(vec3 x, vec3 n, int i) {
 	vec3 fn[3];
 	emissive_faces(x, i, seen, fc, fu, fv, fn);
 	float ff = 0.0;
+	float reflected = 0.0;
 	for (int a = 0; a < 3; a++) {
 		if (!seen[a]) {
 			continue;
@@ -475,38 +485,67 @@ vec3 emissive_light_exact(vec3 x, vec3 n, int i) {
 		vec3 u = fu[a];
 		vec3 v = fv[a];
 		float d2 = dot(to, to);
+		vec3 vff; // the face's vector form factor, uncut
 		if (d2 > 1024.0 * dot(u + v, u + v)) {
 			// Far off, where the exact sum runs out of float precision: area times both cosines over pi d^2.
-			ff += 4.0 * length(u) * length(v) * max(dot(n, to), 0.0) * dot(-to, fn[a]) / (3.14159265 * d2 * d2);
-			continue;
-		}
-		vec3 p0 = to - u - v;
-		vec3 p1 = to + u - v;
-		vec3 p2 = to + u + v;
-		vec3 p3 = to - u + v;
-		float h0 = dot(n, p0);
-		float h1 = dot(n, p1);
-		float h2 = dot(n, p2);
-		float h3 = dot(n, p3);
-		float s;
-		if (min(min(h0, h1), min(h2, h3)) >= 0.0) {
-			// All of it above the horizon (most of the time): nothing to cut.
-			vec3 q0 = normalize(p0);
-			vec3 q1 = normalize(p1);
-			vec3 q2 = normalize(p2);
-			vec3 q3 = normalize(p3);
-			s = dot(n, lambert_edge_vector(q0, q1) + lambert_edge_vector(q1, q2) + lambert_edge_vector(q2, q3) + lambert_edge_vector(q3, q0));
+			vff = to * (4.0 * length(u) * length(v) * dot(-to, fn[a]) / (3.14159265 * d2 * d2));
+			ff += max(dot(n, vff), 0.0);
 		} else {
-			vec3 down = vec3(0.0);
-			vec3 up = vec3(0.0);
-			s = horizon_edge(p0, p1, h0, h1, n, down, up) + horizon_edge(p1, p2, h1, h2, n, down, up) + horizon_edge(p2, p3, h2, h3, n, down, up) + horizon_edge(p3, p0, h3, h0, n, down, up);
-			if (dot(down, down) > 0.0 && dot(up, up) > 0.0) {
-				s += lambert_edge(down, up, n); // along the horizon, closing the part above it
+			vec3 p0 = to - u - v;
+			vec3 p1 = to + u - v;
+			vec3 p2 = to + u + v;
+			vec3 p3 = to - u + v;
+			float h0 = dot(n, p0);
+			float h1 = dot(n, p1);
+			float h2 = dot(n, p2);
+			float h3 = dot(n, p3);
+			bool above = min(min(h0, h1), min(h2, h3)) >= 0.0;
+			if (above || p_sharpness > 0.0) {
+				vec3 q0 = normalize(p0);
+				vec3 q1 = normalize(p1);
+				vec3 q2 = normalize(p2);
+				vec3 q3 = normalize(p3);
+				vff = lambert_edge_vector(q0, q1) + lambert_edge_vector(q1, q2) + lambert_edge_vector(q2, q3) + lambert_edge_vector(q3, q0);
+				vff = dot(vff, to) < 0.0 ? -vff : vff; // its winding either way
+			}
+			if (above) {
+				// All of it above the horizon (most of the time): nothing to cut.
+				ff += abs(dot(n, vff));
+			} else {
+				vec3 down = vec3(0.0);
+				vec3 up = vec3(0.0);
+				float s = horizon_edge(p0, p1, h0, h1, n, down, up) + horizon_edge(p1, p2, h1, h2, n, down, up) + horizon_edge(p2, p3, h2, h3, n, down, up) + horizon_edge(p3, p0, h3, h0, n, down, up);
+				if (dot(down, down) > 0.0 && dot(up, up) > 0.0) {
+					s += lambert_edge(down, up, n); // along the horizon, closing the part above it
+				}
+				ff += abs(s);
 			}
 		}
-		ff += abs(s);
+		float len2 = dot(vff, vff);
+		if (p_sharpness > 0.0 && len2 > 1e-24) {
+			float inv = inversesqrt(len2);
+			vec3 dir = vff * inv;
+			float rise = dot(n, dir);
+			if (rise > 0.0) {
+				// A sphere's form factor is sin^2 of its angular radius, its solid angle 2 pi (1 - cos): as a Gaussian,
+				// of sharpness 2 pi over that.
+				float len = min(len2 * inv, 1.0);
+				float sharp = (1.0 + sqrt(1.0 - len)) / len;
+				float c = dot(dir, r);
+				float sp = sharp * p_sharpness;
+				float m = sqrt(sharp * sharp + p_sharpness * p_sharpness + 2.0 * sp * c);
+				// m - sharp - p_sharpness without the cancellation of large terms.
+				float k = 2.0 * sp * (c - 1.0) / (m + sharp + p_sharpness);
+				float g = exp(k);
+				if (m < 8.0) {
+					g -= exp(k - 2.0 * m);
+				}
+				reflected += g / m * min(rise * 4.0, 1.0);
+			}
+		}
 	}
-	return f.emit_color[i].rgb * ff;
+	r_light = f.emit_color[i].rgb * ff;
+	r_reflected = f.emit_color[i].rgb * (reflected * p_norm);
 }
 )";
 
@@ -520,7 +559,7 @@ struct Primitive {
 	vec4 shape;
 	vec4 albedo;
 	vec4 emission;
-	vec4 glow_lo; // where on the shape the glow is, in its local frame (w 1: set; unset: all of it)
+	vec4 glow_lo; // where on the shape the glow is, in its local frame (w 1: set; 2: on its glowing triangles; unset: all of it)
 	vec4 glow_hi; // w: 1 for a traced skinned mesh
 };
 layout(std430, set = 0, binding = 4) restrict readonly buffer Primitives {
@@ -539,8 +578,8 @@ layout(std430, set = 0, binding = 10) restrict readonly buffer Geometry {
 }
 geo;
 
-// The color of the triangle the last trace hit, plus 1 (a traced skinned mesh's triangles carry their own); zero when
-// it hit something else, or a triangle without one (its shape's albedo).
+// The color of the triangle the last trace hit, plus 1 (a traced mesh's triangles carry their own); zero when it hit
+// something else, or a triangle without one (its shape's albedo). x negative: the triangle glows (-0.25: no color).
 vec3 traced_albedo = vec3(0.0);
 
 // While set, traces see only static bodies' shapes (what a reflection probe's capture can be trusted to hold).
@@ -1486,8 +1525,12 @@ bool sampled_emissive(int p_hit) {
 	return false;
 }
 
-// Whether world point x on shape hit is where its glow is (its glowing surface's box, when it has one).
-bool in_glow(int hit, vec3 x) {
+// Whether world point x on shape hit is where its glow is: its glowing surface's box, when it has one; on a mesh traced
+// where it stands, whether the triangle hit glows (p_triangle).
+bool in_glow(int hit, vec3 x, bool p_triangle) {
+	if (prims.p[hit].glow_lo.w > 1.5) {
+		return p_triangle;
+	}
 	if (prims.p[hit].glow_lo.w < 0.5) {
 		return true;
 	}
@@ -1507,7 +1550,7 @@ float cell_glow(vec3 x, vec3 n) {
 	vec3 c[3], u[3], v[3], fn[3];
 	emissive_faces(x + n * 0.05, e, seen, c, u, v, fn);
 	for (int a = 0; a < 3; a++) {
-		if (seen[a] && dot(fn[a], n) > 0.9 && abs(dot(x - c[a], fn[a])) < 0.05 && in_glow(hit, x)) {
+		if (seen[a] && dot(fn[a], n) > 0.9 && abs(dot(x - c[a], fn[a])) < 0.05 && in_glow(hit, x, true)) {
 			return dot(prims.p[hit].emission.rgb * f.sun_color.w, vec3(0.2126, 0.7152, 0.0722));
 		}
 	}
@@ -1536,9 +1579,11 @@ vec3 world_light(vec3 x, vec3 n, int hit, sampler2D depth_tex, sampler2D color_t
 	reading_for_pixels = from_pixels;
 	// The hit triangle's own color, if it has one (read before any shadow ray traces again).
 	vec3 triangle = traced_albedo;
+	bool triangle_glows = triangle.x < 0.0;
+	triangle.x = abs(triangle.x);
 	// Without with_glow the emissives lit as lights go without their glow here (it would count them twice); every
 	// other one glows as it is hit. Only where on the shape its glow is: a pot's light strip, not the pot.
-	bool glowing_here = prims.p[hit].emission.rgb != vec3(0.0) && in_glow(hit, x);
+	bool glowing_here = prims.p[hit].emission.rgb != vec3(0.0) && in_glow(hit, x, triangle_glows);
 	bool glows = with_glow || !(glow_sampled ? sampled_emissive(hit) : lit_emissive(hit));
 	hit_glow = glows && glowing_here;
 	vec3 albedo = triangle.x > 0.5 ? triangle - 1.0 : prims.p[hit].albedo.rgb;
@@ -2677,6 +2722,8 @@ void main() {
 	for (int i = 0; i < min(f.shadow_lights.w, 4); i++) {
 		emissive_shadow[i] = texelFetch(shadow_mask, ivec3(fp, i), 0).r;
 	}
+	// The other emissives' shadow: the share of their light the shared layer finds reaching.
+	float reaching = f.nee.x >= 0.0 ? texelFetch(shadow_mask, ivec3(fp, int(f.nee.x)), 0).r : 0.0;
 
 	// Reflections: the half-size reflection texels on the same surface around this pixel, blurred more the rougher the
 	// surface; alpha is how many of their rays found something, the rest left to Godot's reflection (probes, sky).
@@ -2753,6 +2800,37 @@ void main() {
 			}
 		}
 	}
+	// The emissives' exact light here, each times its shadow (its own layer, or the share the shared layer finds
+	// reaching), and their reflection where the lobe is left to Godot's sky, which doesn't hold them (the rays and
+	// probes see them): added over the sky with a small alpha, as the ambient light's is.
+	vec3 emitted = vec3(0.0);
+	if (!front && int(f.reflect.z) > 0 && (reaching > 0.0 || max(max(emissive_shadow.x, emissive_shadow.y), max(emissive_shadow.z, emissive_shadow.w)) > 0.0)) {
+		vec3 xw = (f.view_to_world * vec4(p + n * (0.001 + 0.0003 * d), 1.0)).xyz;
+		vec3 nw = normalize(mat3(f.view_to_world) * n);
+		vec3 view = normalize(p);
+		vec3 rw = normalize(mat3(f.view_to_world) * reflect(view, n));
+		float a2 = max(rough * rough, 0.005);
+		a2 *= a2;
+		float sharpness = reflection.a < 0.999 ? clamp(0.5 / (a2 * max(dot(n, -view), 0.05)), 0.1, 1e5) : 0.0;
+		float norm = sharpness > 0.0 ? lobe_norm(sharpness) : 0.0;
+		vec3 glint = vec3(0.0);
+		for (int i = 0; i < int(f.reflect.z); i++) {
+			float shadow = i < int(f.shadow_lights.w) ? emissive_shadow[min(i, 3)] : reaching;
+			if (shadow > 0.0) {
+				vec3 light;
+				vec3 reflected;
+				emissive_exact(xw, nw, rw, sharpness, norm, i, light, reflected);
+				emitted += light * shadow;
+				glint += reflected * shadow;
+			}
+		}
+		glint *= (1.0 - reflection.a) * f.misc.z;
+		float peak = max(glint.r, max(glint.g, glint.b));
+		if (peak > 0.0) {
+			float alpha = max(reflection.a, max(1e-3, peak / 30000.0));
+			reflection = vec4((reflection.rgb * reflection.a + glint) / alpha, alpha);
+		}
+	}
 	imageStore(reflection_buffer, px, round_hits(reflection));
 	if (front) {
 		return;
@@ -2822,25 +2900,7 @@ void main() {
 		imageStore(ambient_buffer, px, vec4(vec3(gi.a), 1.0));
 		return;
 	}
-	// The other emissives: their exact light here, times the share of it the shared layer finds reaching.
-	float reaching = f.nee.x >= 0.0 ? texelFetch(shadow_mask, ivec3(fp, int(f.nee.x)), 0).r : 0.0;
-	if (reaching > 0.0) {
-		vec3 xw = (f.view_to_world * vec4(p + n * (0.001 + 0.0003 * d), 1.0)).xyz;
-		vec3 nw = normalize(mat3(f.view_to_world) * n);
-		for (int i = int(f.shadow_lights.w); i < int(f.reflect.z); i++) {
-			gi.rgb += emissive_light_exact(xw, nw, i) * reaching;
-		}
-	}
-	// The emissives lit as lights: their exact light here, times their shadow at this pixel.
-	if (max(max(emissive_shadow.x, emissive_shadow.y), max(emissive_shadow.z, emissive_shadow.w)) > 0.0) {
-		vec3 xw = (f.view_to_world * vec4(p + n * (0.001 + 0.0003 * d), 1.0)).xyz;
-		vec3 nw = normalize(mat3(f.view_to_world) * n);
-		for (int i = 0; i < min(f.shadow_lights.w, 4); i++) {
-			if (emissive_shadow[i] > 0.0) {
-				gi.rgb += emissive_light_exact(xw, nw, i) * emissive_shadow[i];
-			}
-		}
-	}
+	gi.rgb += emitted;
 	// rgb is premultiplied by the fraction of rays that hit (alpha), so the surface shader's mix with its own ambient
 	// light gives ambient * (1 - alpha) + rgb; light from the emissive samples alone (no ray hit) keeps a small alpha,
 	// enough that rgb stays within half floats.
@@ -3056,8 +3116,10 @@ vec4 path(vec3 x, vec3 n) {
 		}
 		vec3 y = x + dir * t;
 		vec3 triangle = traced_albedo;
+		bool triangle_glows = triangle.x < 0.0;
+		triangle.x = abs(triangle.x);
 		vec3 albedo = triangle.x > 0.5 ? triangle - 1.0 : prims.p[hit].albedo.rgb;
-		if (prims.p[hit].emission.rgb != vec3(0.0) && in_glow(hit, y) && !sampled_emissive(hit)) {
+		if (prims.p[hit].emission.rgb != vec3(0.0) && in_glow(hit, y, triangle_glows) && !sampled_emissive(hit)) {
 			light += weight * prims.p[hit].emission.rgb * f.sun_color.w;
 		}
 		x = y + hn * 0.002;

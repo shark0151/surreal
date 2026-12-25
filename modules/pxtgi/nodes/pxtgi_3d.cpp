@@ -846,10 +846,24 @@ bool may_glow(Node *p_node) {
 	return false;
 }
 
+// The node Godot's visibility_parent makes p_node depend on (set on it or on the nearest Node3D above), or null.
+GeometryInstance3D *visibility_parent_of(Node *p_node) {
+	for (Node3D *n = Object::cast_to<Node3D>(p_node); n != nullptr; n = Object::cast_to<Node3D>(n->get_parent())) {
+		if (!n->get_visibility_parent().is_empty()) {
+			return Object::cast_to<GeometryInstance3D>(n->get_node_or_null(n->get_visibility_parent()));
+		}
+	}
+	return nullptr;
+}
+
+bool has_visibility_range(const GeometryInstance3D *p_node) {
+	return p_node->get_visibility_range_begin() > 0.0f || p_node->get_visibility_range_end() > 0.0f;
+}
+
 // Whether the GI keeps track of a node: a light (which ones it uses is chosen each frame, as lights are often hidden
 // and shown rather than added and removed), a reflection probe, a collision shape of a body (an Area3D's are trigger
-// volumes, not surfaces: they neither block nor bounce light) or a mesh (traced as its triangles, or an emissive
-// outside any body, which gives off light as its bounding box).
+// volumes, not surfaces: they neither block nor bounce light) or a mesh (traced as its triangles, or, when it glows and
+// isn't, as its bounding box outside any body).
 bool is_tracked(const Node *p_node) {
 	if (Object::cast_to<Light3D>(p_node) || Object::cast_to<ReflectionProbe>(p_node)) {
 		return true;
@@ -1254,6 +1268,7 @@ struct SurfaceRead {
 	Ref<Image> image; // its albedo texture's (a mip of at most 512), read over each triangle's UVs
 	Vector2 uv_scale = Vector2(1, 1);
 	Vector2 uv_offset;
+	bool glows = false; // may give off light: its triangles glow with the mesh's emission when hit
 };
 
 // The solid triangle surfaces of a mesh (see-through ones let the light through: left out), read for tracing. False
@@ -1268,6 +1283,7 @@ bool read_surfaces(MeshInstance3D *p_mesh, bool p_skinned, LocalVector<SurfaceRe
 		}
 		const Array arrays = mesh->surface_get_arrays(s);
 		SurfaceRead read;
+		read.glows = !p_skinned && (p_mesh->has_meta(meta_emission()) || material_may_glow(material));
 		read.vertices = arrays[Mesh::ARRAY_VERTEX];
 		read.uvs = arrays[Mesh::ARRAY_TEX_UV];
 		if (p_skinned) {
@@ -1369,13 +1385,16 @@ Color triangle_color(const SurfaceRead &p_read, int p_a, int p_b, int p_c) {
 	return color;
 }
 
-// A mesh with its surfaces' materials, as a key (a mesh tinted by an override is read on its own).
+// A mesh with its surfaces' materials and which of them may glow, as a key (a mesh tinted by an override is read on
+// its own).
 uint64_t mesh_materials_key(MeshInstance3D *p_mesh, uint64_t p_seed) {
 	const Ref<Mesh> mesh = p_mesh->get_mesh();
 	uint64_t key = hash_murmur3_one_64(mesh->get_instance_id(), p_seed);
+	key = hash_murmur3_one_64(p_mesh->has_meta(meta_emission()) ? 1 : 0, key);
 	for (int i = 0; i < mesh->get_surface_count(); i++) {
 		const Ref<Material> material = surface_material(p_mesh, i);
 		key = hash_murmur3_one_64(material.is_valid() ? uint64_t(material->get_instance_id()) : 0, key);
+		key = hash_murmur3_one_64(material_may_glow(material) ? 1 : 0, key);
 	}
 	return MAX(key, uint64_t(1));
 }
@@ -1521,6 +1540,7 @@ uint64_t PXTGI3D::_static_build(MeshInstance3D *p_mesh) {
 	for (int level = 0; level < levels; level++) {
 		Vector<Vector3> corners;
 		LocalVector<Color> colors;
+		LocalVector<bool> glows;
 		for (const SurfaceRead &read : surfaces) {
 			const PackedInt32Array &indices = read.lods[MIN(level, int(read.lods.size()) - 1)];
 			for (int t = 0; t + 2 < indices.size(); t += 3) {
@@ -1534,6 +1554,7 @@ uint64_t PXTGI3D::_static_build(MeshInstance3D *p_mesh) {
 				corners.push_back(read.vertices[b]);
 				corners.push_back(read.vertices[c]);
 				colors.push_back(triangle_color(read, a, b, c));
+				glows.push_back(read.glows);
 			}
 		}
 		if (colors.is_empty()) {
@@ -1551,10 +1572,14 @@ uint64_t PXTGI3D::_static_build(MeshInstance3D *p_mesh) {
 		}
 		build_triangle_tree(items, 0, items.size(), corners, block.nodes, block.triangles);
 		float *tris = block.triangles.ptrw();
+		// A glowing triangle's first w is negative (-0.25 without a color).
 		for (uint32_t k = 0; k < items.size(); k++) {
 			const Color &color = colors[items[k].index];
 			const bool has = color.a > 0.5f;
 			tris[k * 12 + 3] = has ? color.r + 1.0f : 0.0f;
+			if (glows[items[k].index]) {
+				tris[k * 12 + 3] = has ? -tris[k * 12 + 3] : -0.25f;
+			}
 			tris[k * 12 + 7] = has ? color.g + 1.0f : 0.0f;
 			tris[k * 12 + 11] = has ? color.b + 1.0f : 0.0f;
 		}
@@ -1752,7 +1777,7 @@ void PXTGI3D::_restyle_slice(LocalVector<int> &r_changed) {
 		if (look.first == known->first && look.second == known->second) {
 			return;
 		}
-		if ((look.second.get_luminance() > 0.0f) != (known->second.get_luminance() > 0.0f) && (index == nullptr || !shapes[*index].may_glow)) {
+		if ((look.second.get_luminance() > 0.0f) != (known->second.get_luminance() > 0.0f) && (index == nullptr || !(shapes[*index].may_glow || shapes[*index].glow_traced))) {
 			tracked_changed = true;
 		}
 		if (lets_light_through(look) != lets_light_through(*known)) {
@@ -1761,7 +1786,7 @@ void PXTGI3D::_restyle_slice(LocalVector<int> &r_changed) {
 		*known = look;
 		if (index) {
 			shapes[*index].albedo = look.first;
-			shapes[*index].emission = shapes[*index].traced >= 0 || shapes[*index].mesh_levels ? Color(0, 0, 0) : look.second;
+			shapes[*index].emission = shapes[*index].traced >= 0 || shapes[*index].glow_traced ? Color(0, 0, 0) : look.second;
 			r_changed.push_back(*index);
 		}
 	};
@@ -1783,7 +1808,7 @@ MeshInstance3D *PXTGI3D::_emissive_mesh(int p_index, int &r_surface) const {
 		return nullptr;
 	}
 	MeshInstance3D *mesh = nullptr;
-	if (entry.mesh_proxy) {
+	if (entry.mesh_proxy || entry.mesh_levels) {
 		mesh = Object::cast_to<MeshInstance3D>(node);
 	} else if (node->get_parent() != nullptr && !node->get_parent()->has_meta(meta_emission())) {
 		mesh = body_mesh(node->get_parent());
@@ -1973,8 +1998,7 @@ void PXTGI3D::_rescan() {
 		E.value.share /= float(MAX(root_triangles[E.value.root], 1));
 	}
 	// The other meshes traced as their triangles where they stand: every one not kept out of GI nor told not to
-	// (static_root), but those that glow or may (an emissive keeps its own sampling, on its shape or box) and this
-	// node's own debug view.
+	// (static_root), but this node's own debug view. A glowing one glows where its glowing surfaces' triangles are hit.
 	struct StaticFound {
 		uint64_t base = 0;
 		ObjectID root;
@@ -1988,7 +2012,7 @@ void PXTGI3D::_rescan() {
 			continue;
 		}
 		static_nodes.insert(id);
-		const uint64_t base = may_glow(mesh) ? 0 : _static_build(mesh);
+		const uint64_t base = _static_build(mesh);
 		if (base == 0) {
 			continue;
 		}
@@ -2049,8 +2073,6 @@ void PXTGI3D::_rescan() {
 				entry.geometry_type = 5;
 				entry.geometry_key = static_level_key(found->base, found->level);
 				entry.local_bounds = geometry_blocks[entry.geometry_key].bounds;
-				entry.emission = Color(0, 0, 0);
-				entry.may_glow = false;
 				const CollisionObject3D *body = traced_body(mesh);
 				entry.fixed = body == nullptr || (Object::cast_to<StaticBody3D>(body) && !Object::cast_to<AnimatableBody3D>(body));
 				entry_of.insert(id, shapes.size());
@@ -2094,6 +2116,12 @@ void PXTGI3D::_rescan() {
 				}
 			}
 			entry.fixed = Object::cast_to<StaticBody3D>(cs->get_parent()) && !Object::cast_to<AnimatableBody3D>(cs->get_parent());
+			// A shape left of a body whose look's mesh is traced: that mesh glows, not this.
+			if (MeshInstance3D *drawn = body_mesh(body); drawn != nullptr && static_found.has(drawn->get_instance_id())) {
+				entry.glow_traced = true;
+				entry.emission = Color(0, 0, 0);
+				entry.may_glow = false;
+			}
 			bool cut = false;
 			if (cs->get_shape().is_valid()) {
 				if (Object::cast_to<ConcavePolygonShape3D>(cs->get_shape().ptr())) {
@@ -2121,6 +2149,14 @@ void PXTGI3D::_rescan() {
 		entry_of.insert(id, shapes.size());
 		shapes.push_back(entry);
 	}
+	// Those with a visibility range (read each frame, as it can be set at any time) or a visibility parent.
+	for (ShapeEntry &entry : shapes) {
+		if (GeometryInstance3D *node = ObjectDB::get_instance<GeometryInstance3D>(entry.shape_node)) {
+			GeometryInstance3D *parent = visibility_parent_of(node);
+			entry.range_parent = parent ? parent->get_instance_id() : ObjectID();
+			entry.ranged = true;
+		}
+	}
 	body_entries.clear();
 	proxy_entries.clear();
 	// Those that glow, and those that may (a lamp switched off by its emission energy): switched on, it's among them.
@@ -2136,6 +2172,9 @@ void PXTGI3D::_rescan() {
 	for (int i : emissive_entries) {
 		ShapeEntry &entry = shapes[i];
 		entry.glow_region_set = false;
+		if (entry.mesh_levels) {
+			continue; // its triangles say where it glows
+		}
 		Transform3D mesh_frame;
 		AABB surface_box;
 		Transform3D shape_frame;
@@ -2279,6 +2318,9 @@ bool PXTGI3D::_entry_frame(int p_index, Transform3D &r_to_world, AABB &r_local) 
 // disabled).
 bool PXTGI3D::_shape_frame(int p_index, Transform3D &r_to_world, float &r_type, Vector3 &r_extents) const {
 	const ShapeEntry &entry = shapes[p_index];
+	if (entry.range_hidden) {
+		return false;
+	}
 	float type = 0.0f;
 	Vector3 extents;
 	Transform3D to_world;
@@ -2370,7 +2412,7 @@ void PXTGI3D::_pack_entry(int p_index, const Transform3D &p_to_world, float p_ty
 	p[24] = lo.x;
 	p[25] = lo.y;
 	p[26] = lo.z;
-	p[27] = entry.glow_region_set ? 1.0f : 0.0f;
+	p[27] = entry.mesh_levels ? 2.0f : (entry.glow_region_set ? 1.0f : 0.0f); // 2: where its triangles glow
 	p[28] = hi.x;
 	p[29] = hi.y;
 	p[30] = hi.z;
@@ -2418,6 +2460,53 @@ static bool moved_bodies_reported() {
 // tree; otherwise only the shapes on bodies PhysX moved are rewritten, placed from the bodies' poses (and a slice of
 // every shape each frame from its node, to catch bodies moved outside the simulation and shapes edited, hidden or
 // disabled) and the tree is refit around them, rebuilt after a while of motion to stay tight.
+// As Godot culls p_node by its visibility range and parent from p_eye: -1 hidden (too far, or by its parent), 1 hidden
+// too close (its visibility children show), 0 shown, 2 shown fading. Fading counts as shown, as both levels are drawn.
+int PXTGI3D::_range_state(Node *p_node, const Vector3 &p_eye, HashMap<ObjectID, int> &r_known) {
+	GeometryInstance3D *node = Object::cast_to<GeometryInstance3D>(p_node);
+	if (node == nullptr) {
+		return 0;
+	}
+	const ObjectID id = node->get_instance_id();
+	if (const int *known = r_known.getptr(id)) {
+		return *known;
+	}
+	r_known.insert(id, -1); // a cycle hides, as Godot refuses it
+	GeometryInstance3D *parent = visibility_parent_of(node);
+	if (parent != nullptr && parent != node) {
+		const int above = _range_state(parent, p_eye, r_known);
+		if (above != 1 && above != 2) {
+			return -1;
+		}
+	}
+	int state = 0;
+	if (has_visibility_range(node)) {
+		const AABB box = node->get_custom_aabb().has_volume() ? node->get_custom_aabb() : node->get_aabb();
+		const float distance = p_eye.distance_to(node->get_global_transform().xform(box).get_center());
+		const float begin = node->get_visibility_range_begin();
+		const float end = node->get_visibility_range_end();
+		const bool fades = node->get_visibility_range_fade_mode() != GeometryInstance3D::VISIBILITY_RANGE_FADE_DISABLED;
+		float begin_offset = -node->get_visibility_range_begin_margin();
+		float end_offset = node->get_visibility_range_end_margin();
+		// Without fading the margins are hysteresis: shown, it stays shown out to them; hidden, in to them.
+		const bool *was = range_shown.getptr(id);
+		if (!fades && !(was && *was)) {
+			begin_offset = -begin_offset;
+			end_offset = -end_offset;
+		}
+		if (end > 0.0f && distance > end + end_offset) {
+			state = -1;
+		} else if (begin > 0.0f && distance < begin + begin_offset) {
+			state = 1;
+		} else if (fades && ((end > 0.0f && distance > end - end_offset) || (begin > 0.0f && distance < begin - begin_offset))) {
+			state = 2;
+		}
+		range_shown[id] = state == 0 || state == 2;
+	}
+	r_known[id] = state;
+	return state;
+}
+
 void PXTGI3D::_update_primitives(PhysXGIEffect::Snapshot &r_snapshot, const Vector3 &p_eye) {
 	constexpr int PF = PhysXGIEffect::PRIMITIVE_FLOATS;
 	bool rebuild = false;
@@ -2430,6 +2519,20 @@ void PXTGI3D::_update_primitives(PhysXGIEffect::Snapshot &r_snapshot, const Vect
 	}
 	if (rebuild) {
 		movers.clear(); // the shapes are numbered anew
+	}
+	// The meshes Godot doesn't draw from here by their visibility ranges (HLOD): left out while so.
+	HashMap<ObjectID, int> range_known;
+	for (ShapeEntry &entry : shapes) {
+		if (!entry.ranged) {
+			continue;
+		}
+		GeometryInstance3D *node = ObjectDB::get_instance<GeometryInstance3D>(entry.shape_node);
+		if (node == nullptr || (entry.range_parent.is_null() && !has_visibility_range(node))) {
+			entry.range_hidden = false;
+			continue;
+		}
+		const int state = _range_state(node, p_eye, range_known);
+		entry.range_hidden = state != 0 && state != 2;
 	}
 	// Each traced mesh at the level its distance calls for: laid out again when one changes.
 	bool relaid = false;
@@ -2474,7 +2577,7 @@ void PXTGI3D::_update_primitives(PhysXGIEffect::Snapshot &r_snapshot, const Vect
 	// keeps its last pose, and its shape goes untraced.
 	bool skinned = false;
 	for (ShapeEntry &entry : shapes) {
-		if (entry.traced < 0) {
+		if (entry.traced < 0 || entry.range_hidden) {
 			continue;
 		}
 		TracedMesh &traced = traced_meshes[entry.traced];
