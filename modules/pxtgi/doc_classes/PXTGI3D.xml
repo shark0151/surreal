@@ -55,7 +55,7 @@
 			The most steps a fog ray is marched in, from [code]2[/code] to [code]16[/code]; shorter rays take fewer (one per half meter). Each step takes the lights' share there (a shadow ray to each omni and spot light that lights the fog); the GI is taken once per two steps. More steps give sharper shafts along the view and cost about as much more.
 		</member>
 		<member name="fog_sun_map" type="int" setter="set_fog_sun_map" getter="get_fog_sun_map" default="512">
-			The side, in texels of 12.5 cm, of the map of where the sun's light reaches, traced each frame over a square around the camera for the fog's sun shafts: [code]256[/code] (32 m across), [code]512[/code] (64 m) or [code]1024[/code] (128 m). Past the map, the fog traces a shadow ray to the sun at each step instead, which costs more per step. [code]0[/code] (Off) traces the sun at every step everywhere. Only drawn when the sun lights the fog ([member Light3D.light_volumetric_fog_energy] above 0).
+			The side, in texels of 12.5 cm, of the map of where the sun's light reaches, traced each frame over a square around the camera for the fog's sun shafts (only where the view sees fog): [code]256[/code] (32 m across), [code]512[/code] (64 m) or [code]1024[/code] (128 m). Past the map, the fog traces a shadow ray to the sun at each step instead, which costs more per step. [code]0[/code] (Off) traces the sun at every step everywhere. Only drawn when the sun lights the fog ([member Light3D.light_volumetric_fog_energy] above 0).
 		</member>
 		<member name="intensity" type="float" setter="set_intensity" getter="get_intensity" default="1.0">
 			How strong the bounce light is: [code]1.0[/code] is physically based; higher brightens it artistically.
