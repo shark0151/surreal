@@ -121,6 +121,11 @@ class PXTGI3D : public Node3D {
 		uint64_t mesh_levels = 0;
 		int level = 0;
 		ObjectID root;
+		bool glow_traced = false; // a shape whose body's glowing mesh is traced: its glow is the mesh's, not its own
+		// A mesh with a visibility range or parent (HLOD): left out while Godot doesn't draw it at this distance.
+		bool ranged = false;
+		bool range_hidden = false;
+		ObjectID range_parent;
 	};
 	// A shown skinned mesh, traced as its triangles (unless a "pxtgi_traced" false says not to), at a level of detail
 	// picked by its character's distance from the camera: skinned on the CPU into world space when its pose changes, its
@@ -179,6 +184,8 @@ class PXTGI3D : public Node3D {
 	HashMap<uint64_t, LocalVector<int>> static_levels; // a mesh's triangles at each level, by _static_build's key (empty: none)
 	static uint64_t static_level_key(uint64_t p_base, int p_level) { return hash_murmur3_one_64(uint64_t(p_level), p_base); }
 	uint64_t _static_build(MeshInstance3D *p_mesh);
+	HashMap<ObjectID, bool> range_shown; // each ranged node's last state, for the margins' hysteresis
+	int _range_state(Node *p_node, const Vector3 &p_eye, HashMap<ObjectID, int> &r_known);
 	Vector<float> geometry;
 	uint64_t geometry_version = 0;
 	HashMap<uint64_t, Vector2i> geometry_placed; // where each block is in geometry: ShapeEntry's geometry_a, geometry_b
