@@ -3505,19 +3505,21 @@ void main() {
 				vec3 reach_side = side_v * max(radius, 2.0 * pixel);
 				area = 3.14159265 * (max(radius * stretch, 2.0 * pixel) / pixel + 3.5) * (max(radius, 2.0 * pixel) / pixel + 3.5);
 				// About as many taps as their 7x7 pixels fit side by side in the area, this pixel's among them: more would
-				// share them.
+				// share them. In pairs on opposite sides, a pair taken only if both lie on this surface: a shadow that
+				// changes evenly across the taps keeps its value here, also beside a contact (only those along it count).
 				int tap_count = clamp(int(area / 49.0) - 1, 0, TAPS);
-				for (int k0 = 0; k0 < tap_count; k0 += 4) {
+				int pairs = (tap_count + 1) / 2;
+				for (int k0 = 0; k0 < pairs; k0 += 2) {
 					ivec2 qi[4];
 					bool tap_on[4];
 					uint g[4];
 					vec4 q[4];
 					for (int j = 0; j < 4; j++) {
-						int k = k0 + j;
+						int k = k0 + (j >> 1);
 						float a = spin + float(k) * 2.3999632;
-						float u = sqrt((float(k) + 0.5) / float(tap_count));
+						float u = sqrt((float(k) + 0.5) / float(pairs)) * ((j & 1) == 0 ? 1.0 : -1.0);
 						vec2 qp = pixel_from_view(p + (reach_along * cos(a) + reach_side * sin(a)) * u, f.proj_info);
-						tap_on[j] = k < tap_count && on_screen(qp);
+						tap_on[j] = k < pairs && on_screen(qp);
 						qi[j] = clamp(ivec2(qp), ivec2(0), f.sizes.xy - 1);
 						g[j] = texelFetch(guide_tex, qi[j], 0).r;
 						q[j] = texelFetch(sums_tex, ivec3(qi[j], s), 0);
@@ -3526,11 +3528,14 @@ void main() {
 						float qz = unpackHalf2x16(g[j]).x;
 						vec3 qs = view_from_linear(vec2(qi[j]), qz, f.proj_info);
 						// On this surface: near its plane (a curved one leaves it a little further out), facing the same way.
-						if (tap_on[j] && qz > 0.0 && abs(dot(n, qs - p)) <= 0.003 * -p.z + 0.05 * length(qs - p) && dot(guide_normal(g[j]), n) >= 0.8) {
-							sum += q[j].x;
-							weight += q[j].y;
-							weight2 += q[j].w;
-							taps += 1.0;
+						tap_on[j] = tap_on[j] && qz > 0.0 && abs(dot(n, qs - p)) <= 0.003 * -p.z + 0.05 * length(qs - p) && dot(guide_normal(g[j]), n) >= 0.8;
+					}
+					for (int j = 0; j < 4; j += 2) {
+						if (tap_on[j] && tap_on[j + 1]) {
+							sum += q[j].x + q[j + 1].x;
+							weight += q[j].y + q[j + 1].y;
+							weight2 += q[j].w + q[j + 1].w;
+							taps += 2.0;
 						}
 					}
 				}
