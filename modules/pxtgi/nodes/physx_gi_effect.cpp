@@ -4617,6 +4617,35 @@ void sun_frame() {
 	sun_corner = (floor(vec2(dot(eye, sun_u), dot(eye, sun_v)) / SUN_MAP_TEXEL) - float(SUN_MAP_SIZE / 2)) * SUN_MAP_TEXEL;
 }
 
+// How far along l from x the lowest point the fog reads on the line through x along l lies: the view frustum out to the
+// fog's length, grown by two texels for the four sun_reaches gathers around a point. Above 1e29: it reads none of it.
+float sun_column_lowest(vec3 x, vec3 l) {
+	vec3 o = (f.world_to_view * vec4(x, 1.0)).xyz;
+	vec3 d = mat3(f.world_to_view) * l;
+	vec3 c0 = view_from_linear(vec2(-0.5), 1.0, f.proj_info);
+	vec3 c1 = view_from_linear(vec2(f.sizes.xy) - 0.5, 1.0, f.proj_info);
+	vec2 lo = min(c0.xy, c1.xy);
+	vec2 hi = max(c0.xy, c1.xy);
+	// The frustum's planes, n . p <= w in view space.
+	vec4 planes[6] = vec4[](vec4(0.0, 0.0, 1.0, 0.0), vec4(0.0, 0.0, -1.0, pc.fog.z), vec4(1.0, 0.0, hi.x, 0.0), vec4(-1.0, 0.0, -lo.x, 0.0), vec4(0.0, 1.0, hi.y, 0.0), vec4(0.0, -1.0, -lo.y, 0.0));
+	float s0 = -1e30;
+	float s1 = 1e30;
+	for (int i = 0; i < 6; i++) {
+		float g = dot(planes[i].xyz, o) - planes[i].w - 2.0 * SUN_MAP_TEXEL * length(planes[i].xyz);
+		float h = dot(planes[i].xyz, d);
+		if (abs(h) < 1e-6) {
+			if (g > 0.0) {
+				return 1e30;
+			}
+		} else if (h > 0.0) {
+			s1 = min(s1, -g / h);
+		} else {
+			s0 = max(s0, -g / h);
+		}
+	}
+	return s0 <= s1 ? s0 : 1e30;
+}
+
 // How much of the sun's light reaches world point x by the sun map (its four texels around x, each in or out); -1
 // past the map.
 float sun_reaches(vec3 x) {
@@ -4697,12 +4726,16 @@ vec3 fog_source(vec3 x, vec3 d, vec2 xi, vec3 p_gi) {
 	return light * pc.scattering.rgb + pc.emission.rgb;
 }
 
-// The fog over a stretch of length p_length from step source p_source on, added to p_acc (rgb: the light sent toward the
-// camera, a: the share of what's behind that gets through), as Godot's fog integrates it.
-void fog_step(inout vec4 p_acc, vec3 p_source, float p_length) {
+// The fog over a stretch of length p_length lit by p_source, as Godot's fog integrates it: rgb, the light it sends
+// toward the camera; a, the share of what's behind that gets through.
+vec4 fog_segment(vec3 p_source, float p_length) {
 	float through = exp(-pc.fog.x * p_length);
-	p_acc.rgb += (p_source - p_source * through) / max(pc.fog.x, 1e-5) * p_acc.a;
-	p_acc.a *= through;
+	return vec4((p_source - p_source * through) / max(pc.fog.x, 1e-5), through);
+}
+
+// Fog p_back seen through fog p_front.
+vec4 fog_after(vec4 p_front, vec4 p_back) {
+	return vec4(p_front.rgb + p_back.rgb * p_front.a, p_front.a * p_back.a);
 }
 
 // How far along a ray p_far long the fog has let through a p_share of what it lets through over all of it: steps an
@@ -4723,54 +4756,89 @@ float pattern(ivec2 t) {
 	return float(bayer[(t.y & 3) * 4 + (t.x & 3)]);
 }
 
-void main() {
-	ivec2 t = ivec2(gl_GlobalInvocationID.xy);
-	if (any(greaterThanEqual(t, pc.size.xy))) {
-		return;
-	}
-	vec3 eye = f.view_to_world[3].xyz;
-	sun_frame();
-	if (pc.size.z < 0) {
-		// A sun map texel: traced down from where its ray enters the box around every shape.
-		vec3 l = f.sun_direction.xyz;
-		vec2 at = sun_corner + (vec2(t) + 0.5) * SUN_MAP_TEXEL;
-		vec3 x = sun_u * at.x + sun_v * at.y + l * dot(eye, l);
-		float up = scene_exit(x, l);
-		float reach = up + scene_exit(x, -l);
-		vec3 n;
-		int hit = trace_world(x + l * up, -l, reach, n);
-		imageStore(sun_map_out, t, vec4(hit >= 0 ? dot(x, l) + up - reach : -1e30));
-		return;
-	}
-	float offset = (pattern(t) + 0.5) / 16.0;
-	float turn = pattern(t.yx + ivec2(1, 2)) / 16.0;
-	if (pc.size.z > 0) {
-		// A map column, through its slices up to the surface its middle pixel shows: a step each, the light so far at
-		// each slice's depth (none added past the surface, so none from behind a wall).
+// A map column, through its slices up to the surface its middle pixel shows, the light so far at each slice's depth
+// (none added past the surface, so none from behind a wall). A group holds four columns of 16 threads, each thread two
+// slices sharing one GI lookup; the slices' fog is summed front to back across the column's threads.
+const uint COLUMN_PAIRS = 16u; // PhysXGIView::FOG_MAP_SLICES / 2
+shared vec4 column_sums[64];
+
+void fog_column(vec3 eye) {
+	uint lane = gl_LocalInvocationIndex;
+	uint pair = lane % COLUMN_PAIRS;
+	ivec2 t = ivec2(gl_WorkGroupID.x * (64u / COLUMN_PAIRS) + lane / COLUMN_PAIRS, gl_WorkGroupID.y);
+	bool inside = all(lessThan(t, pc.size.xy));
+	int k = int(pair) * 2;
+	vec4 near = vec4(0.0, 0.0, 0.0, 1.0);
+	vec4 far = vec4(0.0, 0.0, 0.0, 1.0);
+	if (inside) {
+		float offset = (pattern(t) + 0.5) / 16.0;
+		float turn = pattern(t.yx + ivec2(1, 2)) / 16.0;
 		vec2 px = (vec2(t) + 0.5) / vec2(pc.size.xy) * vec2(f.sizes.xy) - 0.5;
 		float depth = texelFetch(depth_tex, clamp(ivec2(px + 0.5), ivec2(0), f.sizes.xy - 1), 0).r;
 		float surface = depth > 0.0 ? linear_depth(depth, f.clip.x, f.clip.y) : pc.fog.z;
 		vec3 per_z = mat3(f.view_to_world) * view_from_linear(px, 1.0, f.proj_info);
 		float along = length(per_z);
-		vec4 acc = vec4(0.0, 0.0, 0.0, 1.0);
-		float z_from = 0.0;
-		vec3 gi = vec3(0.0);
-		for (int k = 0; k < pc.size.z; k++) {
-			float z_to = min(slice_depth(k), surface);
-			if (z_to > z_from) {
-				vec2 xi = fract(vec2(offset, turn) + float(k) * vec2(0.7548776662, 0.5698402910));
-				float z = mix(z_from, z_to, offset);
-				if ((k & 1) == 0) {
-					float z_next = min(slice_depth(min(k + 1, pc.size.z - 1)), surface);
-					gi = volume_at(eye + per_z * (z_next > z_to ? 0.5 * (z + mix(z_to, z_next, offset)) : z));
-				}
-				fog_step(acc, fog_source(eye + per_z * z, per_z / along, xi, gi), (z_to - z_from) * along);
-				z_from = z_to;
+		float z_from = k == 0 ? 0.0 : min(slice_depth(k - 1), surface);
+		float z_mid = min(slice_depth(k), surface);
+		float z_to = min(slice_depth(k + 1), surface);
+		if (z_mid > z_from) {
+			float z = mix(z_from, z_mid, offset);
+			vec3 gi = volume_at(eye + per_z * (z_to > z_mid ? 0.5 * (z + mix(z_mid, z_to, offset)) : z));
+			vec2 xi = fract(vec2(offset, turn) + float(k) * vec2(0.7548776662, 0.5698402910));
+			near = fog_segment(fog_source(eye + per_z * z, per_z / along, xi, gi), (z_mid - z_from) * along);
+			if (z_to > z_mid) {
+				xi = fract(vec2(offset, turn) + float(k + 1) * vec2(0.7548776662, 0.5698402910));
+				far = fog_segment(fog_source(eye + per_z * mix(z_mid, z_to, offset), per_z / along, xi, gi), (z_to - z_mid) * along);
 			}
-			imageStore(fog_map, ivec3(t, k), clamp(acc, vec4(0.0), vec4(65504.0)));
 		}
+	}
+	vec4 sum = fog_after(near, far);
+	column_sums[lane] = sum;
+	for (uint d = 1u; d < COLUMN_PAIRS; d <<= 1u) {
+		barrier();
+		vec4 front = pair >= d ? column_sums[lane - d] : vec4(0.0, 0.0, 0.0, 1.0);
+		barrier();
+		sum = fog_after(front, sum);
+		column_sums[lane] = sum;
+	}
+	barrier();
+	vec4 before = pair > 0u ? column_sums[lane - 1u] : vec4(0.0, 0.0, 0.0, 1.0);
+	if (inside) {
+		imageStore(fog_map, ivec3(t, k), clamp(fog_after(before, near), vec4(0.0), vec4(65504.0)));
+		imageStore(fog_map, ivec3(t, k + 1), clamp(sum, vec4(0.0), vec4(65504.0)));
+	}
+}
+
+void main() {
+	vec3 eye = f.view_to_world[3].xyz;
+	sun_frame();
+	if (pc.size.z > 0) {
+		fog_column(eye);
 		return;
 	}
+	ivec2 t = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(t, pc.size.xy))) {
+		return;
+	}
+	if (pc.size.z < 0) {
+		// A sun map texel: traced down from where its ray enters the box around every shape, as far as the fog reads
+		// (the rest is never read: left as it is).
+		vec3 l = f.sun_direction.xyz;
+		vec2 at = sun_corner + (vec2(t) + 0.5) * SUN_MAP_TEXEL;
+		vec3 x = sun_u * at.x + sun_v * at.y + l * dot(eye, l);
+		float lowest = sun_column_lowest(x, l);
+		if (lowest > 1e29) {
+			return;
+		}
+		float up = scene_exit(x, l);
+		float reach = min(up + scene_exit(x, -l), up - lowest);
+		vec3 n;
+		int hit = reach > 0.0 ? trace_world(x + l * up, -l, reach, n) : -1;
+		imageStore(sun_map_out, t, vec4(hit >= 0 ? dot(x, l) + up - reach : -1e30));
+		return;
+	}
+	float offset = (pattern(t) + 0.5) / 16.0;
+	float turn = pattern(t.yx + ivec2(1, 2)) / 16.0;
 	// A screen texel: its middle pixel's ray, up to the surface it shows (the sky: the fog's length), in steps that each
 	// add an equal share. The GI volume's light changes slowly: taken once per two steps, between them (as the map's,
 	// once per two slices).
@@ -4791,7 +4859,7 @@ void main() {
 			gi = volume_at(eye + per_z / along * equal_share((float(k) + (k + 1 < steps ? 0.5 : 0.0) + offset) / float(steps), far));
 		}
 		float to = equal_share(float(k + 1) / float(steps), far);
-		fog_step(acc, fog_source(eye + per_z / along * equal_share((float(k) + offset) / float(steps), far), per_z / along, xi, gi), to - from);
+		acc = fog_after(acc, fog_segment(fog_source(eye + per_z / along * equal_share((float(k) + offset) / float(steps), far), per_z / along, xi, gi), to - from));
 		from = to;
 	}
 	imageStore(fog_out, t, clamp(acc, vec4(0.0), vec4(65504.0)));
@@ -6072,7 +6140,9 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			march.size[1] = map_size.y;
 			march.size[2] = PhysXGIView::FOG_MAP_SLICES;
 			march.size[3] = map_scale;
-			_dispatch(rd, PASS_FOG, fog_uniforms, map_size, &march, sizeof(march));
+			// The map pass's groups hold four columns of 16 threads, two slices each.
+			static_assert(PhysXGIView::FOG_MAP_SLICES == 32);
+			_dispatch(rd, PASS_FOG, fog_uniforms, Size2i((map_size.x + 3) / 4 * 8, map_size.y * 8), &march, sizeof(march));
 			const int32_t blur[4] = { fog_size.x, fog_size.y, 0, 0 };
 			_dispatch(rd, PASS_FOG_BLUR, { sampled(0, nearest_sampler, v.fog_raw), sampled(1, nearest_sampler, v.fog_depth[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, v.fog_screen[v.current]) }, fog_size, blur, sizeof(blur));
 			v.fog_drawn[v.current] = true;
