@@ -77,6 +77,7 @@ class PXTGI3D : public Node3D {
 	int update_fraction = 4;
 	int trace_resolution = 2;
 	int rays_per_texel = 25;
+	int new_probe_rays = 32;
 	int emissive_lights = 0;
 	float filter_width = 1.0f;
 	int cache_history = 32;
@@ -317,6 +318,8 @@ public:
 	int get_trace_resolution() const { return trace_resolution; }
 	void set_rays_per_texel(int p_value) { rays_per_texel = CLAMP(p_value, 1, 128); }
 	int get_rays_per_texel() const { return rays_per_texel; }
+	void set_new_probe_rays(int p_value);
+	int get_new_probe_rays() const { return new_probe_rays; }
 	void set_emissive_lights(int p_value) { emissive_lights = CLAMP(p_value, 0, PhysXGIEffect::Snapshot::MAX_EMISSIVE_LIGHTS); }
 	int get_emissive_lights() const { return emissive_lights; }
 	void set_filter_width(float p_value) { filter_width = CLAMP(p_value, 0.0f, 8.0f); }
