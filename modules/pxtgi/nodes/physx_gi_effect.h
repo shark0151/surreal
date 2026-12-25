@@ -299,6 +299,7 @@ private:
 		PASS_FOG,
 		PASS_FOG_BLUR,
 		PASS_VOLUME_FILTER,
+		PASS_ALONG,
 		PASS_COUNT,
 	};
 	static constexpr uint32_t REFERENCE_PATHS = 4096; // per pixel, then the reference stops tracing
