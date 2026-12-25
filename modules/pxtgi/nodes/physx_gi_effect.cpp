@@ -1838,7 +1838,7 @@ vec3 emissive_point(vec3 x, vec3 n, vec2 xi, int i, out vec3 r_dir, out float r_
 	float d2 = max(dot(to, to), 1e-8);
 	float dist = sqrt(d2);
 	vec3 l = to / dist;
-	float cos_x = dot(n, l);
+	float cos_x = n == vec3(0.0) ? 1.0 : dot(n, l); // n zero: a point on no surface (a probe)
 	float cos_e = dot(f_n[a], -l);
 	if (cos_x <= 0.0 || cos_e <= 0.0) {
 		return vec3(0.0);
@@ -4184,8 +4184,8 @@ void main() {
 	// PASS_VOLUME: the GI volume the transparent surfaces and the volumetric fog take (RenderSceneBuffersRD::gi_volume):
 	// probes on nested grids around the camera, each level's spacing four times the last's, lattice point c at
 	// (c + 0.5) x spacing (off the planes the floors are often on). Each probe's rays a frame, over the sphere, take what
-	// world_light gives (the sky past the scene) into its running means: the light arriving, and its luminance's
-	// direction. One inside a shape (a ray back toward it from along one of its rays meets a surface) is left out. A
+	// world_light gives (the sky past the scene), plus the emissives' light from a point picked on one of them, into its
+	// running means: the light arriving, and its luminance's direction. One inside a shape (a ray back toward it from along one of its rays meets a surface) is left out. A
 	// level's probes take their rays every few frames (the coarser, the fewer), a workgroup at a time, and a shadow ray
 	// to each of the first four lights with traced shadows (their running share of the light reaching the probe). Its reach
 	// along each axis, up to a spacing (a ray an update, all six while it's new), lets those taking the volume leave out
@@ -4337,8 +4337,12 @@ void main() {
 	float inside = 0.0;
 	uint h = hash_u(index ^ 0x9e3779b9u);
 	// A new probe's extra rays are traced by the whole workgroup, a new probe at a time (no lane idles on another's).
+	// With emissives in the scene, each ray also takes their light from a point picked on one of them.
+	bool sample_emissives = f.reflect.z > 0.0;
+	glow_sampled = sample_emissives;
 	uint young_rays = uint(pc.screen.z);
-	uint per_batch = 64u / max(young_rays, 1u);
+	uint young_span = max(young_rays, 1u);
+	uint per_batch = 64u / young_span;
 	bool young = had_rays == 0.0 && rays > 0 && young_rays > 0u;
 	uint lane = gl_LocalInvocationIndex;
 	if (lane == 0u) {
@@ -4356,11 +4360,11 @@ void main() {
 	for (uint k = 0u; k < uint(rays) + (youngs + per_batch - 1u) / per_batch; k++) {
 		bool own = k < uint(rays);
 		uint batch = own ? 0u : k - uint(rays);
-		uint y = min(batch * per_batch + lane / young_rays, youngs - 1u);
+		uint y = min(batch * per_batch + lane / young_span, youngs - 1u);
 		vec3 origin = own ? x : young_at[y];
 		uint hk = own ? h : young_hash[y];
 		// Over the sphere, low-discrepancy over frames (the extra rays: the sequence's negative end).
-		float n = own ? float((f.cache.x / period) * uint(rays) + k) : -1.0 - float(lane % young_rays);
+		float n = own ? float((f.cache.x / period) * uint(rays) + k) : -1.0 - float(lane % young_span);
 		float u = fract(float(hk & 0xffffu) / 65536.0 + n * 0.7548776662);
 		float phi = 6.2831853 * fract(float(hk >> 16u) / 65536.0 + n * 0.5698402910);
 		float z = 1.0 - 2.0 * u;
@@ -4371,7 +4375,7 @@ void main() {
 		int hit = trace_world(origin, d, far, wn);
 		vec3 light = vec3(0.0);
 		if (hit >= 0 && dot(wn, d) < 0.0) {
-			light = world_light(origin + d * far, wn, hit, depth_tex, color_tex, false, true, false);
+			light = world_light(origin + d * far, wn, hit, depth_tex, color_tex, false, !sample_emissives, false);
 		} else if (hit < 0) {
 			float exit = scene_exit(origin, d);
 			if (exit <= f.ambient.w || !blocked(origin + d * f.ambient.w, d, exit - f.ambient.w)) {
@@ -4384,18 +4388,36 @@ void main() {
 			inside = hit >= 0 && dot(wn, d) >= 0.0 ? 1.0 : (blocked(x + d * back, -d, back * 0.999) ? 1.0 : 0.0);
 		}
 		float luminance = dot(light, vec3(0.2126, 0.7152, 0.0722));
+		vec3 toward_k = luminance * d;
 		float from_far = luminance * (hit >= 0 ? far : f.ambient.w);
+		if (sample_emissives) {
+			// As a surface takes it (their glow isn't counted where the rays hit them): a quarter of what a surface facing
+			// the point gets, as the mean over the sphere.
+			uint he = hash_u(hk ^ 0x68bc21ebu);
+			vec2 xi = fract(vec2(float(he & 0xffffu), float(he >> 16u)) / 65536.0 + n * vec2(0.7548776662, 0.5698402910));
+			float pick = fract(float(hash_u(he ^ 0x2c1b3c6du) & 0xffffu) / 65536.0 + n * 0.6180339887);
+			int ei;
+			vec3 el;
+			float ed;
+			vec3 e = 0.25 * emissive_candidate(origin, vec3(0.0), xi, pick, 0, int(f.reflect.z), ei, el, ed);
+			if (ed > 0.0 && !emissive_blocked(origin, vec3(0.0), el, ed, ei)) {
+				float le = dot(e, vec3(0.2126, 0.7152, 0.0722));
+				light += e;
+				toward_k += le * el;
+				from_far += le * ed;
+			}
+		}
 		if (own) {
 			sum += light;
-			toward += luminance * d;
+			toward += toward_k;
 			far_sum += from_far;
 			continue;
 		}
 		young_light[lane] = vec4(light, from_far);
-		young_toward[lane] = luminance * d;
+		young_toward[lane] = toward_k;
 		barrier();
 		for (uint w = young_rays / 2u; w > 0u; w >>= 1u) {
-			if (lane % young_rays < w) {
+			if (lane % young_span < w) {
 				young_light[lane] += young_light[lane + w];
 				young_toward[lane] += young_toward[lane + w];
 			}
