@@ -76,7 +76,7 @@ class PXTGI3D : public Node3D {
 	HashSet<RID> traced_shadow_lights;
 	int update_fraction = 4;
 	int trace_resolution = 2;
-	int rays_per_texel = 25;
+	int rays_per_texel = 16;
 	int new_probe_rays = 32;
 	int emissive_lights = 0;
 	float filter_width = 1.0f;
