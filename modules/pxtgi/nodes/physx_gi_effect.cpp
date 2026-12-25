@@ -4239,7 +4239,7 @@ layout(rgba16f, set = 0, binding = 42) uniform restrict writeonly image3D reach2
 layout(push_constant, std430) uniform Params {
 	ivec4 base[3]; // each level's first lattice point; w: the frames between its probes' rays
 	vec4 spacing; // xyz: each level's
-	ivec4 screen; // x: velocity_tex is valid, y: rays a probe takes at a time
+	ivec4 screen; // x: velocity_tex is valid, y: rays a probe takes at a time, z: a new probe's extra rays (0, 8 to 64, a power of 2)
 	ivec4 lights; // the traced shadow layers of the scene's lights: x the first, y past the last (a channel each, to 4)
 }
 pc;
@@ -4250,6 +4250,14 @@ pc;
 
 const ivec3 VOLUME_SIZE = ivec3(32, 16, 32); // PhysXGIView::VOLUME_SIZE
 const uint VOLUME_CYCLE = 32u; // the turns of a probe's cycle
+
+// A new probe's spot in its workgroup's shared rays, and each lane's ray for them (light, luminance x distance; luminance
+// x direction).
+shared uint young_count;
+shared vec3 young_at[64];
+shared uint young_hash[64];
+shared vec4 young_light[64];
+shared vec3 young_toward[64];
 
 // What a probe gives and the rays that's from. Until its first whole cycle, the rays since over what it gave before;
 // then the mean of its last two cycles, blended to from the two before over this cycle: no ray jolts it.
@@ -4328,35 +4336,80 @@ void main() {
 	float far_sum = 0.0;
 	float inside = 0.0;
 	uint h = hash_u(index ^ 0x9e3779b9u);
-	for (int k = 0; k < rays; k++) {
-		// Over the sphere, low-discrepancy over frames.
-		float n = float((f.cache.x / period) * uint(rays) + uint(k));
-		float u = fract(float(h & 0xffffu) / 65536.0 + n * 0.7548776662);
-		float phi = 6.2831853 * fract(float(h >> 16u) / 65536.0 + n * 0.5698402910);
+	// A new probe's extra rays are traced by the whole workgroup, a new probe at a time (no lane idles on another's).
+	uint young_rays = uint(pc.screen.z);
+	uint per_batch = 64u / max(young_rays, 1u);
+	bool young = had_rays == 0.0 && rays > 0 && young_rays > 0u;
+	uint lane = gl_LocalInvocationIndex;
+	if (lane == 0u) {
+		young_count = 0u;
+	}
+	barrier();
+	uint slot = 0u;
+	if (young) {
+		slot = atomicAdd(young_count, 1u);
+		young_at[slot] = x;
+		young_hash[slot] = h;
+	}
+	barrier();
+	uint youngs = young_count;
+	for (uint k = 0u; k < uint(rays) + (youngs + per_batch - 1u) / per_batch; k++) {
+		bool own = k < uint(rays);
+		uint batch = own ? 0u : k - uint(rays);
+		uint y = min(batch * per_batch + lane / young_rays, youngs - 1u);
+		vec3 origin = own ? x : young_at[y];
+		uint hk = own ? h : young_hash[y];
+		// Over the sphere, low-discrepancy over frames (the extra rays: the sequence's negative end).
+		float n = own ? float((f.cache.x / period) * uint(rays) + k) : -1.0 - float(lane % young_rays);
+		float u = fract(float(hk & 0xffffu) / 65536.0 + n * 0.7548776662);
+		float phi = 6.2831853 * fract(float(hk >> 16u) / 65536.0 + n * 0.5698402910);
 		float z = 1.0 - 2.0 * u;
 		float across = sqrt(max(0.0, 1.0 - z * z));
 		vec3 d = vec3(across * cos(phi), across * sin(phi), z);
 		float far = f.ambient.w;
 		vec3 wn;
-		int hit = trace_world(x, d, far, wn);
+		int hit = trace_world(origin, d, far, wn);
 		vec3 light = vec3(0.0);
 		if (hit >= 0 && dot(wn, d) < 0.0) {
-			light = world_light(x + d * far, wn, hit, depth_tex, color_tex, false, true, false);
+			light = world_light(origin + d * far, wn, hit, depth_tex, color_tex, false, true, false);
 		} else if (hit < 0) {
-			float exit = scene_exit(x, d);
-			if (exit <= f.ambient.w || !blocked(x + d * f.ambient.w, d, exit - f.ambient.w)) {
+			float exit = scene_exit(origin, d);
+			if (exit <= f.ambient.w || !blocked(origin + d * f.ambient.w, d, exit - f.ambient.w)) {
 				light = background_light(d);
 			}
 		}
-		if (k == 0 && test_inside) {
+		if (k == 0u && own && test_inside) {
 			// Inside a shape a ray starts in finds nothing of that shape; coming back from past it, it does.
 			float back = 0.5 * (hit >= 0 ? far : f.ambient.w);
 			inside = hit >= 0 && dot(wn, d) >= 0.0 ? 1.0 : (blocked(x + d * back, -d, back * 0.999) ? 1.0 : 0.0);
 		}
-		sum += light;
-		toward += dot(light, vec3(0.2126, 0.7152, 0.0722)) * d;
-		far_sum += dot(light, vec3(0.2126, 0.7152, 0.0722)) * (hit >= 0 ? far : f.ambient.w);
+		float luminance = dot(light, vec3(0.2126, 0.7152, 0.0722));
+		float from_far = luminance * (hit >= 0 ? far : f.ambient.w);
+		if (own) {
+			sum += light;
+			toward += luminance * d;
+			far_sum += from_far;
+			continue;
+		}
+		young_light[lane] = vec4(light, from_far);
+		young_toward[lane] = luminance * d;
+		barrier();
+		for (uint w = young_rays / 2u; w > 0u; w >>= 1u) {
+			if (lane % young_rays < w) {
+				young_light[lane] += young_light[lane + w];
+				young_toward[lane] += young_toward[lane + w];
+			}
+			barrier();
+		}
+		if (young && slot / per_batch == batch) {
+			uint at = (slot % per_batch) * young_rays;
+			sum += young_light[at].rgb;
+			far_sum += young_light[at].a;
+			toward += young_toward[at];
+		}
+		barrier();
 	}
+	float counted = float(rays) + (young ? float(young_rays) : 0.0);
 	// Its traced lights' shares and its reach, also traced before the probe is read.
 	vec4 shadow = fresh ? vec4(1.0) : probes.p[index].shadow;
 	uint reach = fresh ? 0u : uint(at.w) & 0x3fffffffu;
@@ -4403,7 +4456,7 @@ void main() {
 		past.toward = vec4(0.0);
 	}
 	if (rays > 0) {
-		past.sum += vec4(sum, float(rays));
+		past.sum += vec4(sum, counted);
 		past.toward.xyz += toward;
 		if (cycle == VOLUME_CYCLE - 1u) {
 			vec3 mean = past.sum.rgb / past.sum.a;
@@ -6008,6 +6061,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		}
 		volume.screen[0] = velocity.is_valid() ? 1 : 0;
 		volume.screen[1] = 1; // rays a probe takes at a time
+		volume.screen[2] = s.new_probe_rays;
 		Vector<RD::Uniform> uniforms = { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, bright_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 30, v.volume_probes), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 29, v.volume_pasts) };
 		for (int i = 0; i < PhysXGIView::VOLUME_LEVELS; i++) {
 			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 31 + i, v.volume_light[i]));

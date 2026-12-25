@@ -2809,6 +2809,7 @@ void PXTGI3D::_publish() {
 	s.cache_reset = cache_reset;
 	s.multi_bounce = multi_bounce;
 	s.rays_per_texel = rays_per_texel;
+	s.new_probe_rays = new_probe_rays;
 	s.reference = path_traced_reference;
 	s.emissive_lights = emissive_lights;
 	s.update_fraction = update_fraction;
@@ -3227,6 +3228,11 @@ void PXTGI3D::set_fog_resolution(int p_value) {
 	fog_resolution = p_value >= 8 ? 8 : (p_value >= 4 ? 4 : (p_value >= 2 ? 2 : 1));
 }
 
+// Off (0), or 8, 16, 32 or 64 rays: the nearest at or under p_value.
+void PXTGI3D::set_new_probe_rays(int p_value) {
+	new_probe_rays = p_value >= 64 ? 64 : (p_value >= 32 ? 32 : (p_value >= 16 ? 16 : (p_value >= 8 ? 8 : 0)));
+}
+
 // Off (0), or 256, 512 or 1024 texels a side: the nearest at or under p_value.
 void PXTGI3D::set_fog_sun_map(int p_value) {
 	fog_sun_map = p_value >= 1024 ? 1024 : (p_value >= 512 ? 512 : (p_value >= 256 ? 256 : 0));
@@ -3256,6 +3262,8 @@ void PXTGI3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_trace_resolution"), &PXTGI3D::get_trace_resolution);
 	ClassDB::bind_method(D_METHOD("set_rays_per_texel", "rays"), &PXTGI3D::set_rays_per_texel);
 	ClassDB::bind_method(D_METHOD("get_rays_per_texel"), &PXTGI3D::get_rays_per_texel);
+	ClassDB::bind_method(D_METHOD("set_new_probe_rays", "rays"), &PXTGI3D::set_new_probe_rays);
+	ClassDB::bind_method(D_METHOD("get_new_probe_rays"), &PXTGI3D::get_new_probe_rays);
 	ClassDB::bind_method(D_METHOD("set_emissive_lights", "count"), &PXTGI3D::set_emissive_lights);
 	ClassDB::bind_method(D_METHOD("get_emissive_lights"), &PXTGI3D::get_emissive_lights);
 	ClassDB::bind_method(D_METHOD("set_filter_width", "width"), &PXTGI3D::set_filter_width);
@@ -3296,6 +3304,7 @@ void PXTGI3D::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "trace_resolution", PROPERTY_HINT_ENUM, "Full,Half,Quarter"), "set_trace_resolution", "get_trace_resolution");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "rays_per_texel", PROPERTY_HINT_RANGE, "1,128,1"), "set_rays_per_texel", "get_rays_per_texel");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "emissive_lights", PROPERTY_HINT_RANGE, "0,4,1"), "set_emissive_lights", "get_emissive_lights");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "new_probe_rays", PROPERTY_HINT_ENUM, "Off:0,8:8,16:16,32:32,64:64"), "set_new_probe_rays", "get_new_probe_rays");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "filter_width", PROPERTY_HINT_RANGE, "0,8,0.05"), "set_filter_width", "get_filter_width");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "multi_bounce"), "set_multi_bounce", "get_multi_bounce");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "cache_history", PROPERTY_HINT_RANGE, "1,256,1"), "set_cache_history", "get_cache_history");
