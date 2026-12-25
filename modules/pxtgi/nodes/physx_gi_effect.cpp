@@ -135,8 +135,8 @@ layout(set = 0, binding = 9, std140) uniform Frame {
 	vec4 shadow_light_pos[8];
 	vec4 shadow_light_dir[8];
 	vec4 shadow_light_size[2]; // a light each: its radius, or a sun's tangent of half its angular size (0: a point)
-	// x: count, y: how many of them (the first) have a size, filtered by PASS_SHADOW_FILTER, w: how many of those first
-	// are emissives lit as lights (emissives 0 to w - 1, the resolve adds their light)
+	// x: count, y: how many of them (the first) have a size, filtered by PASS_SHADOW_FILTER, z: the frames that filter
+	// averages, w: how many of those first are emissives lit as lights (emissives 0 to w - 1, the resolve adds their light)
 	ivec4 shadow_lights;
 	// The lights' sizes, which Godot shades a surface with as well as its shadows: the omni lights' radii (0 and 1, four
 	// to a vec4), the spot lights' (2 and 3); x of 4: the sun's wrap (1 - cos of its angular size, 0: none).
@@ -3173,8 +3173,8 @@ void main() {
 }
 )",
 	// PASS_SHADOW: per pixel and light, whether the light reaches the surface (1) or not (0), as a shadow map would
-	// say; Godot's light shading reads it in place of one. A light with a size gets one ray to a random point on it,
-	// which PASS_SHADOW_FILTER averages into its penumbra.
+	// say; Godot's light shading reads it in place of one. A light with a size gets rays to random points on it
+	// (traced_shadow_rays), which PASS_SHADOW_FILTER averages into its penumbra.
 	R"(
 #[compute]
 #version 450
@@ -3182,26 +3182,27 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 @COMMON@
 layout(set = 0, binding = 0) uniform sampler2D depth_tex;
 layout(set = 0, binding = 1) uniform sampler2D normal_tex;
-// The lights with a size: x 0 lit, or how far away it's blocked; y the sample's weight (0: none, the surface faces away
-// from the point picked: that light reaches it at no angle, shadow or not).
-layout(rg16f, set = 0, binding = 2) uniform restrict writeonly image2DArray raw_img;
+// The lights with a size, their samples' weights summed: x the lit ones', y all, z times the blocker's distance, w squared.
+// A sample weighs 0 where the surface faces away from the point picked: that light reaches it at no angle, shadow or not.
+layout(rgba16f, set = 0, binding = 2) uniform restrict writeonly image2DArray raw_img;
 layout(r8, set = 0, binding = 3) uniform restrict writeonly image2DArray mask_img;
 layout(rgba16f, set = 0, binding = 8) uniform restrict writeonly image2D ambient_buffer; // the Shadow Mask debug view's
 layout(push_constant, std430) uniform Params {
-	ivec4 out_size; // xy: the GI buffer's size, z: the reference is on
+	ivec4 out_size; // xy: the GI buffer's size, z: the reference is on, w: rays a light with a size
 }
 pc;
 #define INSIDE_SHAPE
 @WORLD@
 
-// A pixel's random numbers for light i this frame: its own start, stepped through a low-discrepancy sequence (R3) frame
-// by frame. Not a pattern shared by the pixels around (noise shifted each frame): their points on the light then moved
-// together, and a penumbra's mean over many of them flickered as one. The steps repeat every 4 frames, the frames
-// PASS_SHADOW_FILTER averages: a still view's mean stays put. The reference's don't repeat.
-vec3 light_xi(ivec2 px, int i) {
+// A pixel's random numbers for light i's ray k this frame: its own start, stepped through a low-discrepancy sequence
+// (R3) ray by ray. Not a pattern shared by the pixels around (noise shifted each frame): their points on the light then
+// moved together, and a penumbra's mean over many of them flickered as one. The steps repeat every
+// traced_shadow_frames frames (f.shadow_lights.z), the frames PASS_SHADOW_FILTER averages: a still view's mean stays put
+// (up to 4; past that nearly). The reference's don't repeat.
+vec3 light_xi(ivec2 px, int i, int k) {
 	uint h = hash_u((uint(px.x) | (uint(px.y) << 16u)) ^ hash_u(uint(i) + 0x632be5abu));
 	uint g = hash_u(h);
-	float turn = pc.out_size.z != 0 ? f.misc.x : float(int(f.misc.x) & 3);
+	float turn = float((pc.out_size.z != 0 ? int(f.misc.x) : int(f.misc.x) % max(f.shadow_lights.z, 1)) * pc.out_size.w + k);
 	return fract(vec3(float(h & 0xffffu), float(h >> 16u), float(g & 0xffffu)) / 65536.0 + turn * vec3(0.8191725134, 0.6710436067, 0.5497004779));
 }
 
@@ -3241,82 +3242,87 @@ void main() {
 	for (int i = 0; i < count; i++) {
 		vec4 lp = f.shadow_light_pos[i];
 		vec4 ld = f.shadow_light_dir[i];
-		vec3 to = lp.w <= 0.0 ? lp.xyz : lp.xyz - x;
-		float dist = length(to);
-		// Out of its range or cone the light gives nothing there: lit or not makes no difference.
-		bool reached = lp.w <= 0.0 || (dist < lp.w && (ld.w < -1.5 || dot(-to / max(dist, 1e-4), ld.xyz) > ld.w - 0.01));
-		vec3 l = to / max(dist, 1e-4);
 		bool pooled = float(i) == f.nee.x; // the emissives not lit as lights, all in this one layer
 		bool emissive = i < f.shadow_lights.w || pooled;
-		int e = i; // the emissive sampled
-		float weight = 1.0;
-		if (pooled) {
-			// One of them (picked by its share) and a point on it, weighted by the light it gives x unshadowed: the
-			// filter's mean is then the share of their light that reaches x.
-			vec3 xi = light_xi(px, i);
-			vec3 dir;
-			float d;
-			vec3 carried = emissive_candidate(x, xn, xi.xy, xi.z, f.shadow_lights.w, int(f.reflect.z), e, dir, d);
-			reached = d > 0.0;
-			if (reached) {
-				l = dir;
-				dist = d;
-				weight = dot(carried, vec3(0.2126, 0.7152, 0.0722)) * f.nee.y;
-			}
-		} else if (emissive) {
-			// An emissive lit as a light: a point on the faces x sees, picked over their solid angle; weighted by the
-			// cosine at x, so the samples count as its light arrives. The ray stops at its box, as emissive_blocked's does.
-			vec3 dir;
-			float d;
-			emissive_point(x, xn, light_xi(px, i).xy, i, dir, d);
-			reached = d > 0.0;
-			if (reached) {
-				l = dir;
-				dist = d;
-				weight = dot(xn, dir);
-			}
-		} else if (i < soft) {
-			// A point on the light: a different one each frame, and from the pixels around; picked again (a few times)
-			// where it's below the surface's horizon, as that part of the light doesn't reach it.
-			mat2x3 disk = across(l) * f.shadow_light_size[i >> 2][i & 3]; // a sun's 1 m away, along to
-			vec2 xi = light_xi(px, i).xy;
-			vec3 picked = to;
-			for (int k = 0; k < 4; k++) {
-				picked = to + disk * (sqrt(xi.x) * vec2(cos(6.2831853 * xi.y), sin(6.2831853 * xi.y)));
-				if (dot(xn, picked) > 0.0) {
-					break;
-				}
-				xi = fract(xi + vec2(0.7548776662, 0.5698402910));
-			}
-			dist = length(picked);
-			l = picked / max(dist, 1e-4);
-		}
-		float reach = emissive ? min(dist - 0.05, emissive_entry(x, l, f.emit_center[e].xyz, f.emit_x[e].xyz, f.emit_y[e].xyz, f.emit_z[e].xyz, 0.05) - 0.01) : (lp.w <= 0.0 ? scene_exit(x, l) : dist - 0.01);
+		vec4 sums = vec4(0.0);
 		float lit = 1.0;
-		float blocker = 0.0;
-		if (emissive && !reached) {
-			// No part of it is above the surface's horizon: no sample.
-			weight = 0.0;
-		} else if (emissive && reach <= 0.0) {
-			// Up against its box.
-		} else if (reached && dot(xn, l) <= 0.0) {
-			lit = 0.0;
-			weight = 0.0;
-		} else if (reached) {
-			float t = reach;
-			vec3 hn;
-			if (walk_world(x, l, t, hn, true) >= 0) {
-				lit = 0.0;
-				blocker = t;
+		for (int k = 0; k < (i < soft ? pc.out_size.w : 1); k++) {
+			vec3 to = lp.w <= 0.0 ? lp.xyz : lp.xyz - x;
+			float dist = length(to);
+			// Out of its range or cone the light gives nothing there: lit or not makes no difference.
+			bool reached = lp.w <= 0.0 || (dist < lp.w && (ld.w < -1.5 || dot(-to / max(dist, 1e-4), ld.xyz) > ld.w - 0.01));
+			vec3 l = to / max(dist, 1e-4);
+			int e = i; // the emissive sampled
+			float weight = 1.0;
+			if (pooled) {
+				// One of them (picked by its share) and a point on it, weighted by the light it gives x unshadowed: the
+				// filter's mean is then the share of their light that reaches x.
+				vec3 xi = light_xi(px, i, k);
+				vec3 dir;
+				float d;
+				vec3 carried = emissive_candidate(x, xn, xi.xy, xi.z, f.shadow_lights.w, int(f.reflect.z), e, dir, d);
+				reached = d > 0.0;
+				if (reached) {
+					l = dir;
+					dist = d;
+					weight = dot(carried, vec3(0.2126, 0.7152, 0.0722)) * f.nee.y;
+				}
+			} else if (emissive) {
+				// An emissive lit as a light: a point on the faces x sees, picked over their solid angle; weighted by the
+				// cosine at x, so the samples count as its light arrives. The ray stops at its box, as emissive_blocked's does.
+				vec3 dir;
+				float d;
+				emissive_point(x, xn, light_xi(px, i, k).xy, i, dir, d);
+				reached = d > 0.0;
+				if (reached) {
+					l = dir;
+					dist = d;
+					weight = dot(xn, dir);
+				}
+			} else if (i < soft) {
+				// A point on the light: a different one each frame, and from the pixels around; picked again (a few times)
+				// where it's below the surface's horizon, as that part of the light doesn't reach it.
+				mat2x3 disk = across(l) * f.shadow_light_size[i >> 2][i & 3]; // a sun's 1 m away, along to
+				vec2 xi = light_xi(px, i, k).xy;
+				vec3 picked = to;
+				for (int tries = 0; tries < 4; tries++) {
+					picked = to + disk * (sqrt(xi.x) * vec2(cos(6.2831853 * xi.y), sin(6.2831853 * xi.y)));
+					if (dot(xn, picked) > 0.0) {
+						break;
+					}
+					xi = fract(xi + vec2(0.7548776662, 0.5698402910));
+				}
+				dist = length(picked);
+				l = picked / max(dist, 1e-4);
 			}
-		}
-		if (i < soft) {
+			float reach = emissive ? min(dist - 0.05, emissive_entry(x, l, f.emit_center[e].xyz, f.emit_x[e].xyz, f.emit_y[e].xyz, f.emit_z[e].xyz, 0.05) - 0.01) : (lp.w <= 0.0 ? scene_exit(x, l) : dist - 0.01);
+			lit = 1.0;
+			float blocker = 0.0;
+			if (emissive && !reached) {
+				// No part of it is above the surface's horizon: no sample.
+				weight = 0.0;
+			} else if (emissive && reach <= 0.0) {
+				// Up against its box.
+			} else if (reached && dot(xn, l) <= 0.0) {
+				lit = 0.0;
+				weight = 0.0;
+			} else if (reached) {
+				float t = reach;
+				vec3 hn;
+				if (walk_world(x, l, t, hn, true) >= 0) {
+					lit = 0.0;
+					blocker = t;
+				}
+			}
 			// The shared layer's blocker as the width of the penumbra it casts: its emissives differ in size and distance.
 			if (pooled && blocker > 0.0) {
 				float size = length(vec3(length(f.emit_x[e].xyz), length(f.emit_y[e].xyz), length(f.emit_z[e].xyz)));
 				blocker = 2.0 * size * blocker / max(dist - blocker, 0.05 * dist);
 			}
-			imageStore(raw_img, ivec3(px, i), vec4(blocker, weight, 0.0, 0.0));
+			sums += weight * vec4(lit, 1.0, blocker, weight);
+		}
+		if (i < soft) {
+			imageStore(raw_img, ivec3(px, i), sums);
 		} else {
 			imageStore(mask_img, ivec3(px, i), vec4(lit));
 		}
@@ -3329,7 +3335,8 @@ void main() {
 )",
 	// PASS_SHADOW_FILTER: the lights with a size, their random samples averaged into penumbras: over the surface around,
 	// as far as the blockers nearby make the penumbra wide (a blocker near the surface casts a sharp edge), then over the
-	// last 4 frames at the same surface (their samples' cycle), each kept within what this frame's samples allow.
+	// last traced_shadow_frames frames at the same surface (their samples' cycle), their mean kept within what this
+	// frame's samples allow.
 	R"(
 #[compute]
 #version 450
@@ -3343,8 +3350,8 @@ layout(set = 0, binding = 2) uniform sampler2DArray raw_tex; // PASS_SHADOW's sa
 layout(set = 0, binding = 7) uniform sampler2DArray sums_tex;
 layout(set = 0, binding = 10) uniform usampler2D guide_tex; // the pixels' depth and normal (pack_guide)
 layout(r8, set = 0, binding = 3) uniform restrict image2DArray mask_img;
-// The last 3 frames' shadows, newest first (-1: none), and the linear depth they were for; the reference's: its lit
-// samples and its samples.
+// The last 3 frames' shadows, newest first (-1: none), and the linear depth they were for; past 4 frames averaged, x
+// their running mean and y the frames in it; the reference's: its lit samples and its samples.
 layout(set = 0, binding = 4) uniform sampler2DArray prev_history;
 layout(rgba16f, set = 0, binding = 5) uniform restrict writeonly image2DArray history_img;
 layout(set = 0, binding = 6) uniform sampler2D velocity_tex;
@@ -3397,12 +3404,14 @@ void main() {
 	if (pc.history.y != 0) {
 		pp = vec2(px) + 0.5 + texelFetch(velocity_tex, px, 0).xy * vec2(f.sizes.xy); // moving objects too
 	}
-	float spin = 6.2831853 * fract(ign(vec2(px) + vec2(5.0, 61.0)) + float(int(f.misc.x) & 3) * 0.6180339887);
+	int frames = max(f.shadow_lights.z, 1);
+	bool running = frames > 4; // the history a running mean (more frames than it holds)
+	float spin = 6.2831853 * fract(ign(vec2(px) + vec2(5.0, 61.0)) + float(int(f.misc.x) % frames) * 0.6180339887);
 	float all_lit = 1.0;
 	for (int s = 0; s < soft; s++) {
 		vec4 lp = f.shadow_light_pos[s];
 		float size = f.shadow_light_size[s >> 2][s & 3];
-		vec2 own = texelFetch(raw_tex, ivec3(px, s), 0).rg;
+		vec2 own = texelFetch(raw_tex, ivec3(px, s), 0).rg; // its lit samples' weight and all
 		bool kept = (pc.history.x & (1 << s)) != 0;
 		bool pooled = float(s) == f.nee.x; // its blockers are stored as their penumbra's width (and its light is several)
 		bool sun = lp.w <= 0.0;
@@ -3424,7 +3433,7 @@ void main() {
 			// The reference: this pixel's own samples summed over the frames, nothing borrowed from around.
 			vec2 sum = kept && pc.history.z > 0 ? texelFetch(prev_history, ivec3(px, s), 0).rg : vec2(0.0);
 			if (pc.out_size.z != 0 || pc.history.z == 0 || !kept) {
-				sum += vec2(own.x == 0.0 ? 1.0 : 0.0, 1.0) * own.y;
+				sum += own;
 			}
 			result = sum.y > 0.0 ? sum.x / sum.y : 1.0;
 			stored = vec4(sum, 0.0, 0.0);
@@ -3454,9 +3463,14 @@ void main() {
 					taken += w;
 				}
 				hist = mix(vec3(-1.0), held / max(taken, vec3(1e-6)), greaterThan(taken, vec3(0.05)));
-				vec3 valid = step(vec3(0.0), hist);
-				float frames = valid.x + valid.y + valid.z;
-				was = frames > 0.0 ? dot(hist, valid) / frames : -1.0;
+				if (running) {
+					was = hist.x;
+				} else {
+					hist = mix(vec3(-1.0), hist, lessThan(vec3(0.5, 1.5, 2.5), vec3(float(frames - 1))));
+					vec3 valid = step(vec3(0.0), hist);
+					float n = valid.x + valid.y + valid.z;
+					was = n > 0.0 ? dot(hist, valid) / n : -1.0;
+				}
 			}
 			// Around p on its surface: across the light's direction, and along it as much further as a penumbra
 			// stretches over a surface the light grazes.
@@ -3541,6 +3555,10 @@ void main() {
 				}
 			}
 			float now;
+			float n = 0.0; // the frames in the history's mean
+			if (was >= 0.0) {
+				n = running ? min(hist.y, float(frames - 1)) : dot(step(vec3(0.0), hist), vec3(1.0));
+			}
 			if (weight <= 0.0) {
 				// No sample here this frame (the light at a grazing angle): the last frames' stands.
 				now = was >= 0.0 ? was : 1.0;
@@ -3549,16 +3567,19 @@ void main() {
 				now = sum / weight;
 				result = now;
 				if (was >= 0.0) {
-					// Each within what this frame's samples allow (two deviations: looser lags a moving shadow, tighter
-					// lets the samples' noise through; all lit by chance still allows a little shadow): a shadow that moved
-					// off leaves no trail where they're all lit. The taps' 7x7 pixels overlap where they're close together.
+					// The history's mean, within what this frame's samples allow of it (three deviations of the two's
+					// difference: tighter trips on the samples' own noise, so a still view flickers; looser lags a moving
+					// shadow; all lit by chance still allows a little shadow). The taps' 7x7 pixels overlap where they're
+					// close together. A running mean that had to be held starts over from 3 frames, as a moved shadow's.
 					float samples = settled ? max(found + lit, 1.0) : weight * weight / max(weight2, 1e-6) * min(1.0, area / (49.0 * taps));
-					float spread = 2.0 * sqrt((now * (1.0 - now) + 1.0 / samples) / samples);
-					vec3 valid = step(vec3(0.0), hist);
-					result = (now + dot(clamp(hist, now - spread, now + spread), valid)) / (1.0 + valid.x + valid.y + valid.z);
+					float window = 3.0 * sqrt((now * (1.0 - now) + 1.0 / samples) / samples * (1.0 + 1.0 / n));
+					if (running && abs(was - now) > window) {
+						n = min(n, 3.0);
+					}
+					result = (now + clamp(was, now - window, now + window) * n) / (1.0 + n);
 				}
 			}
-			stored = vec4(now, hist.xy, -p.z);
+			stored = running ? vec4(result, n + 1.0, -1.0, -p.z) : vec4(now, hist.xy, -p.z);
 		}
 		imageStore(mask_img, ivec3(px, s), vec4(result));
 		imageStore(history_img, ivec3(px, s), stored);
@@ -3594,7 +3615,7 @@ const int LOADS = (SIDE * SIDE + G * G - 1) / (G * G); // the pixels each thread
 
 shared float s_z[SIDE][SIDE]; // linear depth (0: no lit surface: the sky, unlit)
 shared uint s_n[SIDE][SIDE]; // view-space normal, 10 bits an axis
-shared uint s_raw[SIDE][SIDE]; // this light's sample (half floats)
+shared uvec2 s_raw[SIDE][SIDE]; // this light's samples summed (half floats)
 shared vec4 s_row[SIDE][G]; // and summed along the row
 // Bit k: pixels k and k + 1 lie on one surface; along the rows, then down the G middle columns.
 shared uint s_joined[SIDE + G];
@@ -3640,13 +3661,13 @@ void main() {
 	ivec2 at[LOADS];
 	float d[LOADS];
 	vec4 nr[LOADS];
-	vec2 r[LOADS];
+	vec4 r[LOADS];
 	for (int e = 0; e < LOADS; e++) {
 		int k = min(li + G * G * e, SIDE * SIDE - 1);
 		at[e] = clamp(base + ivec2(k % SIDE, k / SIDE), ivec2(0), f.sizes.xy - 1);
 		d[e] = texelFetch(depth_tex, at[e], 0).r;
 		nr[e] = texelFetch(normal_tex, at[e], 0);
-		r[e] = soft > 0 ? texelFetch(raw_tex, ivec3(at[e], 0), 0).rg : vec2(0.0);
+		r[e] = soft > 0 ? texelFetch(raw_tex, ivec3(at[e], 0), 0) : vec4(0.0);
 	}
 	for (int e = 0; e < LOADS; e++) {
 		int k = li + G * G * e;
@@ -3691,14 +3712,14 @@ void main() {
 		for (int e = 0; e < LOADS; e++) {
 			int k = li + G * G * e;
 			if (k < SIDE * SIDE) {
-				s_raw[k / SIDE][k % SIDE] = packHalf2x16(r[e]);
+				s_raw[k / SIDE][k % SIDE] = uvec2(packHalf2x16(r[e].xy), packHalf2x16(r[e].zw));
 			}
 		}
 		barrier();
 		// The next light's, read while this one's are summed.
 		if (s + 1 < soft) {
 			for (int e = 0; e < LOADS; e++) {
-				r[e] = texelFetch(raw_tex, ivec3(at[e], s + 1), 0).rg;
+				r[e] = texelFetch(raw_tex, ivec3(at[e], s + 1), 0);
 			}
 		}
 		for (int e = 0; e < 2; e++) {
@@ -3710,8 +3731,8 @@ void main() {
 			vec4 sum = vec4(0.0);
 			for (int j = 0; j < 7; j++) {
 				if ((row_same[e] & (1u << uint(j))) != 0u) {
-					vec2 q = unpackHalf2x16(s_raw[l.y][l.x + j - 3]);
-					sum += q.y * vec4(q.x == 0.0 ? 1.0 : 0.0, 1.0, q.x, q.y);
+					uvec2 q = s_raw[l.y][l.x + j - 3];
+					sum += vec4(unpackHalf2x16(q.x), unpackHalf2x16(q.y));
 				}
 			}
 			s_row[l.y][k % G] = sum;
@@ -6052,6 +6073,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		}
 		data.shadow_lights[0] = shadow_count;
 		data.shadow_lights[1] = soft_count;
+		data.shadow_lights[2] = s.traced_shadow_frames;
 		data.shadow_lights[3] = emissive_lights;
 	}
 	// Last frame's fog (v.current is still last frame's), if it drew some at this size and scale (a new scale makes the
@@ -6466,9 +6488,8 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			tf.height = size.y;
 			tf.array_layers = soft_layers;
 			tf.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
-			tf.format = RD::DATA_FORMAT_R16G16_SFLOAT;
-			v.shadow_raw = rd->texture_create(tf, RD::TextureView());
 			tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+			v.shadow_raw = rd->texture_create(tf, RD::TextureView());
 			v.shadow_sums = rd->texture_create(tf, RD::TextureView());
 			tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
 			v.shadow_history[0] = rd->texture_create(tf, RD::TextureView());
@@ -6481,12 +6502,13 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			v.shadow_layers = soft_layers;
 			v.shadow_layer_lights.clear();
 		}
-		const int32_t shown[4] = { out_size.x, out_size.y, s.reference ? 1 : 0, 0 };
+		const int32_t shown[4] = { out_size.x, out_size.y, s.reference ? 1 : 0, s.traced_shadow_rays };
 		_dispatch(rd, PASS_SHADOW, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, v.shadow_raw), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, mask), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, ambient), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map) }, size, shown, sizeof(shown));
 		if (soft_count > 0) {
 			// A layer's history is its light's if it was last frame's layer for it, and summed the same way.
-			if (v.shadow_reference != s.reference) {
+			if (v.shadow_reference != s.reference || v.shadow_frames != s.traced_shadow_frames) {
 				v.shadow_reference = s.reference;
+				v.shadow_frames = s.traced_shadow_frames;
 				v.shadow_layer_lights.clear();
 			}
 			int32_t kept = 0;
