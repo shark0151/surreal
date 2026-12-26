@@ -75,7 +75,7 @@ public:
 	RID pt_older[2]; // each pixel's trace before its latest (a < 0: none), faded from; ping-ponged
 	RID shadow_raw; // frame size, a layer per soft light: the shadow pass's samples
 	RID shadow_sums; // frame size, a layer per soft light: the samples summed over the 7x7 pixels around
-	RID shadow_guide; // frame size: each pixel's depth and normal, packed for the shadow filter's taps
+	RID shadow_guide[2]; // frame size: each pixel's depth and normal, packed for the shadow filter's taps and its history
 	RID shadow_history[2]; // frame size, a layer per soft light: the filtered shadow (the reference's sum), its linear depth
 	Size2i shadow_size;
 	int shadow_layers = 0;
