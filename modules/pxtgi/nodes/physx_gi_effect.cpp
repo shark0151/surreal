@@ -3194,16 +3194,17 @@ pc;
 #define INSIDE_SHAPE
 @WORLD@
 
-// A pixel's random numbers for light i's ray k this frame: its own start, stepped through a low-discrepancy sequence
-// (R3) ray by ray. Not a pattern shared by the pixels around (noise shifted each frame): their points on the light then
-// moved together, and a penumbra's mean over many of them flickered as one. The steps repeat every
-// traced_shadow_frames frames (f.shadow_lights.z), the frames PASS_SHADOW_FILTER averages: a still view's mean stays put
-// (up to 4; past that nearly). The reference's don't repeat.
+// A pixel's random numbers for light i's ray k this frame. xy: a lattice over the pixels (x g1 + y g2, searched for the
+// least error over 7x7 windows cut by an edge), so the pixels a filter tap sums take points spread evenly over the
+// light every frame; stepped along R2 ray by ray (all in 32-bit fixed point). z (an emissive's pick): per pixel. The
+// steps repeat every traced_shadow_frames frames (f.shadow_lights.z), the frames PASS_SHADOW_FILTER averages; the
+// reference's don't.
 vec3 light_xi(ivec2 px, int i, int k) {
-	uint h = hash_u((uint(px.x) | (uint(px.y) << 16u)) ^ hash_u(uint(i) + 0x632be5abu));
-	uint g = hash_u(h);
-	float turn = float((pc.out_size.z != 0 ? int(f.misc.x) : int(f.misc.x) % max(f.shadow_lights.z, 1)) * pc.out_size.w + k);
-	return fract(vec3(float(h & 0xffffu), float(h >> 16u), float(g & 0xffffu)) / 65536.0 + turn * vec3(0.8191725134, 0.6710436067, 0.5497004779));
+	uint turn = uint((pc.out_size.z != 0 ? int(f.misc.x) : int(f.misc.x) % max(f.shadow_lights.z, 1)) * pc.out_size.w + k);
+	uint l = hash_u(uint(i) + 0x632be5abu);
+	uvec2 s = uint(px.x) * uvec2(2436135515u, 3179010238u) + uint(px.y) * uvec2(4087945577u, 1555186183u) + turn * uvec2(3242174889u, 2447445414u) + uvec2(l, hash_u(l));
+	uint h = hash_u((uint(px.x) | (uint(px.y) << 16u)) ^ l);
+	return vec3(vec2(s >> 8u) / 16777216.0, fract(float(h >> 8u) / 16777216.0 + float(turn) * 0.5497004779));
 }
 
 void main() {
