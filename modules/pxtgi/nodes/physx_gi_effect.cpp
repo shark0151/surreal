@@ -577,6 +577,12 @@ layout(std430, set = 0, binding = 10) restrict readonly buffer Geometry {
 }
 geo;
 
+// 1 / d for the box tests, never dividing by zero: with a sun square to an axis (a component of exactly 0) scene_exit came
+// out as 0 on some frames, a whole pass at a time, and the rays from the sky started under the roofs.
+vec3 inverse_dir(vec3 d) {
+	return 1.0 / mix(d, vec3(1e-8), lessThan(abs(d), vec3(1e-8)));
+}
+
 // The color of the triangle the last trace hit, plus 1 (a traced mesh's triangles carry their own); zero when it hit
 // something else, or a triangle without one (its shape's albedo). x negative: the triangle glows (-0.25: no color).
 vec3 traced_albedo = vec3(0.0);
@@ -607,7 +613,7 @@ float mesh_box_entry(vec3 o, vec3 inv, int at, float best) {
 // one waits, and is skipped once a triangle nearer than its box has been found).
 bool hit_mesh(int nodes, int tris, vec3 o, vec3 d, inout float t, out vec3 n) {
 	bool found = false;
-	vec3 inv = 1.0 / d;
+	vec3 inv = inverse_dir(d);
 	int stack[24];
 	int top = 0;
 	int node = 0;
@@ -804,7 +810,7 @@ bool hit_primitive(Primitive q, vec3 o, vec3 d, inout float best, out vec3 norma
 			return false;
 		}
 	} else if (type == 0) {
-		vec3 inv = 1.0 / ld;
+		vec3 inv = inverse_dir(ld);
 		vec3 t0 = (-q.shape.yzw - lo) * inv;
 		vec3 t1 = (q.shape.yzw - lo) * inv;
 		vec3 lo_t = min(t0, t1);
@@ -886,7 +892,7 @@ int walk_world(vec3 o, vec3 d, inout float t, out vec3 normal, bool any_hit) {
 	if (f.counts.y == 0) {
 		return hit;
 	}
-	vec3 inv = 1.0 / d;
+	vec3 inv = inverse_dir(d);
 	if (box_entry(o, inv, bvh.n[0].lo.xyz, bvh.n[0].hi.xyz, t) >= 1e30) {
 		return hit;
 	}
@@ -1007,7 +1013,7 @@ int walk_world(vec3 o, vec3 d, inout float t, out vec3 normal, bool any_hit) {
 					Primitive q = prims.p[i];
 					vec3 mo = vec3(dot(q.r0.xyz, o) + q.r0.w, dot(q.r1.xyz, o) + q.r1.w, dot(q.r2.xyz, o) + q.r2.w);
 					vec3 md = vec3(dot(q.r0.xyz, d), dot(q.r1.xyz, d), dot(q.r2.xyz, d));
-					vec3 minv = 1.0 / md;
+					vec3 minv = inverse_dir(md);
 					int mn = floatBitsToInt(shape.y);
 					if (mesh_box_entry(mo, minv, mn, t) < 1e30) {
 						mesh = i;
@@ -1078,7 +1084,7 @@ int walk_world(vec3 o, vec3 d, inout float t, out vec3 normal, bool any_hit) {
 	if (f.counts.y == 0) {
 		return hit;
 	}
-	vec3 inv = 1.0 / d;
+	vec3 inv = inverse_dir(d);
 	int top = 0;
 	int node = 0;
 	if (box_entry(o, inv, bvh.n[0].lo.xyz, bvh.n[0].hi.xyz, t) >= 1e30) {
@@ -1178,7 +1184,7 @@ float scene_exit(vec3 x, vec3 d) {
 	if (f.counts.y == 0) {
 		return 1.0;
 	}
-	vec3 inv = 1.0 / d;
+	vec3 inv = inverse_dir(d);
 	vec3 far_t = max((bvh.n[0].lo.xyz - x) * inv, (bvh.n[0].hi.xyz - x) * inv);
 	return max(min(min(far_t.x, far_t.y), far_t.z), 0.0) + 1.0;
 }
@@ -1399,7 +1405,7 @@ bool escapes(vec3 o, vec3 d, float reach) {
 	if (f.counts.y == 0) {
 		return true;
 	}
-	vec3 inv = 1.0 / d;
+	vec3 inv = inverse_dir(d);
 	vec3 t0 = (bvh.n[0].lo.xyz - o) * inv;
 	vec3 t1 = (bvh.n[0].hi.xyz - o) * inv;
 	vec3 far_t = max(t0, t1);
