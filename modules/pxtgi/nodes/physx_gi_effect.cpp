@@ -5137,8 +5137,8 @@ layout(set = 0, binding = 1) uniform sampler2D nee_tex; // as PASS_PT_HOLD's
 layout(set = 0, binding = 2) uniform sampler2D guide_tex; // as PASS_ATROUS's
 layout(rgba16f, set = 0, binding = 4) uniform restrict writeonly image2D light_out;
 
-const int TAPS = 6; // each way, a texel apart
-const float ALIKE = 0.25; // how far apart two reaches may be (log)
+const int TAPS = 8; // each way, a texel apart
+const float ALIKE = 0.5; // how far apart two reaches may be (log)
 
 void main() {
 	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
@@ -5147,8 +5147,16 @@ void main() {
 	}
 	vec4 c = texelFetch(light_in, px, 0);
 	vec4 g = texelFetch(guide_tex, px, 0);
-	vec4 nee = texelFetch(nee_tex, px, 0);
 	vec3 n = oct_decode(g.yz);
+	// Over the texels around on this surface: the side one's few rays give is off by a good deal.
+	vec4 nee = texelFetch(nee_tex, px, 0);
+	for (int k = 0; k < 9; k++) {
+		ivec2 q = clamp(px + ivec2(k % 3 - 1, k / 3 - 1), ivec2(0), f.sizes.zw - 1);
+		vec4 gq = texelFetch(guide_tex, q, 0);
+		if (k != 4 && gq.w > 0.0 && abs(gq.x - g.x) < 0.05 * g.x && dot(n, oct_decode(gq.yz)) > 0.99) {
+			nee += texelFetch(nee_tex, q, 0);
+		}
+	}
 	vec3 side = nee.rgb * mat3(f.view_to_world); // view space
 	side -= n * dot(n, side);
 	// 0: the near hits all round; about 0.6: all on one side (a wall beside a floor).
@@ -5169,7 +5177,8 @@ void main() {
 		return;
 	}
 	dir /= major;
-	float span = reach * (1.0 + 25.0 * lean); // about 16 reaches beside a wall
+	float span = reach * (1.0 + 50.0 * lean); // about 30 reaches beside a wall
+	ivec2 row = abs(dir.x) >= abs(dir.y) ? ivec2(0, 1) : ivec2(1, 0); // a step across the line
 	float plane_tolerance = 0.02 + 0.01 * z;
 	// The taps in pairs, one each way, a pair weighted as the lesser and ending where either side does: a light that
 	// changes evenly along the line keeps its value where the line ends (a corner).
@@ -5180,21 +5189,41 @@ void main() {
 		float w = 1.0;
 		bool ends = false;
 		for (int way = -1; way <= 1; way += 2) {
-			ivec2 q = px + ivec2(round(dir * float(way * k)));
-			if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, f.sizes.zw))) {
+			// The two texels either side of the line, those on this surface: beside a contact that isn't level the
+			// nearest is soon past it.
+			vec2 at = vec2(px) + dir * float(way * k);
+			ivec2 base = ivec2(floor(at + 1e-3));
+			float past = max(dot(at - vec2(base), vec2(row)), 0.0);
+			vec4 light = vec4(0.0);
+			float taken = 0.0;
+			float on = 0.0; // the share of the tap on this surface
+			for (int j = 0; j < 2; j++) {
+				ivec2 q = base + row * j;
+				float share = j == 0 ? 1.0 - past : past;
+				if (share < 0.01 || any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, f.sizes.zw))) {
+					continue;
+				}
+				vec4 gq = texelFetch(guide_tex, q, 0);
+				vec3 d = view_from_linear(vec2(frame_pixel(q, f.sizes.zw)), gq.x, f.proj_info) - pos;
+				float off = abs(dot(n, d));
+				float facing = dot(n, oct_decode(gq.yz));
+				if (gq.x <= 0.0 || off > 4.0 * plane_tolerance || dot(d, d) > 9.0 * span * span || facing < 0.9) {
+					continue;
+				}
+				on += share;
+				if (gq.w > 0.0) {
+					float ratio = log(gq.w / reach);
+					float wq = share * exp(-off / plane_tolerance - dot(d, d) / (2.0 * span * span) - ratio * ratio / (2.0 * ALIKE * ALIKE)) * pow(facing, 32.0);
+					light += texelFetch(light_in, q, 0) * wq;
+					taken += wq;
+				}
+			}
+			if (on <= 0.0) {
 				ends = true;
 				break;
 			}
-			vec4 gq = texelFetch(guide_tex, q, 0);
-			vec3 d = view_from_linear(vec2(frame_pixel(q, f.sizes.zw)), gq.x, f.proj_info) - pos;
-			float off = abs(dot(n, d));
-			if (gq.x <= 0.0 || off > 4.0 * plane_tolerance || dot(d, d) > 9.0 * span * span) {
-				ends = true;
-				break;
-			}
-			float ratio = gq.w > 0.0 ? log(gq.w / reach) : 0.0;
-			w = min(w, gq.w > 0.0 ? exp(-off / plane_tolerance - dot(d, d) / (2.0 * span * span) - ratio * ratio / (2.0 * ALIKE * ALIKE)) * pow(max(dot(n, oct_decode(gq.yz)), 0.0), 32.0) : 0.0);
-			pair += texelFetch(light_in, q, 0);
+			w = min(w, taken / on);
+			pair += light / max(taken, 1e-6);
 		}
 		if (ends) {
 			break;
