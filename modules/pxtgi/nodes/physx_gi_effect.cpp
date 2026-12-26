@@ -984,7 +984,13 @@ int walk_world(vec3 o, vec3 d, inout float t, out vec3 normal, bool any_hit) {
 					normal = normalize(n.x * q.r0.xyz + n.y * q.r1.xyz + n.z * q.r2.xyz);
 					hit = mesh;
 					traced_albedo = triangle_albedo(mesh_tris, k);
-					if (any_hit) {
+#ifdef BLOCKER_DISTANCE
+					// Through a face it leaves the mesh by: the one it came in by is nearer.
+					bool enters = det * dot(q.r0.xyz, cross(q.r1.xyz, q.r2.xyz)) < 0.0;
+#else
+					const bool enters = true;
+#endif
+					if (any_hit && enters) {
 						return hit;
 					}
 				}
@@ -1044,6 +1050,11 @@ int walk_world(vec3 o, vec3 d, inout float t, out vec3 normal, bool any_hit) {
 					break;
 				}
 			} else {
+#ifdef BLOCKER_DISTANCE
+				if (any_hit && hit >= 0) {
+					return hit; // the mesh it hit is done
+				}
+#endif
 				mesh = -1;
 				if (box_entry(o, inv, bvh.n[e].lo.xyz, bvh.n[e].hi.xyz, t) < 1e30) {
 					node = e;
@@ -3191,6 +3202,8 @@ layout(push_constant, std430) uniform Params {
 }
 pc;
 #define INSIDE_SHAPE
+// An any-hit ray stops at a mesh's near side, not the first triangle it tests: t is then where the blocker starts.
+#define BLOCKER_DISTANCE
 @WORLD@
 
 // A pixel's random numbers for light i this frame. xy: a lattice over the pixels (x g1 + y g2, searched for the
