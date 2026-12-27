@@ -1025,9 +1025,9 @@ uint32_t sah_split(LocalVector<BuildItem> &p_items, uint32_t p_from, uint32_t p_
 }
 
 // The tree: binned SAH splits (median where SAH finds none), leaves of up to p_max_leaf, depth first (an inner node's
-// left child right after it), the primitives in leaf order. Never deeper than 15 levels (the shader's walk keeps a
-// 16-entry stack): a node that deep is a leaf.
-int build_bvh(LocalVector<BuildItem> &p_items, uint32_t p_from, uint32_t p_to, const float *p_source, LocalVector<float> &r_nodes, LocalVector<float> &r_primitives, LocalVector<int> &r_order, uint32_t p_max_leaf, int p_depth = 0) {
+// left child right after it), the primitives in leaf order. At most p_levels deep (the shader's walk has a
+// stack of a fixed size): a split leaving a side more shapes than the levels below can part is a median one instead.
+int build_bvh(LocalVector<BuildItem> &p_items, uint32_t p_from, uint32_t p_to, const float *p_source, LocalVector<float> &r_nodes, LocalVector<float> &r_primitives, LocalVector<int> &r_order, uint32_t p_max_leaf, int p_levels) {
 	// The node's bounds and its shapes' centres' bounds, by plain min / max.
 	Vector3 lo = p_items[p_from].lo;
 	Vector3 hi = p_items[p_from].hi;
@@ -1052,9 +1052,10 @@ int build_bvh(LocalVector<BuildItem> &p_items, uint32_t p_from, uint32_t p_to, c
 	out[6] = hi.z;
 	const uint32_t count = p_to - p_from;
 	uint32_t mid = p_from;
-	if (count > p_max_leaf && p_depth < 15) {
+	if (count > p_max_leaf && p_levels > 0) {
 		mid = sah_split(p_items, p_from, p_to, centers);
-		if (mid == p_from || mid == p_to) {
+		const uint32_t side_max = p_max_leaf << (p_levels - 1);
+		if (mid == p_from || mid == p_to || MAX(mid - p_from, p_to - mid) > side_max) {
 			const int axis = centers.get_longest_axis_index();
 			mid = p_from + count / 2;
 			std::nth_element(p_items.ptr() + p_from, p_items.ptr() + mid, p_items.ptr() + p_to, [axis](const BuildItem &a, const BuildItem &b) {
@@ -1076,8 +1077,8 @@ int build_bvh(LocalVector<BuildItem> &p_items, uint32_t p_from, uint32_t p_to, c
 		memcpy(&out[7], &leaf_count, sizeof(int));
 		return node;
 	}
-	build_bvh(p_items, p_from, mid, p_source, r_nodes, r_primitives, r_order, p_max_leaf, p_depth + 1);
-	const int right = build_bvh(p_items, mid, p_to, p_source, r_nodes, r_primitives, r_order, p_max_leaf, p_depth + 1);
+	build_bvh(p_items, p_from, mid, p_source, r_nodes, r_primitives, r_order, p_max_leaf, p_levels - 1);
+	const int right = build_bvh(p_items, mid, p_to, p_source, r_nodes, r_primitives, r_order, p_max_leaf, p_levels - 1);
 	out = &r_nodes[node * PhysXGIEffect::NODE_FLOATS];
 	memcpy(&out[3], &right, sizeof(int));
 	const int zero = 0;
@@ -2713,10 +2714,11 @@ void PXTGI3D::_update_primitives(PhysXGIEffect::Snapshot &r_snapshot, const Vect
 		ordered_floats.clear();
 		tree_nodes.clear();
 		leaf_order.clear();
-		// With triangle meshes, leaves of one shape (the walk enters a mesh straight from its leaf).
+		// With triangle meshes, leaves of one shape (the walk enters a mesh straight from its leaf). The levels fill the
+		// walk's stack (WALK_DEPTH), beside a mesh's own 23.
 		tree_mesh_walk = mesh_shapes;
 		if (!items.is_empty()) {
-			build_bvh(items, 0, items.size(), entry_floats.ptr(), tree_nodes, ordered_floats, leaf_order, tree_mesh_walk ? 1 : 4);
+			build_bvh(items, 0, items.size(), entry_floats.ptr(), tree_nodes, ordered_floats, leaf_order, tree_mesh_walk ? 1 : 4, tree_mesh_walk ? 17 : 15);
 		}
 		entry_slot.resize(n);
 		for (int i = 0; i < n; i++) {
