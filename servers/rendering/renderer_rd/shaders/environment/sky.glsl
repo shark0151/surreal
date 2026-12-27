@@ -359,6 +359,11 @@ void main() {
 	// For both mobile and clustered, we also bake in the exposure value for the environment and camera.
 	frag_color.rgb = frag_color.rgb * params.luminance_multiplier;
 
+#if !defined(USE_CUBEMAP_PASS) && !defined(USE_HALF_RES_PASS) && !defined(USE_QUARTER_RES_PASS)
+	// The sun's disk can be more than a half float holds.
+	frag_color.rgb = min(frag_color.rgb, vec3(65000.0));
+#endif
+
 	// Blending is disabled for Sky, so alpha doesn't blend.
 	// Alpha is used for subsurface scattering so make sure it doesn't get applied to Sky.
 	if (!AT_CUBEMAP_PASS && !AT_HALF_RES_PASS && !AT_QUARTER_RES_PASS) {

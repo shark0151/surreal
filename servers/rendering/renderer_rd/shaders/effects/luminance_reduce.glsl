@@ -44,7 +44,8 @@ void main() {
 	if (any(lessThan(pos, params.source_size))) {
 #ifdef READ_TEXTURE
 		vec3 v = texelFetch(source_texture, pos, 0).rgb;
-		tmp_data[t] = max(v.r, max(v.g, v.b));
+		// Limited, so that a few pixels of the sun's disk don't set the exposure.
+		tmp_data[t] = min(max(v.r, max(v.g, v.b)), 200.0);
 #else
 		tmp_data[t] = imageLoad(source_luminance, pos).r;
 #endif

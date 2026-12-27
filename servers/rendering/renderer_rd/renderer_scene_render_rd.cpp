@@ -577,7 +577,22 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		RD::get_singleton()->draw_command_end_label();
 	}
 
-	if (can_use_effects && p_render_data->environment.is_valid() && environment_get_glow_enabled(p_render_data->environment)) {
+	bool use_glow = can_use_effects && p_render_data->environment.is_valid() && environment_get_glow_enabled(p_render_data->environment);
+	const bool use_glare = use_glow && glare && environment_get_glow_blend_mode(p_render_data->environment) == RSE::ENV_GLOW_BLEND_MODE_GLARE;
+	int glare_level = -1;
+
+	if (use_glare) {
+		RENDER_TIMESTAMP("Glow");
+		RD::get_singleton()->draw_command_begin_label("Glare");
+
+		rb->allocate_blur_textures();
+		// Without perspective there's no angle: as if seen with a field of view of 75 degrees.
+		const float tan_half_fov = p_render_data->scene_data->cam_orthogonal ? 0.767f : 1.0f / Math::abs(p_render_data->scene_data->cam_projection.columns[1][1]);
+		glare_level = glare->process(rb, environment_get_glow_intensity(p_render_data->environment), tan_half_fov);
+		use_glow = glare_level >= 0;
+
+		RD::get_singleton()->draw_command_end_label();
+	} else if (use_glow) {
 		RENDER_TIMESTAMP("Glow");
 
 		rb->allocate_blur_textures();
@@ -688,12 +703,18 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			tonemap.exposure_texture = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
 		}
 
-		if (can_use_effects && p_render_data->environment.is_valid() && environment_get_glow_enabled(p_render_data->environment)) {
+		if (use_glow) {
 			tonemap.use_glow = true;
 			tonemap.glow_mode = environment_get_glow_blend_mode(p_render_data->environment);
+			if (tonemap.glow_mode == RSE::ENV_GLOW_BLEND_MODE_GLARE && !use_glare) {
+				tonemap.glow_mode = RSE::ENV_GLOW_BLEND_MODE_MIX;
+			}
 			tonemap.glow_intensity = tonemap.glow_mode == RSE::ENV_GLOW_BLEND_MODE_MIX ? environment_get_glow_mix(p_render_data->environment) : environment_get_glow_intensity(p_render_data->environment);
 			for (int i = 0; i < RSE::MAX_GLOW_LEVELS; i++) {
 				tonemap.glow_levels[i] = environment_get_glow_levels(p_render_data->environment)[i];
+			}
+			if (use_glare) {
+				tonemap.glow_levels[0] = glare_level;
 			}
 
 			Size2i msize = rb->get_texture_slice_size(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1, 0);
@@ -1877,6 +1898,9 @@ void RendererSceneRenderRD::init() {
 	bokeh_dof = memnew(RendererRD::BokehDOF(!can_use_storage));
 	copy_effects = memnew(RendererRD::CopyEffects(raster_effects));
 	debug_effects = memnew(RendererRD::DebugEffects);
+	if (can_use_storage) {
+		glare = memnew(RendererRD::Glare);
+	}
 	luminance = memnew(RendererRD::Luminance(!can_use_storage));
 	smaa = memnew(RendererRD::SMAA);
 	tone_mapper = memnew(RendererRD::ToneMapper(!can_use_storage));
@@ -1898,6 +1922,9 @@ RendererSceneRenderRD::~RendererSceneRenderRD() {
 	memdelete(bokeh_dof);
 	memdelete(copy_effects);
 	memdelete(debug_effects);
+	if (glare) {
+		memdelete(glare);
+	}
 	memdelete(luminance);
 	memdelete(smaa);
 	memdelete(tone_mapper);

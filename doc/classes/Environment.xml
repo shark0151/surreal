@@ -460,6 +460,10 @@
 		<constant name="GLOW_BLEND_MODE_MIX" value="4" enum="GlowBlendMode">
 			Mixes the glow image with the scene image. Best used with [member glow_bloom] to avoid darkening the scene.
 		</constant>
+		<constant name="GLOW_BLEND_MODE_GLARE" value="5" enum="GlowBlendMode">
+			Spreads light the way it scatters inside the eye, by angle: every pixel gives the same share of its light to its surroundings, following the CIE's glare formula. There is no threshold and no light is added, so only what is much brighter than its surroundings visibly glows. It looks the same at any resolution and scales with the camera's field of view. Of the other glow properties only [member glow_intensity] is used: [code]1.0[/code] is the eye's glare, a clean camera lens has less.
+			[b]Note:[/b] Only available in the Forward+ renderer. In the Mobile renderer it's the same as [constant GLOW_BLEND_MODE_MIX].
+		</constant>
 		<constant name="FOG_MODE_EXPONENTIAL" value="0" enum="FogMode">
 			Use a physically-based fog model defined primarily by fog density.
 		</constant>

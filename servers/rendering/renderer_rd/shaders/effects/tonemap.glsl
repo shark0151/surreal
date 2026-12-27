@@ -410,6 +410,7 @@ vec3 gather_glow(SAMPLER_FORMAT tex, vec2 uv) { // sample all selected glow leve
 #define GLOW_MODE_SOFTLIGHT 2
 #define GLOW_MODE_REPLACE 3
 #define GLOW_MODE_MIX 4
+#define GLOW_MODE_GLARE 5
 
 // Applies glow using the selected blending mode. Does not handle the mix blend mode.
 vec3 apply_glow(vec3 color, vec3 glow, float white) {
@@ -875,7 +876,15 @@ void main() {
 		color.rgb = do_fxaa(color.rgb, exposure, uv_interp);
 	}
 
-	if (bool(params.flags & FLAG_USE_GLOW) && params.glow_mode != GLOW_MODE_SOFTLIGHT) {
+	if (bool(params.flags & FLAG_USE_GLOW) && params.glow_mode == GLOW_MODE_GLARE) {
+		// Alpha is the share of its light that a pixel gives away.
+#ifdef USE_MULTIVIEW
+		vec4 glare = textureLod(source_glow, vec3(uv_interp, ViewIndex), params.glow_levels[0]);
+#else
+		vec4 glare = textureLod(source_glow, uv_interp, params.glow_levels[0]);
+#endif
+		color.rgb = color.rgb * (1.0 - glare.a) + glare.rgb * exposure;
+	} else if (bool(params.flags & FLAG_USE_GLOW) && params.glow_mode != GLOW_MODE_SOFTLIGHT) {
 		vec3 glow = gather_glow(source_glow, uv_interp) * params.glow_intensity;
 		if (params.glow_map_strength > 0.001) {
 			glow = mix(glow, texture(glow_map, uv_interp).rgb * glow, params.glow_map_strength);

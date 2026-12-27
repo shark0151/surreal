@@ -682,6 +682,7 @@ enum EnvironmentGlowBlendMode {
 	ENV_GLOW_BLEND_MODE_SOFTLIGHT,
 	ENV_GLOW_BLEND_MODE_REPLACE,
 	ENV_GLOW_BLEND_MODE_MIX,
+	ENV_GLOW_BLEND_MODE_GLARE,
 };
 
 enum EnvironmentToneMapper {

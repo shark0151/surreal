@@ -5829,6 +5829,9 @@
 		<constant name="ENV_GLOW_BLEND_MODE_MIX" value="4" enum="EnvironmentGlowBlendMode">
 			Mixes the glow image with the scene image. Best used with [member Environment.glow_bloom] to avoid darkening the scene.
 		</constant>
+		<constant name="ENV_GLOW_BLEND_MODE_GLARE" value="5" enum="EnvironmentGlowBlendMode">
+			Spreads light the way it scatters inside the eye. See [constant Environment.GLOW_BLEND_MODE_GLARE].
+		</constant>
 		<constant name="ENV_FOG_MODE_EXPONENTIAL" value="0" enum="EnvironmentFogMode">
 			Use a physically-based fog model defined primarily by fog density.
 		</constant>
