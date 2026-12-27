@@ -217,6 +217,10 @@ static _FORCE_INLINE_ void store_transform_3x3(const Basis &p_basis, float *p_ar
 	p_array[11] = 0;
 }
 
+// What the lights' energy in a sky shader (LIGHT0_ENERGY and so on) is relative to with physical light units: the midday
+// sun's illuminance (DirectionalLight3D's default), whose sky Environment's background_intensity is the luminance of.
+static constexpr float MIDDAY_SUN_LUX = 100000.0f;
+
 void SkyRD::_render_sky(RD::DrawListID p_list, float p_time, RID p_fb, PipelineCacheRD *p_pipeline, RID p_uniform_set, RID p_texture_set, const Projection &p_projection, const Basis &p_orientation, const Vector3 &p_position, float p_luminance_multiplier, float p_brightness_multiplier, float p_border_size) {
 	SkyPushConstant sky_push_constant;
 
@@ -993,6 +997,7 @@ SkyRD::~SkyRD() {
 }
 
 // p_provided_fog: the volumetric fog an effect provides (COMPOSITOR_EFFECT_FLAG_PROVIDES_FOG) in place of Godot's own.
+// Its textures: use_provided_fog, once the effect has drawn this frame's.
 void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_size, const RenderSceneBuffersRD::ProvidedFog *p_provided_fog) {
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
 	ERR_FAIL_COND(p_render_data->environment.is_null());
@@ -1138,12 +1143,10 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 				float sign = light_storage->light_is_negative(base) ? -1 : 1;
 				sky_light_data.energy = sign * light_storage->light_get_param(base, RSE::LIGHT_PARAM_ENERGY);
 
+				// Without the camera's exposure: the whole sky is exposed once, by its brightness multiplier. A sky made from
+				// this light (PhysicalSkyMaterial) isn't linear in it either: its colors would change with the exposure.
 				if (RendererSceneRenderRD::get_singleton()->is_using_physical_light_units()) {
-					sky_light_data.energy *= light_storage->light_get_param(base, RSE::LIGHT_PARAM_INTENSITY);
-				}
-
-				if (p_render_data->camera_attributes.is_valid()) {
-					sky_light_data.energy *= RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes);
+					sky_light_data.energy *= light_storage->light_get_param(base, RSE::LIGHT_PARAM_INTENSITY) / MIDDAY_SUN_LUX;
 				}
 
 				Color linear_col = light_storage->light_get_color(base).srgb_to_linear();
@@ -1233,23 +1236,6 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 		sky_scene_state.ubo.volumetric_fog_inv_length = 1.0 / p_provided_fog->length;
 		sky_scene_state.ubo.volumetric_fog_detail_spread = p_provided_fog->spread > 0.0 ? 1.0 / p_provided_fog->spread : 1.0;
 		sky_scene_state.ubo.volumetric_fog_screen = 1;
-		const RID textures[3] = { p_provided_fog->map, p_provided_fog->screen, p_provided_fog->screen_depth };
-		if (!RD::get_singleton()->uniform_set_is_valid(sky_scene_state.provided_fog_uniform_set) || textures[0] != sky_scene_state.provided_fog_for[0] || textures[1] != sky_scene_state.provided_fog_for[1] || textures[2] != sky_scene_state.provided_fog_for[2]) {
-			if (RD::get_singleton()->uniform_set_is_valid(sky_scene_state.provided_fog_uniform_set)) {
-				RD::get_singleton()->free_rid(sky_scene_state.provided_fog_uniform_set);
-			}
-			Vector<RD::Uniform> uniforms;
-			for (int i = 0; i < 3; i++) {
-				RD::Uniform u;
-				u.binding = i;
-				u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
-				u.append_id(textures[i]);
-				uniforms.push_back(u);
-				sky_scene_state.provided_fog_for[i] = textures[i];
-			}
-			sky_scene_state.provided_fog_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, sky_shader.default_shader_rd, SKY_SET_FOG);
-		}
-		sky_scene_state.fog_uniform_set = sky_scene_state.provided_fog_uniform_set;
 	}
 
 	sky_scene_state.view_count = p_render_data->scene_data->view_count;
@@ -1302,13 +1288,38 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 	sky_scene_state.ubo.fog_light_color[0] = fog_color.r * fog_energy;
 	sky_scene_state.ubo.fog_light_color[1] = fog_color.g * fog_energy;
 	sky_scene_state.ubo.fog_light_color[2] = fog_color.b * fog_energy;
-	sky_scene_state.ubo.fog_sun_scatter = RendererSceneRenderRD::get_singleton()->environment_get_fog_sun_scatter(p_render_data->environment);
+	// Drawn over the exposed sky: the lights' energy as the scene's own fog takes it (the shader multiplies by pi).
+	float fog_light_exposure = p_render_data->camera_attributes.is_valid() ? RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes) : 1.0f;
+	if (RendererSceneRenderRD::get_singleton()->is_using_physical_light_units()) {
+		fog_light_exposure *= MIDDAY_SUN_LUX / Math::PI;
+	}
+	sky_scene_state.ubo.fog_sun_scatter = RendererSceneRenderRD::get_singleton()->environment_get_fog_sun_scatter(p_render_data->environment) * fog_light_exposure;
 
 	sky_scene_state.ubo.fog_sky_affect = RendererSceneRenderRD::get_singleton()->environment_get_fog_sky_affect(p_render_data->environment);
 	sky_scene_state.ubo.volumetric_fog_sky_affect = RendererSceneRenderRD::get_singleton()->environment_get_volumetric_fog_sky_affect(p_render_data->environment);
 	sky_scene_state.ubo.fog_use_legacy_blending = RendererSceneRenderRD::get_singleton()->fog_use_legacy_blending_get();
 
 	RD::get_singleton()->buffer_update(sky_scene_state.uniform_buffer, 0, sizeof(SkySceneState::UBO), &sky_scene_state.ubo);
+}
+
+void SkyRD::use_provided_fog(const RenderSceneBuffersRD::ProvidedFog &p_fog) {
+	const RID textures[3] = { p_fog.map, p_fog.screen, p_fog.screen_depth };
+	if (!RD::get_singleton()->uniform_set_is_valid(sky_scene_state.provided_fog_uniform_set) || textures[0] != sky_scene_state.provided_fog_for[0] || textures[1] != sky_scene_state.provided_fog_for[1] || textures[2] != sky_scene_state.provided_fog_for[2]) {
+		if (RD::get_singleton()->uniform_set_is_valid(sky_scene_state.provided_fog_uniform_set)) {
+			RD::get_singleton()->free_rid(sky_scene_state.provided_fog_uniform_set);
+		}
+		Vector<RD::Uniform> uniforms;
+		for (int i = 0; i < 3; i++) {
+			RD::Uniform u;
+			u.binding = i;
+			u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+			u.append_id(textures[i]);
+			uniforms.push_back(u);
+			sky_scene_state.provided_fog_for[i] = textures[i];
+		}
+		sky_scene_state.provided_fog_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, sky_shader.default_shader_rd, SKY_SET_FOG);
+	}
+	sky_scene_state.fog_uniform_set = sky_scene_state.provided_fog_uniform_set;
 }
 
 void SkyRD::update_radiance_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_env, const Vector3 &p_global_pos, double p_time, float p_luminance_multiplier, float p_brightness_multiplier) {
@@ -1330,6 +1341,19 @@ void SkyRD::update_radiance_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, 
 		update_single_frame = true;
 		sky_mode = RSE::SKY_MODE_QUALITY;
 	}
+
+	// The map keeps the exposure it was first baked at, and those reading it scale it to the frame's: a change of exposure
+	// needs no new bake, and its levels, baked a frame each, never hold different ones. Baked at another, all levels at
+	// once, only when the frame's is so far off that half floats lose detail, or with depth fog in it (never exposed).
+	const float exposure = p_luminance_multiplier * p_brightness_multiplier;
+	const bool fogged = RendererSceneRenderRD::get_singleton()->environment_get_fog_enabled(p_env);
+	if (fogged ? exposure != sky->baked_exposure : (exposure > sky->baked_exposure * 16.0f || exposure * 16.0f < sky->baked_exposure)) {
+		sky->baked_exposure = exposure;
+		sky->reflection.dirty = true;
+		update_single_frame = true;
+		sky_mode = sky_mode == RSE::SKY_MODE_REALTIME ? sky_mode : RSE::SKY_MODE_QUALITY;
+	}
+	p_brightness_multiplier = sky->baked_exposure / p_luminance_multiplier;
 
 	int max_processing_layer = sky_use_octmap_array ? sky->reflection.layers.size() : sky->reflection.layers[0].mipmaps.size();
 
@@ -1415,7 +1439,6 @@ void SkyRD::update_radiance_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, 
 			}
 			sky->processing_layer = 1;
 		}
-		sky->baked_exposure = p_luminance_multiplier;
 		sky->reflection.dirty = false;
 
 	} else {
