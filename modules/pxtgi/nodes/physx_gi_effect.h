@@ -65,6 +65,9 @@ public:
 	RID front_reflect_accum[2];
 	RID front_reflect_depth[2];
 	RID front_reflect_filtered[2];
+	RID reflect_reach; // half size: how far this frame's reflection rays went (the front layer's, once its turn comes)
+	RID reflect_fog; // quarter size: the fog along them, and how far away their surfaces are
+	RID reflect_fog_depth;
 	RID unlit[2]; // frame size: which pixels showed an unlit material (1), written by the resolve; ping-ponged
 	RID reference_sum; // the GI buffer's size: PXTGI3D path_traced_reference's paths summed (light, first rays that hit)
 	// Frames rendered (whose turn it is to be traced), and each pixel's frames since its light (in accum) was traced;
@@ -301,6 +304,7 @@ private:
 		PASS_VOLUME_FILTER,
 		PASS_ALONG,
 		PASS_FOG_MAP_BLUR,
+		PASS_REFLECT_FOG,
 		PASS_COUNT,
 	};
 	static constexpr uint32_t REFERENCE_PATHS = 4096; // per pixel, then the reference stops tracing
@@ -350,7 +354,7 @@ private:
 	void _read_debug_cells(RenderingDevice *p_rd, const Vector3 &p_camera);
 
 	bool _ensure(RenderingDevice *p_rd);
-	void _dispatch(RenderingDevice *p_rd, int p_pass, const Vector<RD::Uniform> &p_uniforms, const Size2i &p_size, const void *p_push, uint32_t p_push_size);
+	void _dispatch(RenderingDevice *p_rd, int p_pass, const Vector<RD::Uniform> &p_uniforms, const Size2i &p_size, const void *p_push, uint32_t p_push_size, const char *p_name = nullptr); // p_name: its timestamp's, the pass's unless given
 	void _render(int p_callback_type, const RenderData *p_render_data);
 
 protected:

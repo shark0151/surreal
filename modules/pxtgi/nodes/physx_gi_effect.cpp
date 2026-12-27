@@ -2078,7 +2078,7 @@ float ray_weight(vec3 x, vec3 dir, vec3 n, float bright_share, vec3 h, vec3 hn, 
 }
 )";
 
-const char *SHADERS[20] = {
+const char *SHADERS[21] = {
 	// PASS_ATROUS: one pass of an edge-aware a-trous filter (3x3 taps, spaced by the pass's step) over neighbors on the
 	// same surface (the same plane, facing the same way), within a reach set by how far what lights the texel is: a
 	// fraction of its rays' harmonic mean hit distance, as an irradiance cache sizes a record's reach. Light from far away
@@ -2231,6 +2231,7 @@ layout(set = 0, binding = 0) uniform sampler2D depth_tex;
 layout(set = 0, binding = 1) uniform sampler2D normal_tex;
 layout(set = 0, binding = 2) uniform sampler2D color_tex;
 layout(rgba16f, set = 0, binding = 3) uniform restrict writeonly image2D dst;
+layout(r16f, set = 0, binding = 15) uniform restrict writeonly image2D reach_out; // how far the ray went (0: none, or unknown; 60000: out of the scene)
 layout(set = 0, binding = 12) uniform sampler2DArray probe_atlas;
 // The surfaces the rays leave from: the opaque ones (depth_tex, normal_tex) or the front layer's.
 layout(set = 0, binding = 13) uniform sampler2D surface_depth_tex;
@@ -2295,12 +2296,14 @@ void main() {
 	float rough = decode_roughness(nr.w);
 	if (depth <= 0.0 || int(f.reflect.x) == 0 || rough > f.reflect.y) {
 		imageStore(dst, px, vec4(0.0));
+		imageStore(reach_out, px, vec4(0.0));
 		return;
 	}
 	vec3 n = normalize(nr.xyz * 2.0 - 1.0);
 	vec3 p = view_from_pixel(vec2(fp), depth, f.proj_info, f.clip.x, f.clip.y);
 	if (probe_overrides((f.view_to_world * vec4(p, 1.0)).xyz, 2)) {
 		imageStore(dst, px, vec4(0.0));
+		imageStore(reach_out, px, vec4(0.0));
 		return;
 	}
 	vec3 v = normalize(p);
@@ -2327,6 +2330,7 @@ void main() {
 	mirror_hit = rough < 0.06;
 	vec3 light = vec3(0.0);
 	bool found = false;
+	float went = 0.0;
 	float last = 0.0;
 	for (int s = 0; s < STEPS; s++) {
 		float along = reach * pow((float(s) + jitter) / float(STEPS), 2.0);
@@ -2369,6 +2373,7 @@ void main() {
 			if (on_screen(pp)) {
 				light = texture(color_tex, pp / vec2(f.sizes.xy)).rgb;
 				found = screen_unfogged(pp, pd, light);
+				went = length(hv - origin);
 			}
 			break;
 		}
@@ -2383,9 +2388,11 @@ void main() {
 			light = world_light(world_origin + world_dir * far, wn, hit, depth_tex, color_tex, true, true, true);
 			found = true;
 		}
+		went = hit >= 0 ? far : 60000.0;
 	}
 	vec4 result = found ? vec4(light, 1.0) : vec4(0.0);
 	imageStore(dst, px, any(isnan(result)) || any(isinf(result)) ? vec4(0.0) : result);
+	imageStore(reach_out, px, vec4(found || went >= 60000.0 ? went : 0.0));
 }
 )",
 	// PASS_REFLECT_TEMPORAL: the reflection rays blended into what the same surface accumulated before (reprojected by
@@ -4572,8 +4579,9 @@ void main() {
 }
 )",
 	// PASS_FOG: the volumetric fog PXTGI provides (RenderSceneBuffersRD::provided_fog), marched along each texel's own
-	// ray: the screen's texels (a pc.size.w pixel square each) up to the surface their middle pixel shows, or the map's
-	// columns through its depth slices (as Godot's fog map). At each step, the light the fog scatters toward the camera:
+	// ray: the screen's texels (a pc.size.w pixel square each) up to the surface their middle pixel shows, the map's
+	// columns through its depth slices (as Godot's fog map), or the reflections' rays (a texel per 2 x 2 of them; for
+	// PASS_REFLECT_FOG). At each step, the light the fog scatters toward the camera:
 	// the sun, the omni and the spot lights (traced, from a point of the light), the GI volume's and the ambient light,
 	// plus its glow. The steps' offsets and the lights' points are fixed per texel, a 4 x 4 pattern PASS_FOG_BLUR evens
 	// out: nothing changes from frame to frame but the scene.
@@ -4592,6 +4600,7 @@ layout(rgba16f, set = 0, binding = 32) uniform restrict writeonly image3D fog_ma
 // The sun map (as the sun map pass writes it, and as the marches read it)
 layout(r32f, set = 0, binding = 33) uniform restrict writeonly image2D sun_map_out;
 layout(set = 0, binding = 34) uniform sampler2D sun_map;
+layout(set = 0, binding = 35) uniform sampler2D reach_tex; // PASS_REFLECT's reach_out
 // PASS_VOLUME_FILTER's light, and PASS_VOLUME's reach
 layout(set = 0, binding = 40) uniform sampler3D volume_light0;
 layout(set = 0, binding = 41) uniform sampler3D volume_light1;
@@ -4600,7 +4609,7 @@ layout(set = 0, binding = 46) uniform sampler3D volume_reach0;
 layout(set = 0, binding = 47) uniform sampler3D volume_reach1;
 layout(set = 0, binding = 48) uniform sampler3D volume_reach2;
 layout(push_constant, std430) uniform Params {
-	ivec4 size; // xy: the texels (the screen's, or the map's columns), z: the map's slices (0: the screen, -1: the sun map), w: a texel's pixels across
+	ivec4 size; // xy: the texels (the screen's, or the map's columns), z: the map's slices (0: the screen, -1: the sun map, -2: the reflections), w: a texel's pixels across (the reflections: the first texel, 16 bits each way)
 	vec4 fog; // x: density, y: anisotropy, z: length, w: detail spread
 	vec4 scattering; // rgb: the share of the light arriving it scatters (times density), w: how much of the GI volume's it takes
 	vec4 emission; // rgb: its glow (times density), w: how much ambient light it takes
@@ -4734,10 +4743,17 @@ float sun_column_lowest(vec3 x, vec3 l) {
 }
 
 // How much of the sun's light reaches world point x by the sun map (its four texels around x, each in or out); -1
-// past the map.
+// where the map holds nothing.
 float sun_reaches(vec3 x) {
 	if (SUN_MAP_SIZE == 0) {
 		return -1.0;
+	}
+	if (pc.size.z == -2) {
+		// The map holds only what the view reads (sun_column_lowest).
+		vec3 v = (f.world_to_view * vec4(x, 1.0)).xyz;
+		if (v.z > -1e-3 || -v.z > pc.fog.z || !on_screen(pixel_from_view(v, f.proj_info))) {
+			return -1.0;
+		}
 	}
 	vec2 p = (vec2(dot(x, sun_u), dot(x, sun_v)) - sun_corner) / SUN_MAP_TEXEL - 0.5;
 	if (any(lessThan(p, vec2(0.0))) || any(greaterThanEqual(p, vec2(SUN_MAP_SIZE - 1)))) {
@@ -4904,10 +4920,13 @@ void main() {
 		return;
 	}
 	ivec2 t = ivec2(gl_GlobalInvocationID.xy);
+	if (pc.size.z == -2) {
+		t += ivec2(pc.size.w & 0xffff, pc.size.w >> 16);
+	}
 	if (any(greaterThanEqual(t, pc.size.xy))) {
 		return;
 	}
-	if (pc.size.z < 0) {
+	if (pc.size.z == -1) {
 		// A sun map texel: traced down from where its ray enters the box around every shape, as far as the fog reads
 		// (the rest is never read: left as it is).
 		vec3 l = f.sun_direction.xyz;
@@ -4929,25 +4948,54 @@ void main() {
 	// A screen texel: its middle pixel's ray, up to the surface it shows (the sky: the fog's length), in steps that each
 	// add an equal share. The GI volume's light changes slowly: taken once per two steps, between them (as the map's,
 	// once per two slices).
+	float far = 0.0;
 	ivec2 px = min(t * pc.size.w + pc.size.w / 2, f.sizes.xy - 1);
+	if (pc.size.z == -2) {
+		// A reflection: from the surface along its mirrored ray, as far as the ray of the first of its 2 x 2 texels that
+		// took one went, within the fog's length from the camera.
+		ivec2 rays = textureSize(reach_tex, 0);
+		float reach = 0.0;
+		for (int k = 0; k < 4 && reach <= 0.0; k++) {
+			ivec2 r = min(t * 2 + ivec2(k & 1, k >> 1), rays - 1);
+			reach = texelFetch(reach_tex, r, 0).r;
+			px = frame_pixel(r, rays);
+		}
+		if (reach <= 0.0) {
+			imageStore(fog_depth_out, t, vec4(0.0));
+			return;
+		}
+		far = reach;
+	}
 	float depth = texelFetch(depth_tex, px, 0).r;
 	float surface = depth > 0.0 ? linear_depth(depth, f.clip.x, f.clip.y) : 0.0;
-	float end = depth > 0.0 ? min(surface, pc.fog.z) : pc.fog.z;
-	vec3 per_z = mat3(f.view_to_world) * view_from_linear(vec2(px), 1.0, f.proj_info);
-	float along = length(per_z);
-	int steps = clamp(int(ceil(end * along / 0.5)), 2, f.fog_quality.x);
-	float far = end * along;
+	vec3 from_at = eye;
+	vec3 dir = view_from_linear(vec2(px), 1.0, f.proj_info);
+	if (pc.size.z == -2) {
+		from_at = (f.view_to_world * vec4(dir * surface, 1.0)).xyz;
+		dir = reflect(normalize(dir), normalize(texelFetch(normal_tex, px, 0).xyz * 2.0 - 1.0));
+		far = min(far, max(pc.fog.z - surface, 0.0));
+	} else {
+		far = (depth > 0.0 ? min(surface, pc.fog.z) : pc.fog.z) * length(dir);
+		dir = normalize(dir);
+	}
+	dir = mat3(f.view_to_world) * dir;
+	// Four do for a reflection's: most of its sun rays are traced, off the sun map.
+	int steps = clamp(int(ceil(far / 0.5)), 2, pc.size.z == -2 ? min(f.fog_quality.x, 4) : f.fog_quality.x);
 	vec4 acc = vec4(0.0, 0.0, 0.0, 1.0);
 	vec3 gi = vec3(0.0);
 	float from = 0.0;
 	for (int k = 0; k < steps; k++) {
 		vec2 xi = fract(vec2(offset, turn) + float(k) * vec2(0.7548776662, 0.5698402910));
 		if ((k & 1) == 0) {
-			gi = volume_at(eye + per_z / along * equal_share((float(k) + (k + 1 < steps ? 0.5 : 0.0) + offset) / float(steps), far));
+			gi = volume_at(from_at + dir * equal_share((float(k) + (k + 1 < steps ? 0.5 : 0.0) + offset) / float(steps), far));
 		}
 		float to = equal_share(float(k + 1) / float(steps), far);
-		acc = fog_after(acc, fog_segment(fog_source(eye + per_z / along * equal_share((float(k) + offset) / float(steps), far), per_z / along, xi, gi), to - from));
+		acc = fog_after(acc, fog_segment(fog_source(from_at + dir * equal_share((float(k) + offset) / float(steps), far), dir, xi, gi), to - from));
 		from = to;
+	}
+	if (pc.size.z == -2) {
+		// Per share of the light behind that it hides, for rays of other lengths beside this one.
+		acc = vec4(acc.rgb / max(1.0 - acc.a, 1e-5), far);
 	}
 	imageStore(fog_out, t, clamp(acc, vec4(0.0), vec4(65504.0)));
 	imageStore(fog_depth_out, t, vec4(surface));
@@ -5254,9 +5302,72 @@ void main() {
 	imageStore(map_out, t, sum / weights);
 }
 )",
+	// PASS_REFLECT_FOG: the fog along each reflection ray (PASS_FOG's march of the reflections, evened out as
+	// PASS_FOG_BLUR does) put over what the ray found; for one that left the scene over the sky, which Godot's
+	// reflection shows through the alpha left. The march's fog around, as light per share hidden, times this ray's own
+	// share: the rays' lengths may differ from texel to texel.
+	R"(
+#[compute]
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+@COMMON@
+layout(set = 0, binding = 0) uniform sampler2D surface_depth_tex;
+layout(set = 0, binding = 1) uniform sampler2D fog_tex; // rgb: light per share hidden, a: the ray's length
+layout(set = 0, binding = 2) uniform sampler2D fog_depth; // the surface's (0: none)
+layout(set = 0, binding = 3) uniform sampler2D reach_tex;
+layout(rgba16f, set = 0, binding = 4) uniform restrict image2D light_img; // PASS_REFLECT's, premultiplied
+layout(push_constant, std430) uniform Params {
+	ivec4 region; // xy: the first reflection texel, zw: past the last
+	vec4 fog; // x: density, y: length, z: how much of it covers the sky
+}
+pc;
+
+void main() {
+	ivec2 px = ivec2(gl_GlobalInvocationID.xy) + pc.region.xy;
+	if (any(greaterThanEqual(px, pc.region.zw))) {
+		return;
+	}
+	float reach = texelFetch(reach_tex, px, 0).r;
+	if (reach <= 0.0) {
+		return;
+	}
+	float z = linear_depth(texelFetch(surface_depth_tex, frame_pixel(px, textureSize(reach_tex, 0)), 0).r, f.clip.x, f.clip.y);
+	float far = min(reach, max(pc.fog.y - z, 0.0));
+	// Weights 1 out to 1.5 texels, down to 0 at 2.5: each of the 4 x 4 pattern's offsets counts the same.
+	vec2 at = vec2(px) * 0.5 - 0.25;
+	ivec2 first = ivec2(ceil(at - 2.5));
+	ivec2 lo = pc.region.xy / 2;
+	ivec2 hi = (pc.region.zw + 1) / 2;
+	vec3 sum = vec3(0.0);
+	float weights = 0.0;
+	for (int k = 0; k < 25; k++) {
+		ivec2 q = first + ivec2(k % 5, k / 5);
+		if (any(lessThan(q, lo)) || any(greaterThanEqual(q, hi))) {
+			continue;
+		}
+		vec2 w2 = clamp(2.5 - abs(vec2(q) - at), 0.0, 1.0);
+		vec4 g = texelFetch(fog_tex, q, 0);
+		float qz = texelFetch(fog_depth, q, 0).r;
+		if (qz <= 0.0) {
+			continue;
+		}
+		// Near this surface, and seeing about as far.
+		float w = max(1.0 - abs(qz - z) / (0.1 * z + 0.05), 1e-3) * max(1.0 - abs(g.a - far) / (0.25 * far + 0.1), 1e-3);
+		w *= w2.x * w2.y * (1.0 - exp(-pc.fog.x * g.a));
+		sum += g.rgb * w;
+		weights += w;
+	}
+	if (weights <= 0.0) {
+		return;
+	}
+	float hidden = (1.0 - exp(-pc.fog.x * far)) * (reach >= 60000.0 ? pc.fog.z : 1.0);
+	vec4 c = imageLoad(light_img, px);
+	imageStore(light_img, px, vec4(c.rgb * (1.0 - hidden) + sum / weights * hidden, 1.0 - (1.0 - hidden) * (1.0 - c.a)));
+}
+)",
 };
 
-const char *PASS_NAMES[20] = { "atrous", "reflect", "reflect temporal", "cache", "resolve", "reflect filter", "reference", "shadow", "shadow filter", "shadow prefilter", "bright", "pt trace", "cap", "pt hold", "volume", "fog", "fog blur", "volume filter", "along", "fog map blur" };
+const char *PASS_NAMES[21] = { "atrous", "reflect", "reflect temporal", "cache", "resolve", "reflect filter", "reference", "shadow", "shadow filter", "shadow prefilter", "bright", "pt trace", "cap", "pt hold", "volume", "fog", "fog blur", "volume filter", "along", "fog map blur", "reflect fog" };
 
 struct FrameData {
 	float view_to_world[16];
@@ -5555,7 +5666,7 @@ void PhysXGIView::free_data() {
 	if (rd == nullptr) {
 		return;
 	}
-	for (RID *r : { &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &filtered[0], &filtered[1], &guide, &fill_reach, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &front_reflect_trace, &front_reflect_accum[0], &front_reflect_accum[1], &front_reflect_depth[0], &front_reflect_depth[1], &front_reflect_filtered[0], &front_reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &shadow_raw, &shadow_sums, &shadow_guide[0], &shadow_guide[1], &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1], &pt_older[0], &pt_older[1], &volume_probes, &volume_pasts, &volume_light[0], &volume_light[1], &volume_light[2], &volume_direction[0], &volume_direction[1], &volume_direction[2], &volume_shadow[0], &volume_shadow[1], &volume_shadow[2], &volume_reach[0], &volume_reach[1], &volume_reach[2], &volume_filtered[0], &volume_filtered[1], &volume_filtered[2], &volume_filtered[3], &volume_filtered[4], &volume_filtered[5], &fog_raw, &fog_screen[0], &fog_screen[1], &fog_depth[0], &fog_depth[1], &fog_map_raw, &fog_map, &sun_map }) {
+	for (RID *r : { &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &filtered[0], &filtered[1], &guide, &fill_reach, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &front_reflect_trace, &front_reflect_accum[0], &front_reflect_accum[1], &front_reflect_depth[0], &front_reflect_depth[1], &front_reflect_filtered[0], &front_reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &shadow_raw, &shadow_sums, &shadow_guide[0], &shadow_guide[1], &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1], &pt_older[0], &pt_older[1], &volume_probes, &volume_pasts, &volume_light[0], &volume_light[1], &volume_light[2], &volume_direction[0], &volume_direction[1], &volume_direction[2], &volume_shadow[0], &volume_shadow[1], &volume_shadow[2], &volume_reach[0], &volume_reach[1], &volume_reach[2], &volume_filtered[0], &volume_filtered[1], &volume_filtered[2], &volume_filtered[3], &volume_filtered[4], &volume_filtered[5], &fog_raw, &fog_screen[0], &fog_screen[1], &fog_depth[0], &fog_depth[1], &fog_map_raw, &fog_map, &sun_map, &reflect_reach, &reflect_fog, &reflect_fog_depth }) {
 		if (r->is_valid()) {
 			rd->free_rid(*r);
 			*r = RID();
@@ -5617,11 +5728,19 @@ void PhysXGIView::ensure(RenderingDevice *p_rd, const Size2i &p_frame, int p_tra
 		reflect_filtered[i] = p_rd->texture_create(tf, RD::TextureView());
 		front_reflect_filtered[i] = p_rd->texture_create(tf, RD::TextureView());
 	}
+	tf.format = RD::DATA_FORMAT_R16_SFLOAT;
+	reflect_reach = p_rd->texture_create(tf, RD::TextureView());
 	tf.format = RD::DATA_FORMAT_R32G32B32A32_SFLOAT; // a history: full floats, as above
 	for (int i = 0; i < 2; i++) {
 		reflect_accum[i] = p_rd->texture_create(tf, RD::TextureView());
 		front_reflect_accum[i] = p_rd->texture_create(tf, RD::TextureView());
 	}
+	tf.width = (reflect_size.x + 1) / 2;
+	tf.height = (reflect_size.y + 1) / 2;
+	tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+	reflect_fog = p_rd->texture_create(tf, RD::TextureView());
+	tf.format = RD::DATA_FORMAT_R32_SFLOAT;
+	reflect_fog_depth = p_rd->texture_create(tf, RD::TextureView());
 	tf.format = RD::DATA_FORMAT_R8_UNORM;
 	tf.width = p_frame.x;
 	tf.height = p_frame.y;
@@ -5675,7 +5794,7 @@ void PhysXGIView::ensure_volume(RenderingDevice *p_rd) {
 	}
 }
 
-void PhysXGIEffect::_dispatch(RenderingDevice *p_rd, int p_pass, const Vector<RD::Uniform> &p_uniforms, const Size2i &p_size, const void *p_push, uint32_t p_push_size) {
+void PhysXGIEffect::_dispatch(RenderingDevice *p_rd, int p_pass, const Vector<RD::Uniform> &p_uniforms, const Size2i &p_size, const void *p_push, uint32_t p_push_size, const char *p_name) {
 	Vector<RD::Uniform> uniforms = p_uniforms;
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 9, data_buffer));
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 60, Vector<RID>({ nearest_sampler, prev_fog[0] })));
@@ -5684,7 +5803,7 @@ void PhysXGIEffect::_dispatch(RenderingDevice *p_rd, int p_pass, const Vector<RD
 	const RID set = p_rd->uniform_set_create(uniforms, walk_meshes ? mesh_walk_shaders[p_pass] : shaders[p_pass], 0);
 	ERR_FAIL_COND(!set.is_valid());
 	// GPU timestamps per pass (the visual profiler shows them).
-	p_rd->capture_timestamp(String("PXTGI ") + PASS_NAMES[p_pass]);
+	p_rd->capture_timestamp(String("PXTGI ") + (p_name != nullptr ? p_name : PASS_NAMES[p_pass]));
 	const RD::ComputeListID list = p_rd->compute_list_begin();
 	p_rd->compute_list_bind_compute_pipeline(list, walk_meshes ? mesh_walk_pipelines[p_pass] : pipelines[p_pass]);
 	p_rd->compute_list_bind_uniform_set(list, set, 0);
@@ -6214,6 +6333,38 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	v.current = 1 - v.current;
 	v.fog_drawn[v.current] = false;
 
+	// PASS_FOG's parameters and what each of its marches binds, kept for the reflections' (while fog_marches).
+	struct {
+		int32_t size[4];
+		float fog[4];
+		float scattering[4];
+		float emission[4];
+		float ambient[4];
+		int32_t base[3][4];
+	} march = {};
+	Vector<RD::Uniform> fog_uniforms;
+	bool fog_marches = false;
+	float fog_sky_affect = 1.0f;
+	// The fog along the reflection rays of a region of texels, put over the light they found.
+	auto fog_reflections = [&](const RID &p_light, const RID &p_depth, const RID &p_normal, const Rect2i &p_region) {
+		if (!fog_marches) {
+			return;
+		}
+		const Point2i from = p_region.position / 2;
+		march.size[0] = (v.reflect_size.x + 1) / 2;
+		march.size[1] = (v.reflect_size.y + 1) / 2;
+		march.size[2] = -2;
+		march.size[3] = from.x | (from.y << 16);
+		Vector<RD::Uniform> uniforms = fog_uniforms;
+		uniforms.append_array({ sampled(0, nearest_sampler, p_depth), sampled(1, nearest_sampler, p_normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 30, v.reflect_fog), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 31, v.reflect_fog_depth), sampled(35, nearest_sampler, v.reflect_reach) });
+		_dispatch(rd, PASS_FOG, uniforms, (p_region.get_end() + Point2i(1, 1)) / 2 - from, &march, sizeof(march), "reflect fog march");
+		struct {
+			int32_t region[4];
+			float fog[4];
+		} put = { { p_region.position.x, p_region.position.y, p_region.get_end().x, p_region.get_end().y }, { march.fog[0], march.fog[2], fog_sky_affect, 0.0f } };
+		_dispatch(rd, PASS_REFLECT_FOG, { sampled(0, nearest_sampler, p_depth), sampled(1, nearest_sampler, v.reflect_fog), sampled(2, nearest_sampler, v.reflect_fog_depth), sampled(3, nearest_sampler, v.reflect_reach), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, p_light) }, p_region.size, &put, sizeof(put));
+	};
+
 	if (s.multi_bounce && s.primitive_count > 0) {
 		const int32_t screen[4] = { velocity.is_valid() ? 1 : 0, 0, 0, 0 };
 		_dispatch(rd, PASS_CACHE, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, bright_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]) }, Size2i(CACHE_ROW, CACHE_SLOTS / CACHE_ROW), screen, sizeof(screen));
@@ -6323,14 +6474,6 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			const Color ambient = scene_render->environment_get_ambient_light(env).srgb_to_linear();
 			const float length = MAX(scene_render->environment_get_volumetric_fog_length(env), 0.01f);
 			const float spread = MAX(scene_render->environment_get_volumetric_fog_detail_spread(env), 0.01f);
-			struct {
-				int32_t size[4];
-				float fog[4];
-				float scattering[4];
-				float emission[4];
-				float ambient[4];
-				int32_t base[3][4];
-			} march = {};
 			march.size[0] = fog_size.x;
 			march.size[1] = fog_size.y;
 			march.size[2] = 0;
@@ -6357,11 +6500,12 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 				}
 				memcpy(&march.base[i][3], &volume.spacing[i], sizeof(float));
 			}
-			Vector<RD::Uniform> fog_uniforms = { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 30, v.fog_raw), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 31, v.fog_depth[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 32, v.fog_map_raw) };
+			fog_uniforms = { sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 32, v.fog_map_raw) };
 			for (int i = 0; i < PhysXGIView::VOLUME_LEVELS; i++) {
 				fog_uniforms.push_back(sampled(40 + i, nearest_sampler, v.volume_filtered[i]));
 				fog_uniforms.push_back(sampled(46 + i, nearest_sampler, v.volume_reach[i]));
 			}
+			const Vector<RD::Uniform> screen_uniforms = { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 30, v.fog_raw), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 31, v.fog_depth[v.current]), sampled(35, nearest_sampler, depth) };
 			if (sun_map) {
 				const int sun_size = s.fog_sun_map;
 				if (v.sun_map.is_null() || v.sun_map_size != sun_size) {
@@ -6376,12 +6520,13 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 					v.sun_map = rd->texture_create(tf, RD::TextureView());
 					v.sun_map_size = sun_size;
 				}
-				fog_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 33, v.sun_map));
-				fog_uniforms.push_back(sampled(34, nearest_sampler, depth));
+				Vector<RD::Uniform> sun_uniforms = fog_uniforms;
+				sun_uniforms.append_array(screen_uniforms);
+				sun_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 33, v.sun_map));
+				sun_uniforms.push_back(sampled(34, nearest_sampler, depth));
 				march.size[0] = march.size[1] = sun_size;
 				march.size[2] = -1;
-				_dispatch(rd, PASS_FOG, fog_uniforms, Size2i(sun_size, sun_size), &march, sizeof(march));
-				fog_uniforms.resize(fog_uniforms.size() - 2);
+				_dispatch(rd, PASS_FOG, sun_uniforms, Size2i(sun_size, sun_size), &march, sizeof(march));
 				march.size[0] = fog_size.x;
 				march.size[1] = fog_size.y;
 				march.size[2] = 0;
@@ -6389,14 +6534,16 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			// Without the sun's light in the fog the map isn't read: anything bound there.
 			fog_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 33, v.fog_depth[v.current]));
 			fog_uniforms.push_back(sampled(34, nearest_sampler, sun_map ? v.sun_map : depth));
-			_dispatch(rd, PASS_FOG, fog_uniforms, fog_size, &march, sizeof(march));
+			Vector<RD::Uniform> march_uniforms = fog_uniforms;
+			march_uniforms.append_array(screen_uniforms);
+			_dispatch(rd, PASS_FOG, march_uniforms, fog_size, &march, sizeof(march));
 			march.size[0] = map_size.x;
 			march.size[1] = map_size.y;
 			march.size[2] = PhysXGIView::FOG_MAP_SLICES;
 			march.size[3] = map_scale;
 			// The map pass's groups hold four columns of 16 threads, two slices each.
 			static_assert(PhysXGIView::FOG_MAP_SLICES == 32);
-			_dispatch(rd, PASS_FOG, fog_uniforms, Size2i((map_size.x + 3) / 4 * 8, map_size.y * 8), &march, sizeof(march));
+			_dispatch(rd, PASS_FOG, march_uniforms, Size2i((map_size.x + 3) / 4 * 8, map_size.y * 8), &march, sizeof(march));
 			struct {
 				int32_t size[4];
 				float fog[4];
@@ -6414,6 +6561,8 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			fog.length = length;
 			fog.spread = spread;
 			fog.screen_scale = scale;
+			fog_marches = true;
+			fog_sky_affect = scene_render->environment_get_volumetric_fog_sky_affect(env);
 		}
 	}
 	RID light_in;
@@ -6463,7 +6612,8 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		v.have_reflect_history = false;
 	} else {
 		const int32_t reflect_params[4] = { v.reflect_size.x, v.reflect_size.y, 0, 0 };
-		_dispatch(rd, PASS_REFLECT, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.reflect_trace), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(12, linear_sampler, probe_atlas), sampled(13, nearest_sampler, depth), sampled(14, nearest_sampler, normal) }, v.reflect_size, reflect_params, sizeof(reflect_params));
+		_dispatch(rd, PASS_REFLECT, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.reflect_trace), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 15, v.reflect_reach), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(12, linear_sampler, probe_atlas), sampled(13, nearest_sampler, depth), sampled(14, nearest_sampler, normal) }, v.reflect_size, reflect_params, sizeof(reflect_params));
+		fog_reflections(v.reflect_trace, depth, normal, Rect2i(Point2i(), v.reflect_size));
 		const int32_t temporal_params[12] = { v.reflect_size.x, v.reflect_size.y, v.have_history && v.have_reflect_history ? 1 : 0, velocity.is_valid() ? 1 : 0, 0, 0, 0, 0, 0, 0, v.reflect_size.x, v.reflect_size.y };
 		v.have_reflect_history = true;
 		_dispatch(rd, PASS_REFLECT_TEMPORAL, { sampled(0, nearest_sampler, v.reflect_trace), sampled(1, linear_sampler, v.reflect_accum[prev]), sampled(2, nearest_sampler, v.reflect_depth[prev]), sampled(3, nearest_sampler, depth), sampled(4, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.reflect_accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, v.reflect_depth[v.current]), sampled(14, nearest_sampler, velocity.is_valid() ? velocity : depth) }, v.reflect_size, temporal_params, sizeof(temporal_params));
@@ -6618,15 +6768,16 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		const RID front_normal = buffers->get_texture(RB_SCOPE_FRONT_LAYER, RB_FRONT_NORMAL_ROUGHNESS);
 		const RID front_reflection = buffers->get_texture(RB_SCOPE_FRONT_LAYER, RB_FRONT_REFLECTION);
 		// Only where its surfaces may be on screen: in reflection texels (a texel shows the frame pixel within one of
-		// twice it), and in the GI buffer's pixels.
+		// twice it), whole 2 x 2 blocks of them (the fog's), and in the GI buffer's pixels.
 		const Rect2i rect = buffers->front_layer_rect;
-		const Point2i r0 = (rect.position / 2 - Point2i(1, 1)).max(Point2i());
-		const Point2i r1 = ((rect.get_end() + Point2i(1, 1)) / 2 + Point2i(1, 1)).min(v.reflect_size);
+		const Point2i r0 = (rect.position / 2 - Point2i(1, 1)).max(Point2i()) / 2 * 2;
+		const Point2i r1 = (((rect.get_end() + Point2i(1, 1)) / 2 + Point2i(2, 2)) / 2 * 2).min(v.reflect_size);
 		const Rect2i region(r0, r1 - r0);
 		const Point2i o0 = (rect.position * out_size / size - Point2i(1, 1)).max(Point2i());
 		const Point2i o1 = (rect.get_end() * out_size / size + Point2i(2, 2)).min(out_size);
 		const int32_t front_params[4] = { v.reflect_size.x, v.reflect_size.y, region.position.x, region.position.y };
-		_dispatch(rd, PASS_REFLECT, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.front_reflect_trace), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(12, linear_sampler, probe_atlas), sampled(13, nearest_sampler, front_depth), sampled(14, nearest_sampler, front_normal) }, region.size, front_params, sizeof(front_params));
+		_dispatch(rd, PASS_REFLECT, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.front_reflect_trace), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 15, v.reflect_reach), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(12, linear_sampler, probe_atlas), sampled(13, nearest_sampler, front_depth), sampled(14, nearest_sampler, front_normal) }, region.size, front_params, sizeof(front_params));
+		fog_reflections(v.front_reflect_trace, front_depth, front_normal, region);
 		// Reprojected by the camera alone: the motion vectors are the opaque surfaces' behind.
 		const Rect2i was = v.front_region;
 		const int32_t temporal_params[12] = { v.reflect_size.x, v.reflect_size.y, v.have_history && v.have_front_history ? 1 : 0, 0, region.position.x, region.position.y, 0, 0, was.position.x, was.position.y, was.get_end().x, was.get_end().y };
