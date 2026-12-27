@@ -310,6 +310,9 @@ void main() {
 	frag_color.rgb = color;
 	frag_color.a = alpha;
 
+	// The full resolution pass applies brightness, fog and debanding to what it reads from these.
+#if !defined(USE_HALF_RES_PASS) && !defined(USE_QUARTER_RES_PASS)
+
 	// Apply environment 'brightness' setting separately before fog to ensure consistent luminance.
 	frag_color.rgb = frag_color.rgb * params.brightness_multiplier;
 
@@ -339,6 +342,8 @@ void main() {
 
 #endif // DISABLE_FOG
 
+#endif // !USE_HALF_RES_PASS && !USE_QUARTER_RES_PASS
+
 	// For mobile renderer we're multiplying by 0.5 as we're using a UNORM buffer.
 	// For both mobile and clustered, we also bake in the exposure value for the environment and camera.
 	frag_color.rgb = frag_color.rgb * params.luminance_multiplier;
@@ -349,7 +354,7 @@ void main() {
 		frag_color.a = 0.0;
 	}
 
-#ifdef USE_DEBANDING
+#if defined(USE_DEBANDING) && !defined(USE_HALF_RES_PASS) && !defined(USE_QUARTER_RES_PASS)
 	frag_color.rgb += interleaved_gradient_noise(gl_FragCoord.xy) * params.luminance_multiplier;
 #endif
 }
