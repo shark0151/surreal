@@ -80,7 +80,7 @@ layout(set = 0, binding = 9, std140) uniform Frame {
 	vec4 sun_direction; // toward the sun, world space
 	vec4 sun_color; // w: the camera's exposure, which the shapes' glow is scaled by
 	vec4 ambient; // w: how far a GI ray goes against the collision shapes
-	ivec4 counts; // x: primitives, y: tree nodes, z: omni lights, w: spot lights
+	ivec4 counts; // x: primitives, y: where their tree is in the geometry buffer (0: none), z: omni lights, w: spot lights
 	vec4 omni_position[8]; // w: 1 / range
 	vec4 omni_color[8]; // w: attenuation exponent
 	vec4 spot_position[8]; // w: 1 / range
@@ -92,7 +92,8 @@ layout(set = 0, binding = 9, std140) uniform Frame {
 	vec4 emit_x[64]; // half axes; the three w: which way a one-sided glow faces (zero: all round)
 	vec4 emit_y[64];
 	vec4 emit_z[64];
-	vec4 emit_color[64];
+	vec4 emit_color[64]; // w: its box's reach from its centre, squared (emissive_at's margin included)
+	vec4 emit_box[64]; // its half axes' lengths, w: the axis whose face alone glows (-1: every face)
 	vec4 emit_cdf[16]; // how often each is picked, as running totals (four to a vec4)
 	uvec4 cache; // x: frame, y: slot mask, z: on, w: rays a texel
 	// Reflection probes whose light replaces this pass's inside their box (Godot's scene shader overrides the GI
@@ -133,12 +134,12 @@ layout(set = 0, binding = 9, std140) uniform Frame {
 	// (w: the cosine of its cone's half angle; -2 for an omni).
 	vec4 shadow_light_pos[8];
 	vec4 shadow_light_dir[8];
-	vec4 shadow_light_size[2]; // a light each: its radius, or a sun's tangent of half its angular size (0: a point)
+	vec4 shadow_light_size[2]; // a light each: its radius, or a sun's sine of its angular radius (0: a point)
 	// x: count, y: how many of them (the first) have a size, filtered by PASS_SHADOW_FILTER, w: how many of those first
 	// are emissives lit as lights (emissives 0 to w - 1, the resolve adds their light)
 	ivec4 shadow_lights;
 	// The lights' sizes, which Godot shades a surface with as well as its shadows: the omni lights' radii (0 and 1, four
-	// to a vec4), the spot lights' (2 and 3); x of 4: the sun's wrap (1 - cos of its angular size, 0: none).
+	// to a vec4), the spot lights' (2 and 3); x of 4: the sine of the sun's angular radius.
 	vec4 light_size[5];
 	// Boxes around the shapes that moved lately (Snapshot::mover_lo / hi); lo's w: the most a shape in it moved in a frame.
 	vec4 mover_lo[8];
@@ -152,6 +153,9 @@ layout(set = 0, binding = 9, std140) uniform Frame {
 	vec4 fog_energy[5];
 	vec4 prev_fog; // x: 1 where last frame's provided fog is bound (60, 61), y: its screen texels' size in pixels
 	ivec4 fog_quality; // x: the most steps a fog screen texel's ray is marched in, y: the sun map's side (0: none)
+	vec4 tree_lo; // the shape tree's first two vec4s (see Geometry)
+	vec4 tree_step;
+	vec4 exposed; // x: the camera's exposure over last frame's, which light kept from that frame is scaled by
 }
 f;
 
@@ -282,6 +286,17 @@ mat2x3 across(vec3 d) {
 	return mat2x3(t, cross(d, t));
 }
 
+// The way toward a point of a sphere light of radius p_size whose middle lies along to, dist away, picked by xi evenly
+// over the cone it fills (a sun: 1 away, as big as the sine of its angular radius); reach: how far to inside it.
+vec3 toward_light(vec3 to, float dist, float p_size, vec2 xi, out float r_reach) {
+	vec3 l = to / max(dist, 1e-4);
+	float s2 = min(p_size / max(dist, 1e-4), 1.0);
+	s2 *= s2;
+	float u = xi.x * s2 / (1.0 + sqrt(1.0 - s2)); // 1 less the cosine off l
+	r_reach = dist * (1.0 - u);
+	return normalize(l * (1.0 - u) + across(l) * (sqrt(u * (2.0 - u)) * vec2(cos(6.2831853 * xi.y), sin(6.2831853 * xi.y))));
+}
+
 // Where a current view-space point was on last frame's screen.
 vec2 prev_pixel(vec3 v, out float prev_depth) {
 	vec3 w = (f.view_to_world * vec4(v, 1.0)).xyz;
@@ -330,8 +345,45 @@ vec3 guide_normal(uint g) {
 	return oct_decode(vec2(uvec2(g >> 16u, g >> 24u) & 255u) / 255.0 * 2.0 - 1.0);
 }
 
-ivec2 frame_pixel(ivec2 px, ivec2 size) {
+float pow8(float x) {
+	x *= x;
+	x *= x;
+	return x * x;
+}
+
+float pow32(float x) {
+	x = pow8(x);
+	x *= x;
+	return x * x;
+}
+
+// The frame pixel that texel t of one of our smaller buffers stands for (size: its texels; each covers a whole number of
+// pixels), and where frame pixel p lies among those texels, both by index: texel_at(frame_pixel(t)) is t.
+ivec2 frame_pixel(ivec2 t, ivec2 size) {
+	ivec2 each = f.sizes.xy / size;
+	return t * each + each / 2;
+}
+
+vec2 texel_at(vec2 p, ivec2 size) {
+	ivec2 each = f.sizes.xy / size;
+	return (p - vec2(each / 2)) / vec2(each);
+}
+
+// The frame pixel under pixel px of the GI buffer (size: its pixels), which Godot reads by the place on screen.
+ivec2 shown_pixel(ivec2 px, ivec2 size) {
 	return ivec2((vec2(px) + 0.5) * vec2(f.sizes.xy) / vec2(size));
+}
+
+// Value n of an additive sequence (0 to 1) of this step, a fraction in 1 / 2^32: exact however far n goes, where a
+// float's product with it runs out of digits within hours of frames.
+const uint STEP_G = 2654435769u; // 0.6180339887
+const uvec2 STEP_R2 = uvec2(3242174889u, 2447445414u); // 0.7548776662, 0.5698402910
+float sequence(uint n, uint step) {
+	return float((n * step) >> 8) / 16777216.0;
+}
+
+vec2 sequence(uint n, uvec2 step) {
+	return vec2((n * step) >> 8) / 16777216.0;
 }
 
 // A hit share rounded to the nearest half float before it's stored in one: the store may round down, and a closed
@@ -364,48 +416,37 @@ float mover_step(vec3 w) {
 	return step;
 }
 
-// The faces of emissive i's box that glow toward x, one per axis at most (r_seen): each one's centre, half axes across
-// it and outward normal. A one-sided glow (a panel, a strip) has only the face whose axis lines up best with the way it
-// faces (for a flat box, its flat axis).
-void emissive_faces(vec3 x, int i, out bool r_seen[3], out vec3 r_c[3], out vec3 r_u[3], out vec3 r_v[3], out vec3 r_n[3]) {
+// The face of emissive i's box that glows toward x across its axis k (ax; ay and az the next two, l their half lengths):
+// its centre and outward normal. False: none does.
+bool emissive_face(int i, int k, vec3 x, vec3 ax, vec3 ay, vec3 az, vec3 l, out vec3 r_c, out vec3 r_n) {
 	vec3 c = f.emit_center[i].xyz;
-	vec3 axes[3] = vec3[3](f.emit_x[i].xyz, f.emit_y[i].xyz, f.emit_z[i].xyz);
-	vec3 lens = vec3(length(axes[0]), length(axes[1]), length(axes[2]));
-	vec3 facing = vec3(f.emit_x[i].w, f.emit_y[i].w, f.emit_z[i].w);
-	bool one_sided = dot(facing, facing) > 0.5;
-	int front = -1;
-	if (one_sided) {
-		vec3 al = abs(vec3(dot(facing, axes[0]) / max(lens.x, 1e-6), dot(facing, axes[1]) / max(lens.y, 1e-6), dot(facing, axes[2]) / max(lens.z, 1e-6)));
-		for (int a = 0; a < 3; a++) {
-			if (lens[a] < 1e-5) {
-				al[a] = 2.0;
-				break;
-			}
-		}
-		front = al.x >= al.y && al.x >= al.z ? 0 : (al.y >= al.z ? 1 : 2);
+	r_c = c;
+	r_n = vec3(0.0, 1.0, 0.0);
+	int front = int(f.emit_box[i].w);
+	if ((front >= 0 && k != front) || l.y < 1e-5 || l.z < 1e-5) {
+		return false;
 	}
-	for (int a = 0; a < 3; a++) {
-		r_seen[a] = false;
-		r_c[a] = c;
-		r_u[a] = axes[(a + 1) % 3];
-		r_v[a] = axes[(a + 2) % 3];
-		r_n[a] = vec3(0.0, 1.0, 0.0);
-		if ((one_sided && a != front) || lens[(a + 1) % 3] < 1e-5 || lens[(a + 2) % 3] < 1e-5) {
-			continue;
-		}
-		vec3 fn = lens[a] > 1e-5 ? axes[a] / lens[a] : normalize(cross(r_u[a], r_v[a]));
-		float side = dot(x - c, fn);
-		if (one_sided ? dot(fn, facing) < 0.0 : side < 0.0) {
-			fn = -fn;
-			side = -side;
-		}
-		if (side - lens[a] <= 1e-4) {
-			continue;
-		}
-		r_seen[a] = true;
-		r_c[a] = c + fn * lens[a];
-		r_n[a] = fn;
+	vec3 fn = l.x > 1e-5 ? ax / l.x : normalize(cross(ay, az));
+	float side = dot(x - c, fn);
+	if (front >= 0 ? dot(fn, vec3(f.emit_x[i].w, f.emit_y[i].w, f.emit_z[i].w)) < 0.0 : side < 0.0) {
+		fn = -fn;
+		side = -side;
 	}
+	if (side - l.x <= 1e-4) {
+		return false;
+	}
+	r_c = c + fn * l.x;
+	r_n = fn;
+	return true;
+}
+
+// On to the next axis (the loops over a box's faces: arrays picked from by a loop's index cost more than this).
+void next_axis(inout vec3 ax, inout vec3 ay, inout vec3 az, inout vec3 l) {
+	vec3 was = ax;
+	ax = ay;
+	ay = az;
+	az = was;
+	l = l.yzx;
 }
 
 // One edge of a polygon (from unit direction a to b, seen from x) in Lambert's formula: the angle between them, times the
@@ -445,10 +486,14 @@ float horizon_edge(vec3 a, vec3 b, float da, float db, vec3 n, inout vec3 r_down
 int emissive_at(vec3 w) {
 	for (int i = 0; i < int(f.reflect.z); i++) {
 		vec3 d = w - f.emit_center[i].xyz;
+		if (dot(d, d) > f.emit_color[i].w) {
+			continue;
+		}
 		vec3 ax = f.emit_x[i].xyz;
 		vec3 ay = f.emit_y[i].xyz;
 		vec3 az = f.emit_z[i].xyz;
-		if (abs(dot(d, ax)) <= dot(ax, ax) + 0.03 * length(ax) && abs(dot(d, ay)) <= dot(ay, ay) + 0.03 * length(ay) && abs(dot(d, az)) <= dot(az, az) + 0.03 * length(az)) {
+		vec3 l = f.emit_box[i].xyz;
+		if (all(lessThanEqual(abs(vec3(dot(d, ax), dot(d, ay), dot(d, az))), l * (l + 0.03)))) {
 			return i;
 		}
 	}
@@ -468,26 +513,24 @@ float lobe_norm(float p_sharpness) {
 }
 
 void emissive_exact(vec3 x, vec3 n, vec3 r, float p_sharpness, float p_norm, int i, out vec3 r_light, out vec3 r_reflected) {
-	bool seen[3];
-	vec3 fc[3];
-	vec3 fu[3];
-	vec3 fv[3];
-	vec3 fn[3];
-	emissive_faces(x, i, seen, fc, fu, fv, fn);
 	float ff = 0.0;
 	float reflected = 0.0;
-	for (int a = 0; a < 3; a++) {
-		if (!seen[a]) {
+	vec3 axis = f.emit_x[i].xyz;
+	vec3 u = f.emit_y[i].xyz;
+	vec3 v = f.emit_z[i].xyz;
+	vec3 lens = f.emit_box[i].xyz;
+	for (int a = 0; a < 3; a++, next_axis(axis, u, v, lens)) {
+		vec3 fc;
+		vec3 fn;
+		if (!emissive_face(i, a, x, axis, u, v, lens, fc, fn)) {
 			continue;
 		}
-		vec3 to = fc[a] - x;
-		vec3 u = fu[a];
-		vec3 v = fv[a];
+		vec3 to = fc - x;
 		float d2 = dot(to, to);
 		vec3 vff; // the face's vector form factor, uncut
 		if (d2 > 1024.0 * dot(u + v, u + v)) {
 			// Far off, where the exact sum runs out of float precision: area times both cosines over pi d^2.
-			vff = to * (4.0 * length(u) * length(v) * dot(-to, fn[a]) / (3.14159265 * d2 * d2));
+			vff = to * (4.0 * lens.y * lens.z * dot(-to, fn) / (3.14159265 * d2 * d2));
 			ff += max(dot(n, vff), 0.0);
 		} else {
 			vec3 p0 = to - u - v;
@@ -566,16 +609,15 @@ layout(std430, set = 0, binding = 4) restrict readonly buffer Primitives {
 }
 prims;
 
-struct Node {
-	vec4 lo;
-	vec4 hi;
-};
-
-// Hull planes (normal, offset), mesh tree nodes (two each, as the scene tree's) and mesh triangles (three corners).
+// Hull planes (normal, offset), mesh triangles (three corners), and the trees over a mesh's triangles and over the shapes.
+// A tree: its box's low corner (w: its root's link), what a step of its nodes' boxes is along each axis, then its nodes but
+// the root, a vec4 each: x, y, z its box in steps (the low side's in the low 16 bits), w its link. A link: an inner node's
+// first child, the second right after it; a leaf's LEAF, its shapes or triangles less one (2 bits), the first of them.
 layout(std430, set = 0, binding = 10) restrict readonly buffer Geometry {
 	vec4 v[];
 }
 geo;
+const uint LEAF = 0x80000000u;
 
 // 1 / d for the box tests, never dividing by zero: with a sun square to an axis (a component of exactly 0) scene_exit came
 // out as 0 on some frames, a whole pass at a time, and the rays from the sky started under the roofs.
@@ -598,110 +640,6 @@ vec3 triangle_albedo(int tris, int k) {
 	return vec3(geo.v[tris + k * 3].w, geo.v[tris + k * 3 + 1].w, geo.v[tris + k * 3 + 2].w);
 }
 
-// Where a local ray enters a mesh tree node's box (1e30: it misses it, or only beyond best).
-float mesh_box_entry(vec3 o, vec3 inv, int at, float best) {
-	vec3 t0 = (geo.v[at].xyz - o) * inv;
-	vec3 t1 = (geo.v[at + 1].xyz - o) * inv;
-	vec3 near_t = min(t0, t1);
-	vec3 far_t = max(t0, t1);
-	float enter = max(max(near_t.x, near_t.y), max(near_t.z, 0.0));
-	float leave = min(min(far_t.x, far_t.y), min(far_t.z, best));
-	return enter <= leave ? enter : 1e30;
-}
-
-// The nearest triangle of a mesh along a local ray (either side), walking its own tree near child first (the far
-// one waits, and is skipped once a triangle nearer than its box has been found).
-bool hit_mesh(int nodes, int tris, vec3 o, vec3 d, inout float t, out vec3 n) {
-	bool found = false;
-	vec3 inv = inverse_dir(d);
-	int stack[24];
-	int top = 0;
-	int node = 0;
-	if (mesh_box_entry(o, inv, nodes, t) >= 1e30) {
-		return false;
-	}
-	while (true) {
-		vec4 lo = geo.v[nodes + node * 2];
-		vec4 hi = geo.v[nodes + node * 2 + 1];
-		{
-			int count = floatBitsToInt(hi.w);
-			if (count == 0) {
-				int left = node + 1;
-				int right = floatBitsToInt(lo.w);
-				float tl = mesh_box_entry(o, inv, nodes + left * 2, t);
-				float tr = mesh_box_entry(o, inv, nodes + right * 2, t);
-				if (tl < 1e30 && tr < 1e30) {
-					bool left_first = tl <= tr;
-					if (top < 24) {
-						stack[top++] = left_first ? right : left;
-					}
-					node = left_first ? left : right;
-					continue;
-				} else if (tl < 1e30) {
-					node = left;
-					continue;
-				} else if (tr < 1e30) {
-					node = right;
-					continue;
-				}
-			} else {
-			int first = floatBitsToInt(lo.w);
-			for (int k = first; k < first + count; k++) {
-				vec3 a = geo.v[tris + k * 3].xyz;
-				vec3 e1 = geo.v[tris + k * 3 + 1].xyz - a;
-				vec3 e2 = geo.v[tris + k * 3 + 2].xyz - a;
-				vec3 pv = cross(d, e2);
-				float det = dot(e1, pv);
-				if (abs(det) < 1e-12) {
-					continue;
-				}
-				float inv_det = 1.0 / det;
-				vec3 tv = o - a;
-				float u = dot(tv, pv) * inv_det;
-				if (u < 0.0 || u > 1.0) {
-					continue;
-				}
-				vec3 qv = cross(tv, e1);
-				float w = dot(d, qv) * inv_det;
-				if (w < 0.0 || u + w > 1.0) {
-					continue;
-				}
-				float th = dot(e2, qv) * inv_det;
-				if (th > mesh_min_t && th < t) {
-					t = th;
-					n = cross(e1, e2);
-					found = true;
-					traced_albedo = triangle_albedo(tris, k);
-				}
-			}
-			}
-		}
-		// The next waiting node that could still hold a nearer triangle (its box again: cheaper than keeping each
-		// one's distance in registers).
-		bool next = false;
-		while (top > 0) {
-			top--;
-			if (mesh_box_entry(o, inv, nodes + stack[top] * 2, t) < 1e30) {
-				node = stack[top];
-				next = true;
-				break;
-			}
-		}
-		if (!next) {
-			break;
-		}
-	}
-	// Facing the ray: a mesh is hit from either side.
-	if (found && dot(n, d) > 0.0) {
-		n = -n;
-	}
-	return found;
-}
-layout(std430, set = 0, binding = 5) restrict readonly buffer Nodes {
-	Node n[];
-}
-bvh;
-
 #ifdef INSIDE_SHAPE
 // Inside round shape q (a sphere, capsule or cylinder), the nearest way out of it from local point lo, not
 // normalized; outside, zero.
@@ -722,7 +660,7 @@ vec3 outward(Primitive q, vec3 lo, int type) {
 }
 #endif
 
-// The nearest of the collision shapes along a world-space ray, closer than best; its world normal.
+// Shape q (not a mesh) along a world-space ray, if closer than best; its world normal.
 bool hit_primitive(Primitive q, vec3 o, vec3 d, inout float best, out vec3 normal) {
 	vec3 lo = vec3(dot(q.r0.xyz, o) + q.r0.w, dot(q.r1.xyz, o) + q.r1.w, dot(q.r2.xyz, o) + q.r2.w);
 	vec3 ld = vec3(dot(q.r0.xyz, d), dot(q.r1.xyz, d), dot(q.r2.xyz, d));
@@ -759,11 +697,6 @@ bool hit_primitive(Primitive q, vec3 o, vec3 d, inout float best, out vec3 norma
 			return false;
 		}
 		t = t_in;
-	} else if (type == 5) {
-		t = best;
-		if (!hit_mesh(floatBitsToInt(q.shape.y), floatBitsToInt(q.shape.z), lo, ld, t, n)) {
-			return false;
-		}
 	} else if (type == 2 || type == 3) {
 		// Capsule / cylinder along local y: the infinite cylinder first, then the end caps (spheres or discs).
 		float r = q.shape.y;
@@ -849,18 +782,17 @@ bool hit_primitive(Primitive q, vec3 o, vec3 d, inout float best, out vec3 norma
 		return false;
 	}
 	best = t;
-	if (type != 5) {
-		traced_albedo = vec3(0.0);
-	}
+	traced_albedo = vec3(0.0);
 	// Local to world for a normal: the transpose of the world-to-local rows.
 	normal = normalize(n.x * q.r0.xyz + n.y * q.r1.xyz + n.z * q.r2.xyz);
 	return true;
 }
 
-// Where the ray enters a node's box (1e30: it misses it, or only beyond best).
-float box_entry(vec3 o, vec3 inv, vec3 lo, vec3 hi, float best) {
-	vec3 t0 = (lo - o) * inv;
-	vec3 t1 = (hi - o) * inv;
+// Where a ray enters a node's box (1e30: it misses it, or only beyond best): its plane at step q lies q * per_step + from
+// along the ray.
+float node_entry(uvec3 box, vec3 per_step, vec3 from, float best) {
+	vec3 t0 = vec3(box & 0xffffu) * per_step + from;
+	vec3 t1 = vec3(box >> 16u) * per_step + from;
 	vec3 near_t = min(t0, t1);
 	vec3 far_t = max(t0, t1);
 	float enter = max(max(near_t.x, near_t.y), max(near_t.z, 0.0));
@@ -871,260 +803,171 @@ float box_entry(vec3 o, vec3 inv, vec3 lo, vec3 hi, float best) {
 )"
 					R"(
 // The walks' stacks, in shared memory rather than registers (an array indexed at run time takes a register an entry,
-// and a chain of selects an access): a thread's entries a group apart.
+// and a chain of selects an access): a thread's entries a group apart. Shared memory bounds how many groups run at once:
+// the passes with a thread a pixel keep only the first WALK_SHARED there, the rest (seldom reached) in an array big
+// enough (256 bytes) that AMD's driver doesn't put it in registers.
 #ifdef MESH_WALK
-const int WALK_DEPTH = 40;
+#define WALK_DEPTH 40
 #else
-const int WALK_DEPTH = 16;
+#define WALK_DEPTH 16
+#endif
+#ifndef WALK_SHARED
+#define WALK_SHARED WALK_DEPTH
 #endif
 const uint WALK_GROUP = gl_WorkGroupSize.x * gl_WorkGroupSize.y * gl_WorkGroupSize.z;
-shared int walk_stack[WALK_GROUP * WALK_DEPTH];
+shared uint walk_stack[WALK_GROUP * WALK_SHARED];
 #define WALK_AT(i) walk_stack[uint(i) * WALK_GROUP + gl_LocalInvocationIndex]
+#if WALK_SHARED < WALK_DEPTH
+uint walk_rest[65];
+#endif
 
-#ifdef MESH_WALK
-// With triangle meshes among the shapes: the shape tree and the meshes' trees walked in one loop, a node a step (a
-// shape tree node, or ~node: a node of the mesh being walked, in its own space). Rays in different meshes keep
-// stepping together, where walking each mesh in a loop of its own leaves the rest of their group idle until it's done.
-// The shape tree then has leaves of one shape; a mesh's entries sit above the shape tree's on the shared stack, so
-// popping one of the shape tree's means the mesh is done.
+void walk_push(int at, uint node) {
+#if WALK_SHARED < WALK_DEPTH
+	if (at >= WALK_SHARED) {
+		walk_rest[at - WALK_SHARED] = node;
+		return;
+	}
+#endif
+	WALK_AT(at) = node;
+}
+
+uint walk_pop(int at) {
+#if WALK_SHARED < WALK_DEPTH
+	if (at >= WALK_SHARED) {
+		return walk_rest[at - WALK_SHARED];
+	}
+#endif
+	return WALK_AT(at);
+}
+
+// The nearest shape along the ray, walking the tree near child first (the far one waits on the stack, and is skipped
+// when a hit closer than its box has been found by then). With any_hit, the first shape in the way will do (shadow
+// rays): returns at once.
+// With triangle meshes among the shapes (MESH_WALK), the shape tree and the meshes' trees are walked in one loop, a node a
+// step, all from one buffer: rays in different meshes keep stepping together, where walking each mesh in a loop of its
+// own leaves the rest of their group idle until it's done. The shape tree then has leaves of one shape; a mesh's nodes
+// sit above the shape tree's on the stack, so popping one of the shape tree's means the mesh is done.
 int walk_world(vec3 o, vec3 d, inout float t, out vec3 normal, bool any_hit) {
 	int hit = -1;
 	if (f.counts.y == 0) {
 		return hit;
 	}
+	int nodes = f.counts.y;
 	vec3 inv = inverse_dir(d);
-	if (box_entry(o, inv, bvh.n[0].lo.xyz, bvh.n[0].hi.xyz, t) >= 1e30) {
+	vec3 per_step = f.tree_step.xyz * inv;
+	vec3 from = (f.tree_lo.xyz - o) * inv;
+	if (node_entry(uvec3(0xffff0000u), per_step, from, t) >= 1e30) {
 		return hit;
 	}
+	uint link = floatBitsToUint(f.tree_lo.w);
 	int top = 0;
-	int node = 0;
+#ifdef MESH_WALK
 	int mesh = -1; // the record whose mesh is being walked
-	int mesh_nodes = 0;
+	int mesh_top = 0; // where its nodes start on the stack
 	int mesh_tris = 0;
-	vec3 lo = o;
-	vec3 ld = d;
-	vec3 linv = inv;
+	vec3 lo; // the ray in its space
+	vec3 ld;
+#endif
 	while (true) {
-		bool in_mesh = node < 0;
-		int at = in_mesh ? ~node : node;
-		vec4 nlo;
-		vec4 nhi;
-		if (in_mesh) {
-			nlo = geo.v[mesh_nodes + at * 2];
-			nhi = geo.v[mesh_nodes + at * 2 + 1];
-		} else {
-			nlo = bvh.n[at].lo;
-			nhi = bvh.n[at].hi;
-		}
-		int count = floatBitsToInt(nhi.w);
-		bool entered = false;
-		if (count == 0) {
-			int left = at + 1;
-			int right = floatBitsToInt(nlo.w);
-			vec3 ro = in_mesh ? lo : o;
-			vec3 rinv = in_mesh ? linv : inv;
-			vec4 al;
-			vec4 ah;
-			vec4 bl;
-			vec4 bh;
-			if (in_mesh) {
-				al = geo.v[mesh_nodes + left * 2];
-				ah = geo.v[mesh_nodes + left * 2 + 1];
-				bl = geo.v[mesh_nodes + right * 2];
-				bh = geo.v[mesh_nodes + right * 2 + 1];
-			} else {
-				al = bvh.n[left].lo;
-				ah = bvh.n[left].hi;
-				bl = bvh.n[right].lo;
-				bh = bvh.n[right].hi;
-			}
-			float tl = box_entry(ro, rinv, al.xyz, ah.xyz, t);
-			float tr = box_entry(ro, rinv, bl.xyz, bh.xyz, t);
-			int el = in_mesh ? ~left : left;
-			int er = in_mesh ? ~right : right;
-			if (tl < 1e30 && tr < 1e30) {
-				bool left_first = tl <= tr;
-				if (top < WALK_DEPTH) {
-					WALK_AT(top) = left_first ? er : el;
+		if ((link & LEAF) == 0u) {
+			vec4 a = geo.v[nodes + int(link)];
+			vec4 b = geo.v[nodes + int(link) + 1];
+			float ta = node_entry(floatBitsToUint(a.xyz), per_step, from, t);
+			float tb = node_entry(floatBitsToUint(b.xyz), per_step, from, t);
+			if (min(ta, tb) < 1e30) {
+				bool a_first = ta <= tb;
+				if (max(ta, tb) < 1e30 && top < WALK_DEPTH) {
+					walk_push(top, a_first ? link + 1u : link);
 					top++;
 				}
-				node = left_first ? el : er;
+				link = a_first ? floatBitsToUint(a.w) : floatBitsToUint(b.w);
 				continue;
-			} else if (tl < 1e30) {
-				node = el;
-				continue;
-			} else if (tr < 1e30) {
-				node = er;
-				continue;
-			}
-		} else if (in_mesh) {
-			int first = floatBitsToInt(nlo.w);
-			for (int k = first; k < first + count; k++) {
-				vec3 a = geo.v[mesh_tris + k * 3].xyz;
-				vec3 e1 = geo.v[mesh_tris + k * 3 + 1].xyz - a;
-				vec3 e2 = geo.v[mesh_tris + k * 3 + 2].xyz - a;
-				vec3 pv = cross(ld, e2);
-				float det = dot(e1, pv);
-				if (abs(det) < 1e-12) {
-					continue;
-				}
-				float inv_det = 1.0 / det;
-				vec3 tv = lo - a;
-				float u = dot(tv, pv) * inv_det;
-				if (u < 0.0 || u > 1.0) {
-					continue;
-				}
-				vec3 qv = cross(tv, e1);
-				float w = dot(ld, qv) * inv_det;
-				if (w < 0.0 || u + w > 1.0) {
-					continue;
-				}
-				float th = dot(e2, qv) * inv_det;
-				if (th > mesh_min_t && th < t) {
-					t = th;
-					vec3 n = cross(e1, e2);
-					if (dot(n, ld) > 0.0) {
-						n = -n;
-					}
-					Primitive q = prims.p[mesh];
-					normal = normalize(n.x * q.r0.xyz + n.y * q.r1.xyz + n.z * q.r2.xyz);
-					hit = mesh;
-					traced_albedo = triangle_albedo(mesh_tris, k);
-#ifdef BLOCKER_DISTANCE
-					// Through a face it leaves the mesh by: the one it came in by is nearer.
-					bool enters = det * dot(q.r0.xyz, cross(q.r1.xyz, q.r2.xyz)) < 0.0;
-#else
-					const bool enters = true;
-#endif
-					if (any_hit && enters) {
-						return hit;
-					}
-				}
 			}
 		} else {
-			int first = floatBitsToInt(nlo.w);
-			for (int i = first; i < first + count; i++) {
-				if (trace_static_only && prims.p[i].emission.w < 0.5) {
-					continue;
-				}
-				vec4 shape = prims.p[i].shape;
-				if (int(shape.x + 0.5) == 5) {
-					// Into a mesh: the ray in its space, its own tree from its root (a leaf holds one shape).
-					Primitive q = prims.p[i];
-					vec3 mo = vec3(dot(q.r0.xyz, o) + q.r0.w, dot(q.r1.xyz, o) + q.r1.w, dot(q.r2.xyz, o) + q.r2.w);
-					vec3 md = vec3(dot(q.r0.xyz, d), dot(q.r1.xyz, d), dot(q.r2.xyz, d));
-					vec3 minv = inverse_dir(md);
-					int mn = floatBitsToInt(shape.y);
-					if (mesh_box_entry(mo, minv, mn, t) < 1e30) {
-						mesh = i;
-						mesh_nodes = mn;
-						mesh_tris = floatBitsToInt(shape.z);
-						lo = mo;
-						ld = md;
-						linv = minv;
-						entered = true;
-						break;
+			int first = int(link & 0x1fffffffu);
+			int last = first + int((link >> 29u) & 3u);
+#ifdef MESH_WALK
+			if (mesh >= 0) {
+				for (int k = first; k <= last; k++) {
+					vec3 a = geo.v[mesh_tris + k * 3].xyz;
+					vec3 e1 = geo.v[mesh_tris + k * 3 + 1].xyz - a;
+					vec3 e2 = geo.v[mesh_tris + k * 3 + 2].xyz - a;
+					vec3 pv = cross(ld, e2);
+					float det = dot(e1, pv);
+					if (abs(det) < 1e-12) {
+						continue;
 					}
-				} else {
-					vec3 n;
-					if (hit_primitive(prims.p[i], o, d, t, n)) {
-						hit = i;
-						normal = n;
-						traced_albedo = vec3(0.0);
-						if (any_hit) {
+					float inv_det = 1.0 / det;
+					vec3 tv = lo - a;
+					float u = dot(tv, pv) * inv_det;
+					if (u < 0.0 || u > 1.0) {
+						continue;
+					}
+					vec3 qv = cross(tv, e1);
+					float w = dot(ld, qv) * inv_det;
+					if (w < 0.0 || u + w > 1.0) {
+						continue;
+					}
+					float th = dot(e2, qv) * inv_det;
+					if (th > mesh_min_t && th < t) {
+						t = th;
+						vec3 n = cross(e1, e2);
+						if (dot(n, ld) > 0.0) {
+							n = -n; // hit from either side
+						}
+						Primitive q = prims.p[mesh];
+						normal = normalize(n.x * q.r0.xyz + n.y * q.r1.xyz + n.z * q.r2.xyz);
+						hit = mesh;
+						traced_albedo = triangle_albedo(mesh_tris, k);
+#ifdef BLOCKER_DISTANCE
+						// Through a face it leaves the mesh by: the one it came in by is nearer.
+						bool enters = det * dot(q.r0.xyz, cross(q.r1.xyz, q.r2.xyz)) < 0.0;
+#else
+						const bool enters = true;
+#endif
+						if (any_hit && enters) {
 							return hit;
 						}
 					}
 				}
-			}
-		}
-		if (entered) {
-			node = ~0;
-			continue;
-		}
-		// The next waiting node that could still hold something nearer.
-		bool found = false;
-		while (top > 0) {
-			top--;
-			int e = WALK_AT(top);
-			if (e < 0) {
-				vec4 bl = geo.v[mesh_nodes + (~e) * 2];
-				vec4 bh = geo.v[mesh_nodes + (~e) * 2 + 1];
-				if (box_entry(lo, linv, bl.xyz, bh.xyz, t) < 1e30) {
-					node = e;
-					found = true;
-					break;
+			} else if (int(prims.p[first].shape.x + 0.5) == 5) {
+				if (!trace_static_only || prims.p[first].emission.w >= 0.5) {
+					// Into a mesh: the ray in its space, its own tree from its root.
+					Primitive q = prims.p[first];
+					vec3 mo = vec3(dot(q.r0.xyz, o) + q.r0.w, dot(q.r1.xyz, o) + q.r1.w, dot(q.r2.xyz, o) + q.r2.w);
+					vec3 md = vec3(dot(q.r0.xyz, d), dot(q.r1.xyz, d), dot(q.r2.xyz, d));
+					int at = floatBitsToInt(q.shape.y);
+					vec4 tree_lo = geo.v[at];
+					vec3 minv = inverse_dir(md);
+					vec3 m_step = geo.v[at + 1].xyz * minv;
+					vec3 m_from = (tree_lo.xyz - mo) * minv;
+					if (node_entry(uvec3(0xffff0000u), m_step, m_from, t) < 1e30) {
+						mesh = first;
+						mesh_top = top;
+						mesh_tris = floatBitsToInt(q.shape.z);
+						nodes = at;
+						lo = mo;
+						ld = md;
+						per_step = m_step;
+						from = m_from;
+						link = floatBitsToUint(tree_lo.w);
+						continue;
+					}
 				}
-			} else {
-#ifdef BLOCKER_DISTANCE
-				if (any_hit && hit >= 0) {
-					return hit; // the mesh it hit is done
-				}
+			} else
 #endif
-				mesh = -1;
-				if (box_entry(o, inv, bvh.n[e].lo.xyz, bvh.n[e].hi.xyz, t) < 1e30) {
-					node = e;
-					found = true;
-					break;
-				}
-			}
-		}
-		if (!found) {
-			break;
-		}
-	}
-	return hit;
-}
-#else
-// The nearest shape along the ray, walking the tree near child first (the far one waits on the stack, and is skipped
-// when a hit closer than its box has been found by then). With any_hit, the first shape in the way will do (shadow
-// rays): returns at once.
-int walk_world(vec3 o, vec3 d, inout float t, out vec3 normal, bool any_hit) {
-	int hit = -1;
-	if (f.counts.y == 0) {
-		return hit;
-	}
-	vec3 inv = inverse_dir(d);
-	int top = 0;
-	int node = 0;
-	if (box_entry(o, inv, bvh.n[0].lo.xyz, bvh.n[0].hi.xyz, t) >= 1e30) {
-		return hit;
-	}
-	while (true) {
-		Node nd = bvh.n[node];
-		int count = floatBitsToInt(nd.hi.w);
-		if (count == 0) {
-			int left = node + 1;
-			int right = floatBitsToInt(nd.lo.w);
-			float tl = box_entry(o, inv, bvh.n[left].lo.xyz, bvh.n[left].hi.xyz, t);
-			float tr = box_entry(o, inv, bvh.n[right].lo.xyz, bvh.n[right].hi.xyz, t);
-			if (tl < 1e30 && tr < 1e30) {
-				bool left_first = tl <= tr;
-				if (top < WALK_DEPTH) {
-					WALK_AT(top) = left_first ? right : left;
-					top++;
-				}
-				node = left_first ? left : right;
-				continue;
-			} else if (tl < 1e30) {
-				node = left;
-				continue;
-			} else if (tr < 1e30) {
-				node = right;
-				continue;
-			}
-		} else {
-			int first = floatBitsToInt(nd.lo.w);
-			for (int i = first; i < first + count; i++) {
-				if (trace_static_only && prims.p[i].emission.w < 0.5) {
-					continue;
-				}
-				vec3 n;
-				if (hit_primitive(prims.p[i], o, d, t, n)) {
-					hit = i;
-					normal = n;
-					if (any_hit) {
-						return hit;
+			{
+				for (int i = first; i <= last; i++) {
+					if (trace_static_only && prims.p[i].emission.w < 0.5) {
+						continue;
+					}
+					vec3 n;
+					if (hit_primitive(prims.p[i], o, d, t, n)) {
+						hit = i;
+						normal = n;
+						if (any_hit) {
+							return hit;
+						}
 					}
 				}
 			}
@@ -1133,10 +976,23 @@ int walk_world(vec3 o, vec3 d, inout float t, out vec3 normal, bool any_hit) {
 		bool found = false;
 		while (top > 0) {
 			top--;
-			// Its box again (cheaper than keeping each waiting node's distance in registers).
-			int e = WALK_AT(top);
-			if (box_entry(o, inv, bvh.n[e].lo.xyz, bvh.n[e].hi.xyz, t) < 1e30) {
-				node = e;
+#ifdef MESH_WALK
+			if (mesh >= 0 && top < mesh_top) {
+#ifdef BLOCKER_DISTANCE
+				if (any_hit && hit >= 0) {
+					return hit; // the mesh it hit is done
+				}
+#endif
+				mesh = -1;
+				nodes = f.counts.y;
+				inv = inverse_dir(d);
+				per_step = f.tree_step.xyz * inv;
+				from = (f.tree_lo.xyz - o) * inv;
+			}
+#endif
+			vec4 a = geo.v[nodes + int(walk_pop(top))];
+			if (node_entry(floatBitsToUint(a.xyz), per_step, from, t) < 1e30) {
+				link = floatBitsToUint(a.w);
 				found = true;
 				break;
 			}
@@ -1147,8 +1003,6 @@ int walk_world(vec3 o, vec3 d, inout float t, out vec3 normal, bool any_hit) {
 	}
 	return hit;
 }
-
-#endif
 
 int trace_world(vec3 o, vec3 d, inout float t, out vec3 normal) {
 	return walk_world(o, d, t, normal, false);
@@ -1185,7 +1039,7 @@ float scene_exit(vec3 x, vec3 d) {
 		return 1.0;
 	}
 	vec3 inv = inverse_dir(d);
-	vec3 far_t = max((bvh.n[0].lo.xyz - x) * inv, (bvh.n[0].hi.xyz - x) * inv);
+	vec3 far_t = max((f.tree_lo.xyz - x) * inv, (f.tree_lo.xyz + 65535.0 * f.tree_step.xyz - x) * inv);
 	return max(min(min(far_t.x, far_t.y), far_t.z), 0.0) + 1.0;
 }
 
@@ -1198,9 +1052,9 @@ float light_reaches(vec3 x, int layer, vec2 xi) {
 	if (lp.w > 0.0 && dist >= lp.w) {
 		return 1.0;
 	}
-	vec3 picked = to + across(to / max(dist, 1e-4)) * (f.shadow_light_size[layer >> 2][layer & 3] * sqrt(xi.x) * vec2(cos(6.2831853 * xi.y), sin(6.2831853 * xi.y)));
-	vec3 d = normalize(picked);
-	return blocked(x, d, lp.w <= 0.0 ? scene_exit(x, d) : length(picked) - 0.01) ? 0.0 : 1.0;
+	float reach;
+	vec3 d = toward_light(to, dist, f.shadow_light_size[layer >> 2][layer & 3], xi, reach);
+	return blocked(x, d, lp.w <= 0.0 ? scene_exit(x, d) : reach - 0.01) ? 0.0 : 1.0;
 }
 
 // The radiance cache. A cell's hash picks its entry in the lookup table, which holds its slot (low 17 bits) and a
@@ -1217,7 +1071,7 @@ struct Cell {
 	vec4 pos;
 	vec4 normal;
 	vec4 albedo;
-	vec4 incoming;
+	vec4 incoming; // light, as outgoing and sources: at an exposure of 1 (it changes, and the views may differ)
 	vec4 outgoing;
 	vec4 cover; // x: the share of the cell's square on its plane that its surface covers, y: the tests it's from
 	vec4 sources; // PT's: the light arriving straight from the emissives and the sky (a running mean); incoming then the bounce
@@ -1361,7 +1215,7 @@ vec3 smooth_cache(vec3 x, vec3 n, int what) {
 			sum += vec4(c * w, w);
 		}
 	}
-	return sum.w > 1e-4 ? sum.rgb / sum.w : vec3(0.0);
+	return sum.w > 1e-4 ? sum.rgb / sum.w * f.sun_color.w : vec3(0.0);
 }
 
 #ifdef SKY_OCTMAP_ARRAY
@@ -1406,23 +1260,30 @@ bool escapes(vec3 o, vec3 d, float reach) {
 		return true;
 	}
 	vec3 inv = inverse_dir(d);
-	vec3 t0 = (bvh.n[0].lo.xyz - o) * inv;
-	vec3 t1 = (bvh.n[0].hi.xyz - o) * inv;
+	vec3 t0 = (f.tree_lo.xyz - o) * inv;
+	vec3 t1 = (f.tree_lo.xyz + 65535.0 * f.tree_step.xyz - o) * inv;
 	vec3 far_t = max(t0, t1);
 	return min(min(far_t.x, far_t.y), far_t.z) <= reach;
 }
 
-// N.L as Godot shades a light of radius p_size p_dist away: widened by how big the light looks from there, so a surface
-// close to a big light is lit as if facing it.
-// Not physically based: a sphere light wholly above the horizon falls off as N.L, like a point light; only one across
-// the horizon reaches further, and by less. The horizon-clipped sphere form factor (Lagarde and de Rousiers, "Moving
-// Frostbite to PBR", 2014) is right, but must replace Godot's wrap (light_compute's A) too, or the two disagree.
+// Of the light a sphere light of radius p_size p_dist away (a sun: 1 away, as big as the sine of its angular radius)
+// would give a surface facing it, the share it gives one it stands at cosine p_nl to: as Godot's shading does
+// (sphere_light_NdotL).
 float sized_nl(float p_nl, float p_size, float p_dist) {
-	if (p_size <= 0.0) {
-		return p_nl;
+	float s = min(p_size / max(p_dist, 1e-4), 1.0);
+	float s2 = s * s;
+	if (p_nl * p_nl >= s2) {
+		return max(p_nl, 0.0);
 	}
-	float t = p_size / max(0.001, p_dist);
-	return min(p_nl + 1.0 - inversesqrt(1.0 + t * t), 1.0);
+	float t = p_nl / s;
+	if (s2 < 0.01) {
+		return s * (t * acos(-t) + sqrt(1.0 - t * t) * (2.0 + t * t) / 3.0) / 3.14159265;
+	}
+	float sin_theta = sqrt(1.0 - p_nl * p_nl);
+	float x = sqrt(1.0 / s2 - 1.0);
+	float y = clamp(-x * p_nl / sin_theta, -1.0, 1.0);
+	float q = sin_theta * sqrt(1.0 - y * y);
+	return max(p_nl * acos(y) - x * q + atan(q, x) / s2, 0.0) / 3.14159265;
 }
 
 // The light a surface patch receives straight from the sun and the omni lights (shadowed by the shapes), and the
@@ -1432,68 +1293,63 @@ float sized_nl(float p_nl, float p_size, float p_dist) {
 vec3 direct_light(vec3 x, vec3 n) {
 	vec3 light = f.ambient.rgb;
 	vec3 o = x + n * 0.02;
-	float lit = min(dot(n, f.sun_direction.xyz) + f.light_size[4].x, 1.0);
-	if (lit > 0.0 && f.sun_direction.w > 0.5) {
-		float out_t = scene_exit(o, f.sun_direction.xyz);
-		if (!blocked(o + f.sun_direction.xyz * out_t, -f.sun_direction.xyz, out_t)) {
-			light += f.sun_color.rgb * lit;
+	int k = -1; // the sun, then the omni lights, then the spot lights
+	while (true) {
+		// The next light that gives x some, on to it at once: the threads trace their shadow rays together (one blocked
+		// call, whatever the light: each is another copy of the tree walk).
+		vec3 given = vec3(0.0);
+		vec3 l;
+		float reach;
+		for (; k < f.counts.z + f.counts.w && given == vec3(0.0); k++) {
+			if (k < 0) {
+				l = f.sun_direction.xyz;
+				float lit = sized_nl(dot(n, l), f.light_size[4].x, 1.0);
+				if (lit > 0.0 && f.sun_direction.w > 0.5) {
+					given = f.sun_color.rgb * lit;
+					reach = scene_exit(o, l);
+				}
+				continue;
+			}
+			// Falling off as Godot's do.
+			bool spot = k >= f.counts.z;
+			int i = spot ? k - f.counts.z : k;
+			vec4 at = spot ? f.spot_position[i] : f.omni_position[i];
+			vec4 color = spot ? f.spot_color[i] : f.omni_color[i];
+			vec3 to = at.xyz - x;
+			float dist = length(to);
+			l = to / max(dist, 1e-4);
+			float nl = sized_nl(dot(n, l), f.light_size[(spot ? 2 : 0) + (i >> 2)][i & 3], dist);
+			float nd = dist * at.w;
+			if (nl <= 0.0 || nd >= 1.0) {
+				continue;
+			}
+			nd *= nd;
+			nd *= nd;
+			nd = 1.0 - nd;
+			float falloff = nd * nd * pow(max(dist, 1e-4), -color.w);
+			if (spot) {
+				// Inside a cone, its edge softened as Godot's are.
+				float cos_cone = f.spot_direction[i].w;
+				float scos = max(dot(-l, f.spot_direction[i].xyz), cos_cone);
+				float rim = max(1e-4, (1.0 - scos) / (1.0 - cos_cone));
+				falloff *= 1.0 - pow(rim, f.spot_cone[i].x);
+			}
+			given = color.rgb * max(nl * falloff, 0.0);
+			reach = dist - 0.05;
+		}
+		if (given == vec3(0.0)) {
+			return light;
+		}
+		if (!blocked(o + l * reach, -l, reach)) {
+			light += given;
 		}
 	}
-	// Omni lights, falling off as Godot's do, shadowed by the shapes.
-	for (int i = 0; i < f.counts.z; i++) {
-		vec3 to = f.omni_position[i].xyz - x;
-		float dist = length(to);
-		vec3 l = to / max(dist, 1e-4);
-		float nl = sized_nl(dot(n, l), f.light_size[i >> 2][i & 3], dist);
-		if (nl <= 0.0) {
-			continue;
-		}
-		float nd = dist * f.omni_position[i].w;
-		nd *= nd;
-		nd *= nd;
-		nd = max(1.0 - nd, 0.0);
-		float falloff = nd * nd * pow(max(dist, 1e-4), -f.omni_color[i].w);
-		if (falloff <= 0.0) {
-			continue;
-		}
-		if (blocked(o + l * (dist - 0.05), -l, dist - 0.05)) {
-			continue;
-		}
-		light += f.omni_color[i].rgb * nl * falloff;
-	}
-	// Spot lights: the omni falloff inside a cone, its edge softened as Godot's are.
-	for (int i = 0; i < f.counts.w; i++) {
-		vec3 to = f.spot_position[i].xyz - x;
-		float dist = length(to);
-		vec3 l = to / max(dist, 1e-4);
-		float nl = sized_nl(dot(n, l), f.light_size[2 + (i >> 2)][i & 3], dist);
-		if (nl <= 0.0) {
-			continue;
-		}
-		float cos_cone = f.spot_direction[i].w;
-		float scos = max(dot(-l, f.spot_direction[i].xyz), cos_cone);
-		float rim = max(1e-4, (1.0 - scos) / (1.0 - cos_cone));
-		float cone = 1.0 - pow(rim, f.spot_cone[i].x);
-		float nd = dist * f.spot_position[i].w;
-		nd *= nd;
-		nd *= nd;
-		nd = max(1.0 - nd, 0.0);
-		float falloff = nd * nd * pow(max(dist, 1e-4), -f.spot_color[i].w) * cone;
-		if (falloff <= 0.0) {
-			continue;
-		}
-		if (blocked(o + l * (dist - 0.05), -l, dist - 0.05)) {
-			continue;
-		}
-		light += f.spot_color[i].rgb * nl * falloff;
-	}
-	return light;
 }
 
 // Whether the sun, an omni or a spot light shines on point x facing n, shadows aside: Godot's shading of it then
 // depends on the view (screen_edge_on).
 bool godot_lit(vec3 x, vec3 n) {
-	if (f.sun_direction.w > 0.5 && dot(n, f.sun_direction.xyz) + f.light_size[4].x > 0.0) {
+	if (f.sun_direction.w > 0.5 && sized_nl(dot(n, f.sun_direction.xyz), f.light_size[4].x, 1.0) > 0.0) {
 		return true;
 	}
 	for (int i = 0; i < f.counts.z; i++) {
@@ -1562,11 +1418,14 @@ float cell_glow(vec3 x, vec3 n) {
 		return 0.0;
 	}
 	int hit = int(f.emit_center[e].w);
-	bool seen[3];
-	vec3 c[3], u[3], v[3], fn[3];
-	emissive_faces(x + n * 0.05, e, seen, c, u, v, fn);
-	for (int a = 0; a < 3; a++) {
-		if (seen[a] && dot(fn[a], n) > 0.9 && abs(dot(x - c[a], fn[a])) < 0.05 && in_glow(hit, x, true)) {
+	vec3 axis = f.emit_x[e].xyz;
+	vec3 u = f.emit_y[e].xyz;
+	vec3 v = f.emit_z[e].xyz;
+	vec3 lens = f.emit_box[e].xyz;
+	for (int a = 0; a < 3; a++, next_axis(axis, u, v, lens)) {
+		vec3 c;
+		vec3 fn;
+		if (emissive_face(e, a, x + n * 0.05, axis, u, v, lens, c, fn) && dot(fn, n) > 0.9 && abs(dot(x - c, fn)) < 0.05 && in_glow(hit, x, true)) {
 			return dot(prims.p[hit].emission.rgb * f.sun_color.w, vec3(0.2126, 0.7152, 0.0722));
 		}
 	}
@@ -1619,7 +1478,7 @@ vec3 world_light(vec3 x, vec3 n, int hit, sampler2D depth_tex, sampler2D color_t
 			// w: its level + 1 (a surface's cell) and the glow the bounce rays see there, for the bright list.
 			cells.c[slot].albedo = vec4(albedo, float(cache_level(x) + 1u));
 			cells.c[slot].incoming = vec4(0.0);
-			cells.c[slot].outgoing = vec4(0.0, 0.0, 0.0, glowing_here && !lit_emissive(hit) ? dot(prims.p[hit].emission.rgb * f.sun_color.w, vec3(0.2126, 0.7152, 0.0722)) : 0.0);
+			cells.c[slot].outgoing = vec4(0.0, 0.0, 0.0, glowing_here && !lit_emissive(hit) ? dot(prims.p[hit].emission.rgb, vec3(0.2126, 0.7152, 0.0722)) : 0.0);
 			cells.c[slot].cover = vec4(1.0, 0.0, 0.0, 0.0);
 			cells.c[slot].sources = vec4(0.0);
 		} else if (slot >= 0 && from_pixels) {
@@ -1652,6 +1511,7 @@ vec3 world_light(vec3 x, vec3 n, int hit, sampler2D depth_tex, sampler2D color_t
 				if (on_screen(pp) && prev_lit(pp, glowing_here)) {
 					vec3 seen = texelFetch(color_tex, ivec2(pp), 0).rgb;
 					if (screen_unfogged(pp, pd, seen)) {
+						seen *= f.exposed.x;
 						return glows || !glowing_here ? seen : max(seen - prims.p[hit].emission.rgb * f.sun_color.w, vec3(0.0));
 					}
 				}
@@ -1668,10 +1528,11 @@ vec3 world_light(vec3 x, vec3 n, int hit, sampler2D depth_tex, sampler2D color_t
 	}
 #endif
 	vec3 glow = glows && glowing_here ? prims.p[hit].emission.rgb * f.sun_color.w : vec3(0.0);
+	// Lit at the point itself below, with this bounce light (one direct_light call: see there).
+	vec3 bounce = vec3(0.0);
 	if (stale_cells) {
-		return glow + albedo * direct_light(x, n);
-	}
-	if (prims.p[hit].glow_hi.w > 0.5 && f.cache.z != 0u) {
+		// Nothing but its glow and direct light.
+	} else if (prims.p[hit].glow_hi.w > 0.5 && f.cache.z != 0u) {
 		// A traced skinned mesh moves through the cache's cells: one at its surface is fresh (no bounce light yet)
 		// where it has just moved to, and inside it once it moves on, a dark patch crossing it as it walks. Its bounce
 		// light comes from cells out in the open in front of it (more than a cell's blend away), holding the light
@@ -1695,13 +1556,14 @@ vec3 world_light(vec3 x, vec3 n, int hit, sampler2D depth_tex, sampler2D color_t
 #else
 		bool lit_here = sharp;
 #endif
-		if (lit_here) {
-			return glow + albedo * (direct_light(x, n) + smooth_cache(xc, n, CACHE_ARRIVING));
-		}
 		// Elsewhere the cells' light leaving (white: the light arriving there, direct light included).
-		vec3 arriving = smooth_cache(xc, n, CACHE_LEAVING);
-		return glow + albedo * (arriving != vec3(0.0) ? arriving : direct_light(x, n));
-	}
+		vec3 arriving = smooth_cache(xc, n, lit_here ? CACHE_ARRIVING : CACHE_LEAVING);
+		if (lit_here) {
+			bounce = arriving;
+		} else if (arriving != vec3(0.0)) {
+			return glow + albedo * arriving;
+		}
+	} else {
 #ifdef SHORT_HITS
 	// Closer than its cell is across (a capsule's underside, from the floor it stands on), the cell's light, from
 	// wherever on it the cell was made, can be light that doesn't reach here (a lit floor's, the open sky's): lit from
@@ -1713,29 +1575,32 @@ vec3 world_light(vec3 x, vec3 n, int hit, sampler2D depth_tex, sampler2D color_t
 	const bool short_lit = false;
 	const int arriving = CACHE_ARRIVING;
 #endif
-	if (slot >= 0 && !claimed && cells.c[slot].normal.w > 0.5 && !short_lit) {
-#ifdef PROBE_SOURCES
-		bool lit_here = sharp && mirror_hit;
-#else
-		bool lit_here = sharp;
-#endif
-		if (!sharp) {
-			return glow + cells.c[slot].outgoing.rgb;
-		}
-		return glow + (lit_here ? albedo * (direct_light(x, n) + smooth_cache(x, n, CACHE_ARRIVING)) : smooth_cache(x, n, CACHE_LEAVING));
+	bool refined = slot >= 0 && !claimed && cells.c[slot].normal.w > 0.5 && !short_lit;
+	if (refined && !sharp) {
+		return glow + cells.c[slot].outgoing.rgb * f.sun_color.w;
 	}
-	// No refined cell here yet (just claimed, or not refined): the neighbors' bounce light, or a shaded point would be
-	// black until its cell catches up.
-	vec3 bounce = f.cache.z != 0u ? smooth_cache(x, n, arriving) : vec3(0.0);
+#ifdef PROBE_SOURCES
+	if (refined && !mirror_hit) {
+		return glow + smooth_cache(x, n, CACHE_LEAVING);
+	}
+#endif
+	// A mirror's, or no refined cell here yet (just claimed, or not refined): the neighbors' bounce light, or a shaded
+	// point would be black until its cell catches up.
+	bounce = f.cache.z != 0u ? smooth_cache(x, n, arriving) : vec3(0.0);
+	}
 	return glow + albedo * (direct_light(x, n) + bounce);
 }
 
 )"
 					R"(
-// How far along l from x a ray enters the box (center c, half axes ax, ay, az) grown by p_grow; 0 from inside it. A box
-// flat along one axis (a panel) takes that axis from the other two.
-float emissive_entry(vec3 x, vec3 l, vec3 c, vec3 ax, vec3 ay, vec3 az, float p_grow) {
-	vec3 lens = vec3(length(ax), length(ay), length(az));
+// How far along l from x a ray enters emissive i's box grown by p_grow; 0 from inside it. A box flat along one axis (a
+// panel) takes that axis from the other two.
+float emissive_entry(vec3 x, vec3 l, int i, float p_grow) {
+	vec3 c = f.emit_center[i].xyz;
+	vec3 ax = f.emit_x[i].xyz;
+	vec3 ay = f.emit_y[i].xyz;
+	vec3 az = f.emit_z[i].xyz;
+	vec3 lens = f.emit_box[i].xyz;
 	vec3 ux = lens.x > 1e-5 ? ax / lens.x : normalize(cross(ay, az));
 	vec3 uy = lens.y > 1e-5 ? ay / lens.y : normalize(cross(az, ax));
 	vec3 uz = lens.z > 1e-5 ? az / lens.z : normalize(cross(ax, ay));
@@ -1793,40 +1658,39 @@ float rect_sample(vec3 x, vec3 q, vec3 eu, float lu, vec3 ev, float lv, vec2 xi,
 vec3 emissive_point(vec3 x, vec3 n, vec2 xi, int i, out vec3 r_dir, out float r_dist) {
 	r_dir = vec3(0.0, 1.0, 0.0);
 	r_dist = 0.0;
-	bool seen[3];
-	vec3 f_c[3];
-	vec3 f_u[3];
-	vec3 f_v[3];
-	vec3 f_n[3];
-	emissive_faces(x, i, seen, f_c, f_u, f_v, f_n);
+	vec3 axis = f.emit_x[i].xyz;
+	vec3 u = f.emit_y[i].xyz;
+	vec3 v = f.emit_z[i].xyz;
+	vec3 lens = f.emit_box[i].xyz;
+	vec3 fc;
+	vec3 fn;
+	bvec3 seen;
+	for (int a = 0; a < 3; a++, next_axis(axis, u, v, lens)) {
+		seen[a] = emissive_face(i, a, x, axis, u, v, lens, fc, fn);
+	}
 	// Each face's solid angle from x: exact up close, area over distance squared far off (where they agree, and the
 	// exact one runs out of float precision).
-	float f_w[3];
-	bool f_exact[3];
-	float w_total = 0.0;
-	bool alone = int(seen[0]) + int(seen[1]) + int(seen[2]) == 1; // one face: no need to weigh it
-	for (int a = 0; a < 3; a++) {
-		f_w[a] = 0.0;
-		f_exact[a] = false;
+	vec3 f_w = vec3(0.0);
+	bool alone = int(seen.x) + int(seen.y) + int(seen.z) == 1; // one face: no need to weigh it
+	for (int a = 0; a < 3; a++, next_axis(axis, u, v, lens)) {
 		if (!seen[a]) {
 			continue;
 		}
-		float lu = length(f_u[a]);
-		float lv = length(f_v[a]);
-		vec3 to = f_c[a] - x;
-		float d2 = dot(to, to);
-		if (d2 > 64.0 * 4.0 * (lu * lu + lv * lv)) {
-			f_w[a] = 4.0 * lu * lv * dot(x - f_c[a], f_n[a]) / (d2 * sqrt(d2));
-		} else if (alone) {
+		if (alone) {
 			f_w[a] = 1.0;
-			f_exact[a] = true;
+			continue;
+		}
+		emissive_face(i, a, x, axis, u, v, lens, fc, fn);
+		vec3 to = fc - x;
+		float d2 = dot(to, to);
+		if (d2 > 256.0 * (lens.y * lens.y + lens.z * lens.z)) {
+			f_w[a] = 4.0 * lens.y * lens.z * dot(x - fc, fn) / (d2 * sqrt(d2));
 		} else {
 			vec3 unused;
-			f_w[a] = max(rect_sample(x, f_c[a] - f_u[a] - f_v[a], f_u[a] / lu, 2.0 * lu, f_v[a] / lv, 2.0 * lv, vec2(0.5), unused), 0.0);
-			f_exact[a] = true;
+			f_w[a] = max(rect_sample(x, fc - u - v, u / lens.y, 2.0 * lens.y, v / lens.z, 2.0 * lens.z, vec2(0.5), unused), 0.0);
 		}
-		w_total += f_w[a];
 	}
+	float w_total = f_w.x + f_w.y + f_w.z;
 	if (w_total <= 0.0) {
 		return vec3(0.0);
 	}
@@ -1836,34 +1700,36 @@ vec3 emissive_point(vec3 x, vec3 n, vec2 xi, int i, out vec3 r_dir, out float r_
 	while (a < 2 && (f_w[a] <= 0.0 || r >= f_w[a])) {
 		r -= f_w[a];
 		a++;
+		next_axis(axis, u, v, lens);
 	}
 	if (f_w[a] <= 0.0) {
 		return vec3(0.0);
 	}
 	float p_face = f_w[a] / w_total;
 	xi.x = clamp(r / max(f_w[a], 1e-12), 0.0, 1.0);
-	vec3 u = f_u[a];
-	vec3 v = f_v[a];
-	float lu = length(u);
-	float lv = length(v);
+	emissive_face(i, a, x, axis, u, v, lens, fc, fn);
+	float lu = lens.y;
+	float lv = lens.z;
+	vec3 to_face = fc - x;
+	bool exact = dot(to_face, to_face) <= 256.0 * (lu * lu + lv * lv);
 	vec3 point;
 	// Light over the pdf of picking this point's direction (per solid angle), apart from the cosine at x.
 	float weight;
-	if (f_exact[a]) {
-		weight = rect_sample(x, f_c[a] - u - v, u / lu, 2.0 * lu, v / lv, 2.0 * lv, xi, point);
+	if (exact) {
+		weight = rect_sample(x, fc - u - v, u / lu, 2.0 * lu, v / lv, 2.0 * lv, xi, point);
 	} else {
-		point = f_c[a] + u * (2.0 * xi.x - 1.0) + v * (2.0 * xi.y - 1.0);
+		point = fc + u * (2.0 * xi.x - 1.0) + v * (2.0 * xi.y - 1.0);
 	}
 	vec3 to = point - x;
 	float d2 = max(dot(to, to), 1e-8);
 	float dist = sqrt(d2);
 	vec3 l = to / dist;
 	float cos_x = n == vec3(0.0) ? 1.0 : dot(n, l); // n zero: a point on no surface (a probe)
-	float cos_e = dot(f_n[a], -l);
+	float cos_e = dot(fn, -l);
 	if (cos_x <= 0.0 || cos_e <= 0.0) {
 		return vec3(0.0);
 	}
-	if (!f_exact[a]) {
+	if (!exact) {
 		weight = 4.0 * lu * lv * cos_e / d2;
 	}
 	r_dir = l;
@@ -1904,7 +1770,7 @@ vec3 emissive_candidate(vec3 x, vec3 n, vec2 xi, float pick, int first, int coun
 // inside it. That collision would hide part of the lamp from its own sample points, a different part each frame (a
 // flicker); a real occluder lies outside the box.
 bool emissive_blocked(vec3 x, vec3 n, vec3 l, float dist, int p_index) {
-	float reach = min(dist - 0.05, emissive_entry(x, l, f.emit_center[p_index].xyz, f.emit_x[p_index].xyz, f.emit_y[p_index].xyz, f.emit_z[p_index].xyz, 0.05) - 0.01);
+	float reach = min(dist - 0.05, emissive_entry(x, l, p_index, 0.05) - 0.01);
 	// Traced from the emissive's side: the start may lie inside a shape (the floor where a character stands in it), which
 	// a ray leaving it doesn't see.
 	vec3 o = x + n * 0.03;
@@ -1974,8 +1840,8 @@ bool screen_not_diffuse(vec2 sp) {
 	return unlit_pixel(w) || decode_roughness(w) < 0.35;
 }
 
-// A pixel seen nearly edge on: where Godot's lights shine on it, their shading brightens toward grazing (Burley diffuse,
-// the specular's Fresnel), which a ray arriving from elsewhere doesn't see (see godot_lit).
+// A pixel seen nearly edge on: where Godot's lights shine on it, their shading brightens toward grazing (a rough
+// surface's diffuse, the specular's Fresnel), which a ray arriving from elsewhere doesn't see (see godot_lit).
 bool screen_edge_on(vec2 sp) {
 	vec3 to_eye = -normalize(view_from_linear(floor(sp), 1.0, f.proj_info));
 	return dot(texelFetch(normal_tex, ivec2(sp), 0).xyz * 2.0 - 1.0, to_eye) < 0.5;
@@ -2091,7 +1957,7 @@ const char *SHADERS[21] = {
 	R"(
 #[compute]
 #version 450
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(local_size_x = 8, local_size_y = @ROWS@, local_size_z = 1) in;
 @COMMON@
 layout(push_constant, std430) uniform Params {
 	ivec4 step; // x: the tap spacing
@@ -2131,7 +1997,7 @@ void fill(ivec2 px, vec3 pos, vec3 n, float tolerance, vec4 c) {
 			continue;
 		}
 		vec3 d = view_from_linear(vec2(frame_pixel(q, f.sizes.zw)), gq.x, f.proj_info) - pos;
-		w *= exp(-abs(dot(n, d)) / tolerance) * pow(max(dot(n, oct_decode(gq.yz)), 0.0), 32.0);
+		w *= exp(-abs(dot(n, d)) / tolerance) * pow32(max(dot(n, oct_decode(gq.yz)), 0.0));
 		if (w <= 1e-4) {
 			continue;
 		}
@@ -2165,7 +2031,7 @@ void main() {
 	float reach = g.w < 0.0 && !first ? imageLoad(fill_reach, px).r : g.w;
 	bool none = reach < 0.0;
 	reach = abs(reach);
-	float texel = abs(f.proj_info.x) * z * float(f.sizes.x) / float(f.sizes.z);
+	float texel = abs(f.proj_info.x) * z * float(f.sizes.x / f.sizes.z);
 	// This pass's taps are all beyond the reach.
 	if (z <= 0.0 || (!none && float(pc.step.x) * texel > 2.5 * reach)) {
 		imageStore(light_out, px, round_hits(c));
@@ -2194,7 +2060,7 @@ void main() {
 		vec3 d = view_from_linear(vec2(frame_pixel(q, f.sizes.zw)), gq.x, f.proj_info) - pos;
 		float r = min(reach, rq);
 		float w = (o.x == 0 || o.y == 0 ? 0.125 : 0.0625) * exp(-abs(dot(n, d)) / plane_tolerance - (none ? 0.0 : dot(d, d) / (2.0 * r * r)));
-		w *= pow(max(dot(n, oct_decode(gq.yz)), 0.0), 32.0);
+		w *= pow32(max(dot(n, oct_decode(gq.yz)), 0.0));
 		if (w <= 1e-4) {
 			continue;
 		}
@@ -2221,7 +2087,7 @@ void main() {
 	R"(
 #[compute]
 #version 450
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(local_size_x = 8, local_size_y = @ROWS@, local_size_z = 1) in;
 @COMMON@
 layout(push_constant, std430) uniform Params {
 	ivec4 size; // xy: the reflection texture's, zw: the first texel this dispatch covers
@@ -2373,6 +2239,7 @@ void main() {
 			if (on_screen(pp)) {
 				light = texture(color_tex, pp / vec2(f.sizes.xy)).rgb;
 				found = screen_unfogged(pp, pd, light);
+				light *= f.exposed.x;
 				went = length(hv - origin);
 			}
 			break;
@@ -2401,7 +2268,7 @@ void main() {
 	R"(
 #[compute]
 #version 450
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(local_size_x = 8, local_size_y = @ROWS@, local_size_z = 1) in;
 @COMMON@
 layout(push_constant, std430) uniform Params {
 	ivec4 size; // xy: the reflection texture, z: there is history, w: velocity_tex is valid
@@ -2432,6 +2299,12 @@ void main() {
 	}
 	vec3 p = view_from_pixel(vec2(fp), depth, f.proj_info, f.clip.x, f.clip.y);
 	float rough = clamp(decode_roughness(texelFetch(normal_tex, fp, 0).w), 0.0, 1.0);
+	// Past the roughness cutoff nothing is traced, nor read.
+	if (rough > f.reflect.y) {
+		imageStore(accum, px, vec4(0.0));
+		imageStore(accum_depth, px, vec4(-p.z));
+		return;
+	}
 	vec4 now = texelFetch(trace_tex, px, 0);
 	vec4 result = now;
 	if (pc.size.z != 0) {
@@ -2441,11 +2314,9 @@ void main() {
 			pp = vec2(fp) + 0.5 + texelFetch(velocity_tex, fp, 0).xy * vec2(f.sizes.xy);
 		}
 		if (on_screen(pp)) {
-			// As in the diffuse history: the texel's own center, moved by its point's motion.
-			vec2 uv = (vec2(px) + 0.5 + (pp - vec2(fp) - 0.5) * vec2(pc.size.xy) / vec2(f.sizes.xy)) / vec2(pc.size.xy);
-			// Only those of the four texels around uv that held this surface: blended blindly, what's behind an edge gets
+			// Only those of the four texels around it that held this surface: blended blindly, what's behind an edge gets
 			// onto it while the camera moves.
-			vec2 at = uv * vec2(pc.size.xy) - 0.5;
+			vec2 at = texel_at(pp - 0.5, pc.size.xy);
 			ivec2 first = ivec2(floor(at));
 			vec2 ft = at - vec2(first);
 			vec4 was_light = vec4(0.0);
@@ -2460,6 +2331,7 @@ void main() {
 				taken += w;
 			}
 			was_light /= max(taken, 1e-6);
+			was_light.rgb *= f.exposed.x;
 			if (taken > 0.01 && !any(isnan(was_light))) {
 				// The history is reprojected by the surface, but a reflection moves across it as the camera moves: it's
 				// clamped to what this frame's rays around the texel found, as TAA does, tightly on a mirror (its rays
@@ -2499,7 +2371,7 @@ void main() {
 	R"(
 #[compute]
 #version 450
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(local_size_x = 8, local_size_y = @ROWS@, local_size_z = 1) in;
 @COMMON@
 layout(set = 0, binding = 0) uniform sampler2D depth_tex;
 layout(set = 0, binding = 1) uniform sampler2D normal_tex;
@@ -2525,6 +2397,10 @@ void main() {
 		cache_free(slot);
 		return;
 	}
+	float exposure = f.sun_color.w;
+	cell.incoming.rgb *= exposure;
+	cell.sources.rgb *= exposure;
+	cell.outgoing.w *= exposure;
 	vec3 n = normalize(cell.normal.xyz);
 	vec3 origin = cell.pos.xyz + n * 0.03;
 	// Inside an emissive (a lamp shown or moved where the cell was made): its rays would start in the lamp, and its samples
@@ -2542,8 +2418,9 @@ void main() {
 	vec3 t = normalize(cross(n, abs(n.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
 	vec3 b = cross(n, t);
 	float jitter = float(hash_u(slot) & 0xffffu) / 65536.0;
-	float u = fract(jitter + float(f.cache.x) * 0.7548776662);
-	float phi = 6.2831853 * fract(float(hash_u(slot ^ 0x5bd1e995u) & 0xffffu) / 65536.0 + float(f.cache.x) * 0.5698402910);
+	vec2 turn = sequence(f.cache.x, STEP_R2);
+	float u = fract(jitter + turn.x);
+	float phi = 6.2831853 * fract(float(hash_u(slot ^ 0x5bd1e995u) & 0xffffu) / 65536.0 + turn.y);
 	vec3 dir = normalize(t * (sqrt(u) * cos(phi)) + b * (sqrt(u) * sin(phi)) + n * sqrt(max(0.0, 1.0 - u)));
 
 	vec3 arriving = vec3(0.0);
@@ -2569,8 +2446,8 @@ void main() {
 	}
 	if (emissives > 0) {
 		uint h = hash_u(slot ^ 0x27d4eb2du);
-		vec2 xi = vec2(fract(float(h & 0xffffu) / 65536.0 + float(f.cache.x) * 0.7548776662), fract(float(h >> 16u) / 65536.0 + float(f.cache.x) * 0.5698402910));
-		float pick = fract(float(hash_u(slot ^ 0x165667b1u) & 0xffffu) / 65536.0 + float(f.cache.x) * 0.6180339887);
+		vec2 xi = fract(vec2(float(h & 0xffffu), float(h >> 16u)) / 65536.0 + turn);
+		float pick = fract(float(hash_u(slot ^ 0x165667b1u) & 0xffffu) / 65536.0 + sequence(f.cache.x, STEP_G));
 		sources_now += sample_emissive(cell.pos.xyz, n, xi, pick, emissives);
 	}
 	// A cell averages its last cache_history samples. The frame the light sources change (a lamp switched off, an
@@ -2590,7 +2467,7 @@ void main() {
 	if (any(isnan(sources)) || any(isinf(sources))) {
 		sources = vec3(0.0);
 	}
-	cells.c[slot].sources = vec4(sources, 0.0);
+	cells.c[slot].sources = vec4(sources / exposure, 0.0);
 	cells.c[slot].normal.w = samples;
 	vec3 leaving = cell.albedo.rgb * (direct_light(cell.pos.xyz, n) + sources + incoming);
 	// Its glow, set when it was made, read again when the light sources change: a lamp switched on goes on the bright
@@ -2598,7 +2475,7 @@ void main() {
 	if (light_restart()) {
 		cell.outgoing.w = cell_glow(cell.pos.xyz, n);
 	}
-	cells.c[slot].outgoing = vec4(leaving, cell.outgoing.w);
+	cells.c[slot].outgoing = vec4(leaving, cell.outgoing.w) / exposure;
 	// A source (lit directly, or glowing: more light leaving than arriving) goes on the bright list, by power: its
 	// luminance times its area in the cell. incoming.w: its place there + 1.
 	float listed = 0.0;
@@ -2629,7 +2506,7 @@ void main() {
 		float tests = min(cell.cover.y + 1.0, 32.0);
 		float cover = mix(cell.cover.x, there, 1.0 / tests);
 		cells.c[slot].cover = vec4(cover, tests, 0.0, 0.0);
-		float power = shine * size * size * cover / max(max(abs(n.x), abs(n.y)), abs(n.z));
+		float power = shine / exposure * size * size * cover / max(max(abs(n.x), abs(n.y)), abs(n.z));
 		// Under the threshold, listed by chance, standing for those that weren't.
 		float keep = bright.threshold > 0.0 ? min(1.0, power / bright.threshold) : 1.0;
 		if (power > 0.0 && float(hash_u(slot ^ hash_u(f.cache.x)) >> 8) / 16777216.0 < keep) {
@@ -2642,7 +2519,7 @@ void main() {
 			}
 		}
 	}
-	cells.c[slot].incoming = vec4(incoming, listed);
+	cells.c[slot].incoming = vec4(incoming / exposure, listed);
 }
 )",
 	// PASS_RESOLVE: up to Godot's GI buffer size, each pixel taking the accumulated texels around it that lie on the
@@ -2652,7 +2529,7 @@ void main() {
 	R"(
 #[compute]
 #version 450
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(local_size_x = 8, local_size_y = @ROWS@, local_size_z = 1) in;
 @COMMON@
 layout(push_constant, std430) uniform Params {
 	ivec4 out_size;
@@ -2725,9 +2602,9 @@ void main() {
 	if (any(greaterThanEqual(px, pc.out_size.xy))) {
 		return;
 	}
-	ivec2 fp = frame_pixel(px, pc.out_size.xy);
+	ivec2 fp = shown_pixel(px, pc.out_size.xy);
 	float depth = texelFetch(depth_tex, fp, 0).r;
-	float nw = texelFetch(normal_tex, fp, 0).w;
+	vec4 nr = texelFetch(normal_tex, fp, 0);
 	bool front = pc.mode.x == 1;
 	// The front layer's: read only where it has a surface.
 	if (depth <= 0.0) {
@@ -2742,12 +2619,11 @@ void main() {
 	if (!front) {
 		// An emissive's pixels: half (only a read landing on one is refused).
 		bool glow_pixel = emissive_at((f.view_to_world * vec4(p, 1.0)).xyz) >= 0;
-		imageStore(unlit_out, fp, vec4(unlit_pixel(nw) || decode_roughness(nw) < 0.35 ? 1.0 : (glow_pixel ? 0.5 : 0.0)));
+		imageStore(unlit_out, fp, vec4(unlit_pixel(nr.w) || decode_roughness(nr.w) < 0.35 ? 1.0 : (glow_pixel ? 0.5 : 0.0)));
 	} else {
 		// Under a see-through surface the image shows it over what the depth has (its reflections, its tint).
 		imageStore(unlit_out, fp, vec4(1.0));
 	}
-	vec4 nr = texelFetch(normal_tex, fp, 0);
 	vec3 n = normalize(nr.xyz * 2.0 - 1.0);
 	float d = -p.z;
 	// The emissives lit as lights: their shadows here, read early (used last).
@@ -2764,14 +2640,14 @@ void main() {
 	float rough = clamp(decode_roughness(nr.w), 0.0, 1.0);
 	// Only surfaces smooth enough to have taken reflection rays gather them.
 	if (int(f.reflect.x) != 0 && rough <= f.reflect.y) {
-		// This pixel in reflection texels: texel t was traced at frame pixel frame_pixel(t).
-		vec2 rc = vec2(fp) * vec2(pc.out_size.zw) / vec2(f.sizes.xy) - 0.5;
+		// This pixel in reflection texels.
+		vec2 rc = texel_at(vec2(fp), pc.out_size.zw);
 		ivec2 rb = ivec2(floor(rc));
 		// A mirror whose normal turns fast (curved chrome, a normal map) can't be shown by one ray per 2 x 2 pixels: each
 		// block shows its own reflection. Where the nearest texels on this surface (near its tangent plane, so not an
 		// object in front) face far from this pixel, they're blended softly instead.
 		float nearest_dot = 1.0;
-		for (int y = 0; y <= 1; y++) {
+		for (int y = 0; y <= 1 && rough < 0.2; y++) {
 			for (int x = 0; x <= 1; x++) {
 				ivec2 tp = frame_pixel(clamp(rb + ivec2(x, y), ivec2(0), pc.out_size.zw - 1), pc.out_size.zw);
 				float t_depth = texelFetch(depth_tex, tp, 0).r;
@@ -2801,7 +2677,7 @@ void main() {
 				}
 				vec3 tn = normalize(tnr.xyz * 2.0 - 1.0);
 				vec2 o = vec2(t) - rc;
-				float w = exp(-dot(o, o) / (2.0 * spread * spread)) * exp(-abs(tz - d) / (0.03 * d + 0.01)) * pow(max(dot(tn, n), 0.0), facing_power);
+				float w = exp(-dot(o, o) / (2.0 * spread * spread) - abs(tz - d) / (0.03 * d + 0.01)) * pow(max(dot(tn, n), 0.0), facing_power);
 				// Weighted down by brightness too: a lone bright texel among dim ones is a glint, not the surface.
 				vec4 rt = texelFetch(reflect_tex, t, 0);
 				w /= 1.0 + dot(rt.rgb, vec3(0.2126, 0.7152, 0.0722));
@@ -2892,7 +2768,7 @@ void main() {
 	}
 
 	// This pixel in trace texels, as above.
-	vec2 tc = vec2(fp) * vec2(f.sizes.zw) / vec2(f.sizes.xy) - 0.5;
+	vec2 tc = texel_at(vec2(fp), f.sizes.zw);
 	ivec2 base = ivec2(floor(tc));
 	vec4 sum = vec4(0.0);
 	float weights = 0.0;
@@ -2906,7 +2782,7 @@ void main() {
 			}
 			vec3 tn = oct_decode(g.yz);
 			vec2 o = vec2(t) - tc;
-			float w = exp(-dot(o, o) * 0.5) * exp(-abs(tz - d) / (0.03 * d + 0.01)) * pow(max(dot(tn, n), 0.0), 8.0);
+			float w = exp(-0.5 * dot(o, o) - abs(tz - d) / (0.03 * d + 0.01)) * pow8(max(dot(tn, n), 0.0));
 			sum += texelFetch(accum_tex, t, 0) * w;
 			weights += w;
 		}
@@ -2959,7 +2835,7 @@ void main() {
 	R"(
 #[compute]
 #version 450
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(local_size_x = 8, local_size_y = @ROWS@, local_size_z = 1) in;
 @COMMON@
 layout(push_constant, std430) uniform Params {
 	ivec4 step; // x: the tap spacing, zw: the reflection texture's size
@@ -3014,13 +2890,10 @@ void main() {
 			float rq = clamp(decode_roughness(nrq.w), 0.0, 1.0);
 			float d2 = float(x * x + y * y) * float(pc.step.x * pc.step.x);
 			float plane = abs(dot(n, view_from_linear(fq, zq, f.proj_info) - pos));
-			float w = k[abs(x)] * k[abs(y)];
-			w *= exp(-d2 / (2.0 * reach * reach));
-			w *= exp(-plane / (0.02 + 0.01 * z));
+			float w = k[abs(x)] * k[abs(y)] * exp(-d2 / (2.0 * reach * reach) - plane / (0.02 + 0.01 * z) - abs(rq - rough) / 0.05);
 			// Facing about the same way: a normal map's bumps are one surface (their reflections vary, and that's
 			// what averages out), a corner isn't.
-			w *= pow(max(dot(n, nq), 0.0), 8.0);
-			w *= exp(-abs(rq - rough) / 0.05);
+			w *= pow8(max(dot(n, nq), 0.0));
 			sum += texelFetch(light_in, q, 0) * w;
 			weights += w;
 		}
@@ -3034,7 +2907,7 @@ void main() {
 	R"(
 #[compute]
 #version 450
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(local_size_x = 8, local_size_y = @ROWS@, local_size_z = 1) in;
 @COMMON@
 layout(set = 0, binding = 0) uniform sampler2D depth_tex;
 layout(set = 0, binding = 1) uniform sampler2D normal_tex;
@@ -3073,7 +2946,7 @@ bool lit_from(vec3 p_from, vec3 x) {
 // The direct light on x, as direct_light() gives it, its shadow rays traced from the lights.
 vec3 lights_on(vec3 x, vec3 n) {
 	vec3 light = f.ambient.rgb;
-	float lit = min(dot(n, f.sun_direction.xyz) + f.light_size[4].x, 1.0);
+	float lit = sized_nl(dot(n, f.sun_direction.xyz), f.light_size[4].x, 1.0);
 	if (lit > 0.0 && f.sun_direction.w > 0.5 && lit_from(x + f.sun_direction.xyz * scene_exit(x, f.sun_direction.xyz), x)) {
 		light += f.sun_color.rgb * lit;
 	}
@@ -3176,7 +3049,7 @@ void main() {
 	if (any(greaterThanEqual(px, pc.ref.zw))) {
 		return;
 	}
-	ivec2 fp = frame_pixel(px, pc.ref.zw);
+	ivec2 fp = shown_pixel(px, pc.ref.zw);
 	float depth = texelFetch(depth_tex, fp, 0).r;
 	if (depth <= 0.0) {
 		imageStore(sum_img, px, vec4(0.0));
@@ -3211,7 +3084,7 @@ void main() {
 	R"(
 #[compute]
 #version 450
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(local_size_x = 8, local_size_y = @ROWS@, local_size_z = 1) in;
 @COMMON@
 layout(set = 0, binding = 0) uniform sampler2D depth_tex;
 layout(set = 0, binding = 1) uniform sampler2D normal_tex;
@@ -3227,6 +3100,7 @@ pc;
 #define INSIDE_SHAPE
 // An any-hit ray stops at a mesh's near side, not the first triangle it tests: t is then where the blocker starts.
 #define BLOCKER_DISTANCE
+#define WALK_SHARED 16
 @WORLD@
 
 // A pixel's random numbers for light i this frame. xy: a lattice over the pixels (x g1 + y g2, searched for the
@@ -3236,7 +3110,7 @@ pc;
 vec3 light_xi(ivec2 px, int i) {
 	uint turn = uint(pc.out_size.z != 0 ? int(f.misc.x) : int(f.misc.x) & 3);
 	uint l = hash_u(uint(i) + 0x632be5abu);
-	uvec2 s = uint(px.x) * uvec2(2436135515u, 3179010238u) + uint(px.y) * uvec2(4087945577u, 1555186183u) + turn * uvec2(3242174889u, 2447445414u) + uvec2(l, hash_u(l));
+	uvec2 s = uint(px.x) * uvec2(2436135515u, 3179010238u) + uint(px.y) * uvec2(4087945577u, 1555186183u) + turn * STEP_R2 + uvec2(l, hash_u(l));
 	uint h = hash_u((uint(px.x) | (uint(px.y) << 16u)) ^ l);
 	return vec3(vec2(s >> 8u) / 16777216.0, fract(float(h >> 8u) / 16777216.0 + float(turn) * 0.5497004779));
 }
@@ -3313,21 +3187,20 @@ void main() {
 			}
 		} else if (i < soft) {
 			// A point on the light: a different one each frame, and from the pixels around; picked again (a few times)
-			// where it's below the surface's horizon, as that part of the light doesn't reach it.
-			mat2x3 disk = across(l) * f.shadow_light_size[i >> 2][i & 3]; // a sun's 1 m away, along to
+			// where it's below the surface's horizon, as that part of the light doesn't reach it. Weighted by the cosine
+			// at x, as above.
 			vec2 xi = light_xi(px, i).xy;
-			vec3 picked = to;
+			float middle = dist;
 			for (int k = 0; k < 4; k++) {
-				picked = to + disk * (sqrt(xi.x) * vec2(cos(6.2831853 * xi.y), sin(6.2831853 * xi.y)));
-				if (dot(xn, picked) > 0.0) {
+				l = toward_light(to, middle, f.shadow_light_size[i >> 2][i & 3], xi, dist);
+				if (dot(xn, l) > 0.0) {
 					break;
 				}
 				xi = fract(xi + vec2(0.7548776662, 0.5698402910));
 			}
-			dist = length(picked);
-			l = picked / max(dist, 1e-4);
+			weight = dot(xn, l);
 		}
-		float reach = emissive ? min(dist - 0.05, emissive_entry(x, l, f.emit_center[e].xyz, f.emit_x[e].xyz, f.emit_y[e].xyz, f.emit_z[e].xyz, 0.05) - 0.01) : (lp.w <= 0.0 ? scene_exit(x, l) : dist - 0.01);
+		float reach = emissive ? min(dist - 0.05, emissive_entry(x, l, e, 0.05) - 0.01) : (lp.w <= 0.0 ? scene_exit(x, l) : dist - 0.01);
 		float lit = 1.0;
 		float blocker = 0.0;
 		if (emissive && !reached) {
@@ -3348,7 +3221,7 @@ void main() {
 		}
 		// The shared layer's blocker as the width of the penumbra it casts: its emissives differ in size and distance.
 		if (pooled && blocker > 0.0) {
-			float size = length(vec3(length(f.emit_x[e].xyz), length(f.emit_y[e].xyz), length(f.emit_z[e].xyz)));
+			float size = length(f.emit_box[e].xyz);
 			blocker = 2.0 * size * blocker / max(dist - blocker, 0.05 * dist);
 		}
 		if (i < soft) {
@@ -3370,7 +3243,7 @@ void main() {
 	R"(
 #[compute]
 #version 450
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(local_size_x = 8, local_size_y = @ROWS@, local_size_z = 1) in;
 @COMMON@
 layout(set = 0, binding = 0) uniform sampler2D depth_tex;
 layout(set = 0, binding = 1) uniform sampler2D normal_tex;
@@ -3468,9 +3341,8 @@ void main() {
 			lc = (lp.xyz - xw) / max(to_light, 1e-4);
 		}
 		float nl = dot(nw, lc);
-		// How far past the surface's horizon the light's centre can be with some of it still above, or for a sun as far
-		// as Godot's light shading wraps around it (1 - the cosine of its angular size), further from 60 degrees on.
-		float below = sun ? max(size / sqrt(1.0 + size * size), 2.0 * size * size / (1.0 + size * size)) : min(size / max(to_light, 1e-4), 1.0);
+		// How far past the surface's horizon the light's centre can be with some of it still above.
+		float below = min(size / (sun ? 1.0 : max(to_light, 1e-4)), 1.0);
 		float result = pooled || nl > -below ? 1.0 : 0.0;
 		vec4 stored = vec4(vec3(result), -p.z);
 		// Facing away from all of it, or out of its reach, a surface gets none of its light whatever the shadow.
@@ -3856,7 +3728,7 @@ void main() {
 	R"(
 #[compute]
 #version 450
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(local_size_x = 8, local_size_y = @ROWS@, local_size_z = 1) in;
 @COMMON@
 layout(set = 0, binding = 0) uniform sampler2D depth_tex;
 layout(set = 0, binding = 1) uniform sampler2D normal_tex;
@@ -3891,12 +3763,13 @@ float rng() {
 // slowest thread, and one thread's rays are traced one after the other.
 const ivec2 SPLIT = ivec2(4, 2);
 const int THREADS = SPLIT.x * SPLIT.y;
-shared vec4 part_light[64];
-shared vec4 part_near[64];
-shared vec4 part_pos[64]; // w: the short hits
-shared vec4 part_n[64]; // w: glow
-shared vec3 part_weight[64];
-shared vec3 part_bounced[64];
+const uint LANES = gl_WorkGroupSize.x * gl_WorkGroupSize.y;
+shared vec4 part_light[LANES];
+shared vec4 part_near[LANES];
+shared vec4 part_pos[LANES]; // w: the short hits
+shared vec4 part_n[LANES]; // w: glow
+shared vec3 part_weight[LANES];
+shared vec3 part_bounced[LANES];
 
 uint share_of(int k) { // the lane of this pixel's thread k
 	uvec2 at = gl_LocalInvocationID.xy / uvec2(SPLIT) * uvec2(SPLIT) + uvec2(k % SPLIT.x, k / SPLIT.x);
@@ -3915,7 +3788,9 @@ void main() {
 	vec3 short_n = vec3(0.0);
 	vec3 short_weight = vec3(0.0);
 	float shorts = 0.0;
-	vec4 light = vec4(0.0);
+	vec4 light = vec4(0.0); // a: the cosine rays that missed, until the threads' are added up
+	bool traces = false;
+	int cosine_rays = RAYS;
 	bool glow = false;
 	float inv_dist = 0.0; // the rays' mean 1 / hit distance (a miss: 0), for the filter's reach
 	vec3 nearby = vec3(0.0); // their mean direction / hit distance: the side the near hits lie on
@@ -3927,6 +3802,7 @@ void main() {
 		if (f.counts.x > 0 && !probe_overrides((f.view_to_world * vec4(p, 1.0)).xyz, 1)) {
 			// The frame the light sources change, every pixel traces (the held ones hold the old light), with the
 			// tile's share of the rays, and reads nothing from last frame's image.
+			traces = true;
 			stale_image = light_restart();
 			glow_sampled = true;
 			int own = int(f.reflect.z) > 0 ? emissive_at(x) : -1; // the emissive this pixel lies on
@@ -3945,6 +3821,7 @@ void main() {
 			rng_state = pixel_hash ^ 0x632be5abu ^ hash_u(uint(thread));
 			float bright_share = bright.count > 0u && bright.total > 0.0 && f.cache.z != 0u ? 0.25 : 0.0;
 			uint bright_phase = (pixel_hash >> 8u) & 3u; // which of the pixel's rays go to the bright list: every fourth
+			cosine_rays -= bright_share > 0.0 ? (int(bright_phase) + RAYS + 3) / 4 - (int(bright_phase) + 3) / 4 : 0;
 			for (int r = thread; r < RAYS; r += THREADS) {
 				float u = fract(noise.x + float(r) * 0.7548776662);
 				float phi = 6.2831853 * fract(noise.y + float(r) * 0.5698402910);
@@ -3957,15 +3834,14 @@ void main() {
 				vec3 hn;
 				int hit = trace_from(x, dir, t, hn, own);
 				if (hit < 0) {
-					continue; // Godot's ambient light takes the misses' share
+					light.a += bright_slot < 0 ? 1.0 : 0.0; // Godot's ambient light takes the misses' share
+					continue;
 				}
 				vec3 h = x + dir * t;
 				inv_dist += 1.0 / max(t, 0.05);
 				nearby += dir / max(t, 0.05);
 				float w = ray_weight(x, dir, xn, bright_share, h, hn, bright_slot);
-				if (w > 0.0 && dot(hn, dir) > 0.0) {
-					light.a += w; // into the shape it starts in (the floor a capsule stands in): dark
-				} else if (w > 0.0) {
+				if (w > 0.0 && dot(hn, dir) <= 0.0) { // else into the shape it starts in (the floor a capsule stands in): dark
 					short_hit = t < 0.25 * float(1u << cache_level(h));
 					short_lit = false;
 					vec3 seen = world_light(h, hn, hit, depth_tex, color_tex, true, false, false);
@@ -3978,7 +3854,7 @@ void main() {
 							short_weight = short_albedo * w;
 						}
 					}
-					light += vec4(seen * w, w);
+					light.rgb += seen * w;
 				}
 			}
 		}
@@ -4007,7 +3883,9 @@ void main() {
 			short_weight = part_weight[at];
 		}
 	}
-	light /= float(RAYS);
+	light.rgb /= float(RAYS);
+	// The share that hit: by the misses, not the hits' weights, whose sum strays from 1 even in a closed room.
+	light.a = traces ? 1.0 - light.a / float(max(cosine_rays, 1)) : 0.0;
 	near /= float(RAYS);
 	// For a short hit, as a bounce: the emissives' light (all of them, lit as lights too: no shading of Godot's there) and
 	// the sky's, a ray each, a thread each.
@@ -4026,7 +3904,7 @@ void main() {
 			carried = emissive_candidate(short_pos, short_n, vec2(rng(), rng()), rng(), 0, emissives, i, l, dist);
 			if (dist > 0.0) {
 				// As emissive_blocked.
-				reach = min(dist - 0.05, emissive_entry(short_pos, l, f.emit_center[i].xyz, f.emit_x[i].xyz, f.emit_y[i].xyz, f.emit_z[i].xyz, 0.05) - 0.01);
+				reach = min(dist - 0.05, emissive_entry(short_pos, l, i, 0.05) - 0.01);
 				o = short_pos + short_n * 0.03 + l * reach;
 				d = -l;
 				carried = emissive_clamped(carried);
@@ -4038,7 +3916,6 @@ void main() {
 			d = normalize(sb[0] * (sqrt(u) * cos(phi)) + sb[1] * (sqrt(u) * sin(phi)) + short_n * sqrt(max(0.0, 1.0 - u)));
 			o = short_pos + short_n * 0.02;
 			reach = scene_exit(o, d);
-			reach = reach > f.ambient.w ? 0.0 : reach;
 			carried = background_light(d);
 			// From the sky's side, as the emissives'.
 			o += d * reach;
@@ -4069,7 +3946,7 @@ void main() {
 	R"(
 #[compute]
 #version 450
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(local_size_x = 8, local_size_y = @ROWS@, local_size_z = 1) in;
 @COMMON@
 layout(set = 0, binding = 0) uniform sampler2D depth_tex;
 layout(set = 0, binding = 1) uniform sampler2D normal_tex;
@@ -4185,7 +4062,7 @@ void main() {
 	R"(
 #[compute]
 #version 450
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(local_size_x = 8, local_size_y = @ROWS@, local_size_z = 1) in;
 @COMMON@
 layout(set = 0, binding = 0) uniform sampler2D depth_tex;
 layout(set = 0, binding = 1) uniform sampler2D normal_tex;
@@ -4249,7 +4126,7 @@ void main() {
 			// The four pixels around where it was that held this surface and a light young enough to keep, weighted
 			// bilinearly (the age is the nearest's). The nearest alone re-picks the held samples every frame the view moves,
 			// which crawls, and can miss its tile's turn every frame and age out.
-			vec2 tc = vec2(px) + (pp - vec2(fp) - 0.5) * vec2(f.sizes.zw) / vec2(f.sizes.xy);
+			vec2 tc = texel_at(pp - 0.5, f.sizes.zw);
 			ivec2 base = ivec2(floor(tc));
 			vec2 fr = tc - vec2(base);
 			float nearest = -1.0;
@@ -4293,11 +4170,13 @@ void main() {
 			}
 			if (weights > 0.0) {
 				light = light_sum / weights;
+				light.rgb *= f.exposed.x;
 				nee = nee_sum / weights;
 			}
 			// Near a body that moved lately the light changes: no fading from the trace before there (it would trail).
 			if (older_weights > 0.0 && mover_step(surface) <= 0.0) {
 				older = older_sum / older_weights;
+				older.rgb *= f.exposed.x;
 			}
 		}
 	}
@@ -4322,12 +4201,13 @@ void main() {
 	R"(
 #[compute]
 #version 450
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(local_size_x = 8, local_size_y = @ROWS@, local_size_z = 1) in;
 @COMMON@
 layout(set = 0, binding = 0) uniform sampler2D depth_tex;
 layout(set = 0, binding = 1) uniform sampler2D normal_tex;
 layout(set = 0, binding = 2) uniform sampler2D color_tex;
 layout(set = 0, binding = 21) uniform sampler2D velocity_tex;
+// The probes' light, here and in the images, is at an exposure of 1: they take turns, and it may change between.
 struct Probe {
 	vec4 light; // rgb: the mean light arriving over its last whole cycle of rays, a: 1 once it has one
 	vec4 direction; // xyz: 3 x the mean of the light's luminance times its direction (that cycle), w: the share of tests finding it inside
@@ -4462,9 +4342,10 @@ void main() {
 	glow_sampled = sample_emissives;
 	for (int k = 0; k < rays; k++) {
 		// Over the sphere, low-discrepancy over frames.
-		float n = float((f.cache.x / period) * uint(rays) + uint(k));
-		float u = fract(float(h & 0xffffu) / 65536.0 + n * 0.7548776662);
-		float phi = 6.2831853 * fract(float(h >> 16u) / 65536.0 + n * 0.5698402910);
+		uint n = (f.cache.x / period) * uint(rays) + uint(k);
+		vec2 turn = sequence(n, STEP_R2);
+		float u = fract(float(h & 0xffffu) / 65536.0 + turn.x);
+		float phi = 6.2831853 * fract(float(h >> 16u) / 65536.0 + turn.y);
 		float z = 1.0 - 2.0 * u;
 		float across = sqrt(max(0.0, 1.0 - z * z));
 		vec3 d = vec3(across * cos(phi), across * sin(phi), z);
@@ -4492,8 +4373,8 @@ void main() {
 			// As a surface takes it (their glow isn't counted where the rays hit them): a quarter of what a surface facing
 			// the point gets, as the mean over the sphere.
 			uint he = hash_u(h ^ 0x68bc21ebu);
-			vec2 xi = fract(vec2(float(he & 0xffffu), float(he >> 16u)) / 65536.0 + n * vec2(0.7548776662, 0.5698402910));
-			float pick = fract(float(hash_u(he ^ 0x2c1b3c6du) & 0xffffu) / 65536.0 + n * 0.6180339887);
+			vec2 xi = fract(vec2(float(he & 0xffffu), float(he >> 16u)) / 65536.0 + turn);
+			float pick = fract(float(hash_u(he ^ 0x2c1b3c6du) & 0xffffu) / 65536.0 + sequence(n, STEP_G));
 			int ei;
 			vec3 el;
 			float ed;
@@ -4509,6 +4390,9 @@ void main() {
 		toward += toward_k;
 		far_sum += from_far;
 	}
+	sum /= f.sun_color.w;
+	toward /= f.sun_color.w;
+	far_sum /= f.sun_color.w;
 	// Its traced lights' shares and its reach, also traced before the probe is read.
 	vec4 shadow = fresh ? vec4(1.0) : probes.p[index].shadow;
 	uint reach = fresh ? 0u : uint(at.w) & 0x3fffffffu;
@@ -4517,8 +4401,7 @@ void main() {
 		float blend = float(rays) / min(had_rays + float(rays), float(VOLUME_CYCLE * uint(rays)));
 		for (int k = 0; k < 4 && pc.lights.x + k < pc.lights.y; k++) {
 			// A point on the light, a different one each time.
-			float n = float(f.cache.x / period) + float(k) * 0.37;
-			vec2 xi = fract(vec2(float(h & 0xffffu), float(h >> 16u)) / 65536.0 + n * vec2(0.7548776662, 0.5698402910));
+			vec2 xi = fract(vec2(float(h & 0xffffu), float(h >> 16u)) / 65536.0 + sequence(f.cache.x / period, STEP_R2) + float(k) * vec2(0.27930474, 0.21084091));
 			shadow[k] = mix(shadow[k], light_reaches(x, pc.lights.x + k, xi), max(blend, 0.125));
 		}
 		bool all_axes = fresh || had_rays == 0.0;
@@ -4646,7 +4529,7 @@ void main() {
 	R"(
 #[compute]
 #version 450
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(local_size_x = 8, local_size_y = @ROWS@, local_size_z = 1) in;
 @COMMON@
 layout(set = 0, binding = 0) uniform sampler2D depth_tex;
 layout(set = 0, binding = 1) uniform sampler2D normal_tex;
@@ -4676,6 +4559,7 @@ layout(push_constant, std430) uniform Params {
 }
 pc;
 #define SCREEN_VELOCITY false
+#define WALK_SHARED 16
 @SCREEN@
 @WORLD@
 
@@ -4746,13 +4630,6 @@ vec3 volume_at(vec3 x) {
 
 float henyey_greenstein(float cos_theta, float g) {
 	return 0.0795774715459 * (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * cos_theta, 1.5);
-}
-
-// A point of a light of radius p_size (to: toward its middle, dist away), picked by xi; the ray toward it.
-vec3 toward_light(vec3 to, float dist, float p_size, vec2 xi, out float r_reach) {
-	vec3 picked = to + across(to / max(dist, 1e-4)) * (p_size * sqrt(xi.x) * vec2(cos(6.2831853 * xi.y), sin(6.2831853 * xi.y)));
-	r_reach = length(picked) - 0.05;
-	return picked / max(length(picked), 1e-4);
 }
 
 // The sun map: over a square around the camera, seen from the sun, how far toward the sun (along f.sun_direction) the
@@ -4833,10 +4710,9 @@ vec3 fog_source(vec3 x, vec3 d, vec2 xi, vec3 p_gi) {
 	if (f.sun_direction.w > 0.5 && f.fog_energy[4].x > 0.0) {
 		float lit = sun_reaches(x);
 		if (lit < 0.0) {
-			// Past the map: traced, over the sun's disk as wide as Godot shades it with (its wrap).
-			float c = 1.0 - f.light_size[4].x;
+			// Past the map: traced, over the sun's disk.
 			float reach;
-			vec3 l = toward_light(f.sun_direction.xyz, 1.0, sqrt(max(1.0 - c * c, 0.0)) / max(c, 1e-3), xi, reach);
+			vec3 l = toward_light(f.sun_direction.xyz, 1.0, f.light_size[4].x, xi, reach);
 			lit = blocked(x, l, scene_exit(x, l)) ? 0.0 : 1.0;
 		}
 		light += f.sun_color.rgb * f.fog_energy[4].x * lit * henyey_greenstein(dot(d, f.sun_direction.xyz), g);
@@ -4855,7 +4731,7 @@ vec3 fog_source(vec3 x, vec3 d, vec2 xi, vec3 p_gi) {
 		float falloff = nd * nd * pow(max(dist, 1e-4), -f.omni_color[i].w);
 		float reach;
 		vec3 l = toward_light(to, dist, f.light_size[i >> 2][i & 3], xi, reach);
-		if (falloff > 0.0 && !blocked(x, l, reach)) {
+		if (falloff > 0.0 && !blocked(x, l, reach - 0.05)) {
 			light += f.omni_color[i].rgb * energy * falloff * henyey_greenstein(dot(d, to / max(dist, 1e-4)), g);
 		}
 	}
@@ -4877,7 +4753,7 @@ vec3 fog_source(vec3 x, vec3 d, vec2 xi, vec3 p_gi) {
 		float falloff = nd * nd * pow(max(dist, 1e-4), -f.spot_color[i].w) * (1.0 - pow(rim, f.spot_cone[i].x));
 		float reach;
 		vec3 l = toward_light(to, dist, f.light_size[2 + (i >> 2)][i & 3], xi, reach);
-		if (falloff > 0.0 && !blocked(x, l, reach)) {
+		if (falloff > 0.0 && !blocked(x, l, reach - 0.05)) {
 			light += f.spot_color[i].rgb * energy * falloff * henyey_greenstein(dot(d, l0), g);
 		}
 	}
@@ -5064,7 +4940,7 @@ void main() {
 	R"(
 #[compute]
 #version 450
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(local_size_x = 8, local_size_y = @ROWS@, local_size_z = 1) in;
 @COMMON@
 layout(set = 0, binding = 0) uniform sampler2D fog_in;
 layout(set = 0, binding = 1) uniform sampler2D fog_depth;
@@ -5096,13 +4972,13 @@ void main() {
 	imageStore(fog_out, t, sum / max(weights, 1e-6));
 }
 )",
-	// PASS_VOLUME_FILTER: the volume's light and direction (w: how far the light comes from) as published: each probe
-	// blended with the neighbours it sees (3 x 3 x 3, binomial; one is seen when each probe's reach toward the other is a
+	// PASS_VOLUME_FILTER: the volume's light and direction (w: how far the light comes from) as published, at the
+	// camera's exposure: each probe blended with the neighbours it sees (3 x 3 x 3, binomial; one is seen when each probe's reach toward the other is a
 	// whole spacing).
 	R"(
 #[compute]
 #version 450
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(local_size_x = 8, local_size_y = @ROWS@, local_size_z = 1) in;
 @COMMON@
 layout(set = 0, binding = 40) uniform sampler3D light0;
 layout(set = 0, binding = 41) uniform sampler3D light1;
@@ -5182,6 +5058,8 @@ void main() {
 	}
 	vec4 l = (sum + light_at(level, t)) / (weights + 1.0);
 	vec4 d = (toward + direction_at(level, t)) / (weights + 1.0);
+	l.rgb *= f.sun_color.w;
+	d.xyz *= f.sun_color.w;
 	if (level == 0) {
 		imageStore(out_light0, t, l);
 		imageStore(out_direction0, t, d);
@@ -5201,7 +5079,7 @@ void main() {
 	R"(
 #[compute]
 #version 450
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(local_size_x = 8, local_size_y = @ROWS@, local_size_z = 1) in;
 @COMMON@
 layout(set = 0, binding = 0) uniform sampler2D light_in;
 layout(set = 0, binding = 1) uniform sampler2D nee_tex; // as PASS_PT_HOLD's
@@ -5239,9 +5117,9 @@ void main() {
 	float z = g.x;
 	float reach = g.w;
 	vec3 pos = view_from_linear(vec2(frame_pixel(px, f.sizes.zw)), z, f.proj_info);
-	float texel = abs(f.proj_info.x) * z * float(f.sizes.x) / float(f.sizes.z);
+	float texel = abs(f.proj_info.x) * z * float(f.sizes.x / f.sizes.z);
 	vec3 along = normalize(cross(n, side));
-	vec2 dir = (pixel_from_view(pos + along * texel, f.proj_info) - pixel_from_view(pos, f.proj_info)) * vec2(f.sizes.zw) / vec2(f.sizes.xy);
+	vec2 dir = (pixel_from_view(pos + along * texel, f.proj_info) - pixel_from_view(pos, f.proj_info)) / vec2(f.sizes.xy / f.sizes.zw);
 	float major = max(abs(dir.x), abs(dir.y));
 	if (major < 1e-4) {
 		imageStore(light_out, px, c);
@@ -5284,7 +5162,7 @@ void main() {
 				on += share;
 				if (gq.w > 0.0) {
 					float ratio = log(gq.w / reach);
-					float wq = share * exp(-off / plane_tolerance - dot(d, d) / (2.0 * span * span) - ratio * ratio / (2.0 * ALIKE * ALIKE)) * pow(facing, 32.0);
+					float wq = share * exp(-off / plane_tolerance - dot(d, d) / (2.0 * span * span) - ratio * ratio / (2.0 * ALIKE * ALIKE)) * pow32(facing);
 					light += texelFetch(light_in, q, 0) * wq;
 					taken += wq;
 				}
@@ -5367,7 +5245,7 @@ void main() {
 	R"(
 #[compute]
 #version 450
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(local_size_x = 8, local_size_y = @ROWS@, local_size_z = 1) in;
 @COMMON@
 layout(set = 0, binding = 0) uniform sampler2D surface_depth_tex;
 layout(set = 0, binding = 1) uniform sampler2D fog_tex; // rgb: light per share hidden, a: the ray's length
@@ -5427,6 +5305,10 @@ void main() {
 
 const char *PASS_NAMES[21] = { "atrous", "reflect", "reflect temporal", "cache", "resolve", "reflect filter", "reference", "shadow", "shadow filter", "shadow prefilter", "bright", "pt trace", "cap", "pt hold", "volume", "fog", "fog blur", "volume filter", "along", "fog map blur", "reflect fog" };
 
+// The rows of each pass's 8 wide groups (@ROWS@): 4 where threads take different paths (mostly the tracing ones). AMD's
+// drivers run a group of 32 as one wave of 32 rather than half of one of 64, and fewer threads wait for the longest.
+const int GROUP_ROWS[21] = { 4, 4, 4, 4, 4, 4, 4, 4, 8, 8, 8, 4, 8, 8, 4, 8, 4, 8, 4, 8, 8 };
+
 struct FrameData {
 	float view_to_world[16];
 	float world_to_view[16];
@@ -5452,6 +5334,7 @@ struct FrameData {
 	float emit_y[64][4];
 	float emit_z[64][4];
 	float emit_color[64][4];
+	float emit_box[64][4];
 	float emit_cdf[16][4];
 	uint32_t cache[4];
 	float probe_x[8][4];
@@ -5488,6 +5371,9 @@ struct FrameData {
 	float fog_energy[5][4];
 	float prev_fog[4];
 	int32_t fog_quality[4];
+	float tree_lo[4];
+	float tree_step[4];
+	float exposed[4];
 };
 
 // Fast path tracing's tiles of update_fraction pixels (1, 2, 3, 4, 6, 8, 9 or 16), whose pixels take turns, one traced a
@@ -5637,7 +5523,7 @@ PhysXGIEffect::~PhysXGIEffect() {
 				}
 			}
 		}
-		for (RID r : { linear_sampler, mip_sampler, nearest_sampler, data_buffer, primitive_buffer, node_buffer, cache_keys, cache_cells, bright_cells, geometry_buffer, stats_buffer }) {
+		for (RID r : { linear_sampler, mip_sampler, nearest_sampler, data_buffer, primitive_buffer, cache_keys, cache_cells, bright_cells, geometry_buffer, stats_buffer }) {
 			if (r.is_valid()) {
 				rd->free_rid(r);
 			}
@@ -5665,7 +5551,7 @@ bool PhysXGIEffect::_ensure(RenderingDevice *p_rd) {
 			if (variant == 1) {
 				defines += "#define MESH_WALK\n";
 			}
-			const String source = String(SHADERS[i]).replace("@WORLD@", WORLD).replace("@COMMON@", defines + COMMON).replace("@BRIGHT@", BRIGHT).replace("@BRIGHT_SAMPLE@", BRIGHT_SAMPLE).replace("@SCREEN@", SCREEN);
+			const String source = String(SHADERS[i]).replace("@WORLD@", WORLD).replace("@COMMON@", defines + COMMON).replace("@ROWS@", itos(GROUP_ROWS[i])).replace("@BRIGHT@", BRIGHT).replace("@BRIGHT_SAMPLE@", BRIGHT_SAMPLE).replace("@SCREEN@", SCREEN);
 			if (file->parse_versions_from_text(source) != OK) {
 				// A compile error comes back as a parse error: its first lines say where.
 				const String err = file->get_spirv().is_valid() ? file->get_spirv()->get_stage_compile_error(RD::SHADER_STAGE_COMPUTE).get_slicec('\n', 0) + " " + file->get_spirv()->get_stage_compile_error(RD::SHADER_STAGE_COMPUTE).get_slicec('\n', 1) : file->get_base_error();
@@ -5866,7 +5752,7 @@ void PhysXGIEffect::_dispatch(int p_stage, int p_pass, const Vector<RD::Uniform>
 	d.uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 9, data_buffer));
 	d.uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 60, Vector<RID>({ nearest_sampler, prev_fog[0] })));
 	d.uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 61, Vector<RID>({ nearest_sampler, prev_fog[1] })));
-	d.groups = (p_size + Size2i(7, 7)) / 8;
+	d.groups = Size2i((p_size.x + 7) / 8, (p_size.y + GROUP_ROWS[p_pass] - 1) / GROUP_ROWS[p_pass]);
 	ERR_FAIL_COND(p_push_size > sizeof(d.push));
 	d.push_size = p_push_size;
 	if (p_push_size > 0) {
@@ -6038,7 +5924,10 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	data.sun_direction[2] = s.sun_direction.z;
 	data.sun_direction[3] = s.sun_color.get_luminance() > 0.0f ? 1.0f : 0.0f;
 	// The camera's exposure, which Godot scales its lights and emission by (as the frame the screen rays read is).
-	const float exposure = p_render_data->get_camera_attributes().is_valid() ? RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->get_camera_attributes()) : 1.0f;
+	// Never 0: light kept at an exposure of 1 is divided by it.
+	const float exposure = MAX(p_render_data->get_camera_attributes().is_valid() ? RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->get_camera_attributes()) : 1.0f, 1e-9f);
+	data.exposed[0] = v.have_history ? exposure / v.prev_exposure : 1.0f;
+	v.prev_exposure = exposure;
 	data.sun_color[0] = s.sun_color.r * exposure;
 	data.sun_color[1] = s.sun_color.g * exposure;
 	data.sun_color[2] = s.sun_color.b * exposure;
@@ -6153,7 +6042,13 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	}
 	data.ambient[3] = s.world_distance;
 	data.counts[0] = s.primitive_count;
-	data.counts[1] = s.node_count;
+	// The shapes' tree goes after the geometry (its first vec4 is never the buffer's: see below).
+	const int tree_at = 1 + (s.geometry.size() + s.dynamic_geometry.size()) / 4;
+	data.counts[1] = s.nodes.is_empty() ? 0 : tree_at;
+	if (!s.nodes.is_empty()) {
+		memcpy(data.tree_lo, s.nodes.ptr(), sizeof(data.tree_lo));
+		memcpy(data.tree_step, s.nodes.ptr() + 4, sizeof(data.tree_step));
+	}
 	data.counts[2] = s.omni_count;
 	data.counts[3] = s.spot_count;
 	for (int i = 0; i < s.spot_count; i++) {
@@ -6173,7 +6068,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		data.light_size[2 + i / 4][i % 4] = s.spot_size[i];
 		data.fog_energy[2 + i / 4][i % 4] = s.spot_fog[i];
 	}
-	data.light_size[4][0] = s.sun_wrap;
+	data.light_size[4][0] = s.sun_size;
 	data.fog_energy[4][0] = s.sun_fog;
 	mesh_walk = s.mesh_walk;
 	data.reflect[0] = (float)s.reflection_mode;
@@ -6199,6 +6094,28 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		data.emit_color[i][0] = s.emissive_color[i].r * exposure;
 		data.emit_color[i][1] = s.emissive_color[i].g * exposure;
 		data.emit_color[i][2] = s.emissive_color[i].b * exposure;
+		const Vector3 lens(s.emissive_axis[i][0].length(), s.emissive_axis[i][1].length(), s.emissive_axis[i][2].length());
+		data.emit_color[i][3] = (lens + Vector3(0.031, 0.031, 0.031)).length_squared();
+		// A one-sided glow (a panel, a strip) has only the face whose axis lines up best with the way it faces: for a
+		// flat box, its flat axis.
+		int front = -1;
+		if (s.emissive_facing[i].length_squared() > 0.5f) {
+			Vector3 al;
+			for (int a = 0; a < 3; a++) {
+				al[a] = Math::abs(s.emissive_facing[i].dot(s.emissive_axis[i][a])) / MAX(lens[a], 1e-6f);
+			}
+			for (int a = 0; a < 3; a++) {
+				if (lens[a] < 1e-5f) {
+					al[a] = 2.0f;
+					break;
+				}
+			}
+			front = al.max_axis_index();
+		}
+		data.emit_box[i][0] = lens.x;
+		data.emit_box[i][1] = lens.y;
+		data.emit_box[i][2] = lens.z;
+		data.emit_box[i][3] = (float)front;
 	}
 	data.cache[0] = frame;
 	data.cache[1] = CACHE_SLOTS - 1;
@@ -6323,7 +6240,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		auto light_size = [&](RID p_instance) {
 			const RID base = light_storage->light_instance_get_base_light(p_instance);
 			const float size = MAX(light_storage->light_get_param(base, RSE::LIGHT_PARAM_SIZE), 0.0f);
-			return light_storage->light_get_type(base) == RSE::LIGHT_DIRECTIONAL ? Math::tan(Math::deg_to_rad(MIN(size, 90.0f)) * 0.5f) : size;
+			return light_storage->light_get_type(base) == RSE::LIGHT_DIRECTIONAL ? Math::sin(Math::deg_to_rad(MIN(size, 180.0f)) * 0.5f) : size;
 		};
 		LocalVector<RID> traced;
 		int soft_traced = 0;
@@ -6396,28 +6313,21 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	if ((send_primitives || primitives_uploaded == UINT64_MAX) && s.primitive_count > 0) {
 		rd->buffer_update(primitive_buffer, 0, s.primitive_count * PRIMITIVE_FLOATS * sizeof(float), s.primitives.ptr());
 	}
-	if (s.node_count > node_capacity || node_buffer.is_null()) {
-		if (node_buffer.is_valid()) {
-			rd->free_rid(node_buffer);
-		}
-		node_capacity = MAX(s.node_count, 128);
-		node_buffer = rd->storage_buffer_create(node_capacity * NODE_FLOATS * sizeof(float));
-		primitives_uploaded = UINT64_MAX;
-	}
-	if ((send_primitives || primitives_uploaded == UINT64_MAX) && s.node_count > 0) {
-		rd->buffer_update(node_buffer, 0, s.node_count * NODE_FLOATS * sizeof(float), s.nodes.ptr());
-	}
 	if (primitives_uploaded == UINT64_MAX) {
 		primitives_uploaded = s.primitives_version;
 	}
-	// The geometry, and after it the traced meshes' part: the whole buffer made again when the geometry changes (or
-	// the traced part's size does), else only the traced part rewritten when it changes (every frame they move).
-	if (s.geometry_version != geometry_uploaded || geometry_buffer.is_null() || s.geometry.size() != geometry_static_floats || s.dynamic_geometry.size() != geometry_dynamic_floats) {
+	// The geometry, after it the traced meshes' part, a vec4 to spare, then the shapes' tree: the whole buffer made again
+	// when the geometry changes, a part's size does or the tree outgrows it, else the traced part and the tree rewritten
+	// when they change (every frame they move).
+	const int64_t tree_offset = int64_t(tree_at) * 4 * sizeof(float);
+	bool send_tree = send_primitives;
+	if (s.geometry_version != geometry_uploaded || geometry_buffer.is_null() || s.geometry.size() != geometry_static_floats || s.dynamic_geometry.size() != geometry_dynamic_floats || s.nodes.size() > tree_capacity) {
 		if (geometry_buffer.is_valid()) {
 			rd->free_rid(geometry_buffer);
 		}
+		tree_capacity = MAX(int(s.nodes.size()) * 3 / 2, 256);
 		Vector<uint8_t> bytes;
-		bytes.resize(MAX(s.geometry.size() + s.dynamic_geometry.size(), 4) * sizeof(float));
+		bytes.resize(tree_offset + tree_capacity * sizeof(float));
 		bytes.fill(0);
 		if (s.geometry.size() > 0) {
 			memcpy(bytes.ptrw(), s.geometry.ptr(), s.geometry.size() * sizeof(float));
@@ -6430,9 +6340,13 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		dynamic_uploaded = s.dynamic_version;
 		geometry_static_floats = s.geometry.size();
 		geometry_dynamic_floats = s.dynamic_geometry.size();
+		send_tree = true;
 	} else if (s.dynamic_version != dynamic_uploaded && s.dynamic_geometry.size() > 0) {
 		rd->buffer_update(geometry_buffer, s.geometry.size() * sizeof(float), s.dynamic_geometry.size() * sizeof(float), s.dynamic_geometry.ptr());
 		dynamic_uploaded = s.dynamic_version;
+	}
+	if (send_tree && s.nodes.size() > 0) {
+		rd->buffer_update(geometry_buffer, tree_offset, s.nodes.size() * sizeof(float), s.nodes.ptr());
 	}
 
 	auto sampled = [&](int p_binding, const RID &p_sampler, const RID &p_texture) {
@@ -6476,7 +6390,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 
 	if (s.multi_bounce && s.primitive_count > 0) {
 		const int32_t screen[4] = { velocity.is_valid() ? 1 : 0, 0, 0, 0 };
-		_dispatch(STAGE_CACHE, PASS_CACHE, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, bright_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]) }, Size2i(CACHE_ROW, CACHE_SLOTS / CACHE_ROW), screen, sizeof(screen));
+		_dispatch(STAGE_CACHE, PASS_CACHE, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, bright_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]) }, Size2i(CACHE_ROW, CACHE_SLOTS / CACHE_ROW), screen, sizeof(screen));
 	}
 	// The bright list summed (empty without the cache pass).
 	_dispatch(STAGE_BRIGHT, PASS_BRIGHT, { RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, bright_cells) }, Size2i(1, 1), nullptr, 0);
@@ -6521,7 +6435,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		}
 		volume.screen[0] = velocity.is_valid() ? 1 : 0;
 		volume.screen[1] = 1; // rays a probe takes at a time
-		Vector<RD::Uniform> uniforms = { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, bright_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 30, v.volume_probes), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 29, v.volume_pasts) };
+		Vector<RD::Uniform> uniforms = { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, bright_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 30, v.volume_probes), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 29, v.volume_pasts) };
 		for (int i = 0; i < PhysXGIView::VOLUME_LEVELS; i++) {
 			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 31 + i, v.volume_light[i]));
 			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 34 + i, v.volume_direction[i]));
@@ -6609,7 +6523,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 				}
 				memcpy(&march.base[i][3], &volume.spacing[i], sizeof(float));
 			}
-			fog_uniforms = { sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 32, v.fog_map_raw) };
+			fog_uniforms = { sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 32, v.fog_map_raw) };
 			for (int i = 0; i < PhysXGIView::VOLUME_LEVELS; i++) {
 				fog_uniforms.push_back(sampled(40 + i, nearest_sampler, v.volume_filtered[i]));
 				fog_uniforms.push_back(sampled(46 + i, nearest_sampler, v.volume_reach[i]));
@@ -6695,7 +6609,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			pt[6] = pt[7] = 0;
 		}
 		_dispatch(STAGE_CACHE, PASS_PT_HOLD, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.accum_depth[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.pt_age[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, v.pt_nee[v.current]), sampled(7, nearest_sampler, v.accum[prev]), sampled(8, nearest_sampler, v.accum_depth[prev]), sampled(10, nearest_sampler, v.pt_age[prev]), sampled(11, nearest_sampler, v.pt_nee[prev]), sampled(12, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(13, nearest_sampler, v.pt_older[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 14, v.pt_older[v.current]) }, v.trace_size, pt, sizeof(pt));
-		_dispatch(STAGE_TRACE, PASS_PT_TRACE, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 18, v.pt_age[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 19, v.pt_nee[v.current]), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, bright_cells) }, Size2i((v.trace_size.x + pt[4] - 1) / pt[4], (v.trace_size.y + pt[5] - 1) / pt[5]) * PT_SPLIT, pt, sizeof(pt));
+		_dispatch(STAGE_TRACE, PASS_PT_TRACE, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 18, v.pt_age[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 19, v.pt_nee[v.current]), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, bright_cells) }, Size2i((v.trace_size.x + pt[4] - 1) / pt[4], (v.trace_size.y + pt[5] - 1) / pt[5]) * PT_SPLIT, pt, sizeof(pt));
 		// A pixel whose rays found a small bright spot can't stand out of its neighbors. y: the filter's reach per meter
 		// of hit distance.
 		const int32_t cap[4] = { (int32_t)Math::round(250.0f * s.filter_width), pt[1], share, 0 };
@@ -6723,7 +6637,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		v.have_reflect_history = false;
 	} else {
 		const int32_t reflect_params[4] = { v.reflect_size.x, v.reflect_size.y, 0, 0 };
-		_dispatch(STAGE_TRACE, PASS_REFLECT, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.reflect_trace), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 15, v.reflect_reach), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(12, linear_sampler, probe_atlas), sampled(13, nearest_sampler, depth), sampled(14, nearest_sampler, normal) }, v.reflect_size, reflect_params, sizeof(reflect_params));
+		_dispatch(STAGE_TRACE, PASS_REFLECT, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.reflect_trace), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 15, v.reflect_reach), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(12, linear_sampler, probe_atlas), sampled(13, nearest_sampler, depth), sampled(14, nearest_sampler, normal) }, v.reflect_size, reflect_params, sizeof(reflect_params));
 		fog_reflections(v.reflect_trace, depth, normal, Rect2i(Point2i(), v.reflect_size), v.reflect_reach, v.reflect_fog, v.reflect_fog_depth);
 		const int32_t temporal_params[12] = { v.reflect_size.x, v.reflect_size.y, v.have_history && v.have_reflect_history ? 1 : 0, velocity.is_valid() ? 1 : 0, 0, 0, 0, 0, 0, 0, v.reflect_size.x, v.reflect_size.y };
 		v.have_reflect_history = true;
@@ -6837,7 +6751,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			v.shadow_layer_lights.clear();
 		}
 		const int32_t shown[4] = { out_size.x, out_size.y, s.reference ? 1 : 0, 0 };
-		_dispatch(STAGE_CACHE, PASS_SHADOW, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, v.shadow_raw), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, mask), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, ambient), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map) }, size, shown, sizeof(shown));
+		_dispatch(STAGE_CACHE, PASS_SHADOW, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, v.shadow_raw), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, mask), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, ambient), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map) }, size, shown, sizeof(shown));
 		if (soft_count > 0) {
 			// A layer's history is its light's if it was last frame's layer for it, and summed the same way.
 			if (v.shadow_reference != s.reference) {
@@ -6889,7 +6803,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		const Point2i o0 = (rect.position * out_size / size - Point2i(1, 1)).max(Point2i());
 		const Point2i o1 = (rect.get_end() * out_size / size + Point2i(2, 2)).min(out_size);
 		const int32_t front_params[4] = { v.reflect_size.x, v.reflect_size.y, region.position.x, region.position.y };
-		_dispatch(STAGE_TRACE, PASS_REFLECT, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.front_reflect_trace), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 15, v.front_reflect_reach), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(12, linear_sampler, probe_atlas), sampled(13, nearest_sampler, front_depth), sampled(14, nearest_sampler, front_normal) }, region.size, front_params, sizeof(front_params));
+		_dispatch(STAGE_TRACE, PASS_REFLECT, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.front_reflect_trace), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 15, v.front_reflect_reach), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(12, linear_sampler, probe_atlas), sampled(13, nearest_sampler, front_depth), sampled(14, nearest_sampler, front_normal) }, region.size, front_params, sizeof(front_params));
 		fog_reflections(v.front_reflect_trace, front_depth, front_normal, region, v.front_reflect_reach, v.front_reflect_fog, v.front_reflect_fog_depth);
 		// Reprojected by the camera alone: the motion vectors are the opaque surfaces' behind.
 		const Rect2i was = v.front_region;
@@ -6908,7 +6822,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	}
 	if (s.reference) {
 		const int32_t ref[4] = { (int32_t)v.reference_samples, reference_add, out_size.x, out_size.y };
-		_dispatch(STAGE_REFERENCE, PASS_REFERENCE, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, ambient), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, v.reference_sum), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map) }, out_size, ref, sizeof(ref));
+		_dispatch(STAGE_REFERENCE, PASS_REFERENCE, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, ambient), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, v.reference_sum), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map) }, out_size, ref, sizeof(ref));
 		v.reference_samples += reference_add;
 		if (reference_add > 0) {
 			unsettle(2); // the editor keeps drawing until the sum is done

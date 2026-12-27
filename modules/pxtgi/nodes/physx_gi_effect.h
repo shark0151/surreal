@@ -102,6 +102,7 @@ public:
 	uint32_t history_serial = 0; // PXTGI3D::reset_history's count when this view last dropped its history
 	Transform3D prev_cam_transform;
 	Projection prev_projection;
+	float prev_exposure = 1.0f;
 	uint32_t still_frames = 0; // since the camera last moved
 	// The GI volume (PASS_VOLUME, RenderSceneBuffersRD::gi_volume): its probes' running means, and per level the
 	// textures Godot reads.
@@ -157,17 +158,16 @@ public:
 	// is (a box in its local frame, min with w 1 when set, then max; unset: all of it).
 	static constexpr int PRIMITIVE_FLOATS = 32;
 
-	// A bounding volume tree over the primitives, two vec4 per node: min (w: the right child for an inner node, the
-	// first primitive for a leaf), max (w: 0 for an inner node, the leaf's primitive count); ints stored as float bits.
-	// An inner node's left child follows it.
+	// A bounding volume tree over the primitives, or a mesh's over its triangles, as built, two vec4 per node: min (w: the
+	// right child for an inner node, the first primitive for a leaf), max (w: 0 for an inner node, the leaf's primitive
+	// count); ints stored as float bits. An inner node's left child follows it. The shaders get it packed (pack_tree).
 	static constexpr int NODE_FLOATS = 8;
 
 	struct Snapshot {
 		Vector<float> primitives;
 		int primitive_count = 0;
 		uint64_t primitives_version = 0; // primitives and nodes: uploaded only when this changes
-		Vector<float> nodes;
-		int node_count = 0;
+		Vector<float> nodes; // packed
 		// Hull planes and mesh trees and triangles (vec4s), shared by the primitives that point into it; uploaded when
 		// the version changes.
 		Vector<float> geometry;
@@ -178,7 +178,7 @@ public:
 		uint64_t dynamic_version = 0;
 		Vector3 sun_direction; // toward the sun, world space
 		Color sun_color; // linear, times energy; black for none
-		float sun_wrap = 0.0f; // how far past its terminator Godot lights a sun with a size (1 - cos of its angular size)
+		float sun_size = 0.0f; // the sine of its angular radius
 		float sun_fog = 0.0f; // its volumetric fog energy (as omni_fog, spot_fog)
 		// Omni lights: position and 1 / range; linear colour times energy, and the attenuation exponent.
 		static constexpr int MAX_OMNIS = 8;
@@ -342,13 +342,12 @@ private:
 	RID primitive_buffer;
 	int primitive_capacity = 0;
 	uint64_t primitives_uploaded = UINT64_MAX;
-	RID node_buffer;
-	int node_capacity = 0;
 	RID geometry_buffer;
 	uint64_t geometry_uploaded = UINT64_MAX;
 	uint64_t dynamic_uploaded = UINT64_MAX;
 	int geometry_static_floats = 0; // where the dynamic part starts in the buffer
 	int geometry_dynamic_floats = 0;
+	int tree_capacity = 0; // floats, for the shapes' tree after them
 	bool failed = false;
 
 	// The radiance cache: surface patches the off-screen rays hit, hashed by position (cells growing with distance from

@@ -883,11 +883,12 @@ void collect(Node *p_node, HashSet<ObjectID> &r_tracked) {
 	}
 }
 
-// How much of a light Godot draws for a camera at p_eye: none when hidden, off or out of the tree (one deleted in the
+// How much of a light Godot draws for a camera at p_eye: none when negative (Godot takes its light away from the frame,
+// but light taken away doesn't bounce), hidden, off or out of the tree (one deleted in the
 // editor lives on for undo, and still counts as visible), and with distance fade on, fading out past its begin
 // distance as Godot's renderer does.
 float light_presence(const Light3D *p_light, const Vector3 &p_eye) {
-	if (p_light == nullptr || !p_light->is_inside_tree() || !p_light->is_visible_in_tree() || p_light->get_param(Light3D::PARAM_ENERGY) <= 0.0f) {
+	if (p_light == nullptr || !p_light->is_inside_tree() || !p_light->is_visible_in_tree() || p_light->get_param(Light3D::PARAM_ENERGY) <= 0.0f || p_light->is_negative()) {
 		return 0.0f;
 	}
 	if (!p_light->is_distance_fade_enabled()) {
@@ -1086,6 +1087,63 @@ int build_bvh(LocalVector<BuildItem> &p_items, uint32_t p_from, uint32_t p_to, c
 	return node;
 }
 
+// A tree as the shaders walk it (their Geometry says how), from its nodes as built: no more floats than those take. Its
+// boxes, rounded outward to 16 bits, only let a few more rays through: what's hit doesn't change.
+Vector<float> pack_tree(const float *p_nodes, int p_count) {
+	Vector<float> packed;
+	if (p_count == 0) {
+		return packed;
+	}
+	auto word = [&](int p_node, int p_at) {
+		uint32_t w;
+		memcpy(&w, &p_nodes[p_node * PhysXGIEffect::NODE_FLOATS + p_at], sizeof(w));
+		return w;
+	};
+	// An inner node's children's place, the inner nodes in order; a leaf's shapes.
+	LocalVector<uint32_t> links;
+	links.resize(p_count);
+	uint32_t next = 2;
+	for (int i = 0; i < p_count; i++) {
+		const uint32_t count = word(i, 7);
+		links[i] = count ? 0x80000000u | ((MIN(count, 4u) - 1) << 29) | word(i, 3) : next;
+		next += count ? 0 : 2;
+	}
+	packed.resize(next * 4);
+	float *out = packed.ptrw();
+	double from[3];
+	double step[3];
+	for (int a = 0; a < 3; a++) {
+		const double lo = p_nodes[a];
+		const double hi = p_nodes[4 + a];
+		const double pad = MAX(MAX((hi - lo) * 1e-4, MAX(Math::abs(lo), Math::abs(hi)) * 1e-6), 1e-6);
+		out[a] = lo - pad;
+		out[4 + a] = (hi - lo + 2.0 * pad) / 65535.0;
+		from[a] = out[a];
+		step[a] = out[4 + a];
+	}
+	memcpy(&out[3], &links[0], sizeof(uint32_t));
+	out[7] = 0.0f;
+	for (int i = 0; i < p_count; i++) {
+		if (word(i, 7)) {
+			continue;
+		}
+		const int children[2] = { i + 1, int(word(i, 3)) };
+		for (int c = 0; c < 2; c++) {
+			const float *box = &p_nodes[children[c] * PhysXGIEffect::NODE_FLOATS];
+			uint32_t node[4];
+			for (int a = 0; a < 3; a++) {
+				// A twentieth of a step to spare: more than the shaders' floats are off by.
+				const double lo = Math::floor((box[a] - from[a]) / step[a] - 0.05);
+				const double hi = Math::ceil((box[4 + a] - from[a]) / step[a] + 0.05);
+				node[a] = uint32_t(CLAMP(lo, 0.0, 65535.0)) | (uint32_t(CLAMP(hi, 0.0, 65535.0)) << 16);
+			}
+			node[3] = links[children[c]];
+			memcpy(&out[(links[i] + c) * 4], node, sizeof(node));
+		}
+	}
+	return packed;
+}
+
 // A mesh's triangles are split like the scene's shapes (binned SAH).
 using TriangleItem = BuildItem;
 
@@ -1118,7 +1176,8 @@ int build_triangle_tree(LocalVector<TriangleItem> &p_items, uint32_t p_from, uin
 	uint32_t mid = p_from;
 	if (count > 4 && p_depth < 23) {
 		mid = sah_split(p_items, p_from, p_to, centers);
-		if (mid == p_from || mid == p_to) {
+		// As build_bvh's: a side never gets more than the levels left can part into leaves of four.
+		if (mid == p_from || mid == p_to || MAX(mid - p_from, p_to - mid) > (4u << (22 - p_depth))) {
 			const int axis = centers.get_longest_axis_index();
 			mid = p_from + count / 2;
 			std::nth_element(p_items.ptr() + p_from, p_items.ptr() + mid, p_items.ptr() + p_to, [axis](const TriangleItem &a, const TriangleItem &b) {
@@ -1244,7 +1303,9 @@ const PXTGI3D::GeometryBlock *PXTGI3D::_geometry_for(const CollisionShape3D *p_n
 			b.expand_to(corners[i * 3 + 2]);
 			items[i] = { b, b.get_center(), int(i), b.position, b.position + b.size };
 		}
-		build_triangle_tree(items, 0, items.size(), corners, block.nodes, block.triangles);
+		Vector<float> nodes;
+		build_triangle_tree(items, 0, items.size(), corners, nodes, block.triangles);
+		block.nodes = pack_tree(nodes.ptr(), nodes.size() / PhysXGIEffect::NODE_FLOATS);
 		block.type = 5;
 		block.bounds = AABB(corners[0], Vector3());
 		for (const Vector3 &v : corners) {
@@ -1571,7 +1632,9 @@ uint64_t PXTGI3D::_static_build(MeshInstance3D *p_mesh) {
 			box.expand_to(corners[i * 3 + 2]);
 			items[i] = { box, box.get_center(), int(i), box.position, box.position + box.size };
 		}
-		build_triangle_tree(items, 0, items.size(), corners, block.nodes, block.triangles);
+		Vector<float> nodes;
+		build_triangle_tree(items, 0, items.size(), corners, nodes, block.triangles);
+		block.nodes = pack_tree(nodes.ptr(), nodes.size() / PhysXGIEffect::NODE_FLOATS);
 		float *tris = block.triangles.ptrw();
 		// A glowing triangle's first w is negative (-0.25 without a color).
 		for (uint32_t k = 0; k < items.size(); k++) {
@@ -1657,8 +1720,10 @@ PXTGI3D::SkinResult PXTGI3D::_skin_traced(TracedMesh &r_traced, float *r_nodes, 
 	}
 	// Refit: a leaf's box from its triangles, an inner node's from its children (they come after it).
 	const int node_count = level.nodes.size() / 8;
+	Vector<float> refit = level.nodes;
+	float *nodes = refit.ptrw();
 	for (int node = node_count - 1; node >= 0; node--) {
-		float *o = r_nodes + node * 8;
+		float *o = nodes + node * 8;
 		int a;
 		int count;
 		memcpy(&a, &o[3], sizeof(int));
@@ -1674,8 +1739,8 @@ PXTGI3D::SkinResult PXTGI3D::_skin_traced(TracedMesh &r_traced, float *r_nodes, 
 				}
 			}
 		} else {
-			const float *l = r_nodes + (node + 1) * 8;
-			const float *r = r_nodes + a * 8;
+			const float *l = nodes + (node + 1) * 8;
+			const float *r = nodes + a * 8;
 			lo = Vector3(MIN(l[0], r[0]), MIN(l[1], r[1]), MIN(l[2], r[2]));
 			hi = Vector3(MAX(l[4], r[4]), MAX(l[5], r[5]), MAX(l[6], r[6]));
 		}
@@ -1686,7 +1751,9 @@ PXTGI3D::SkinResult PXTGI3D::_skin_traced(TracedMesh &r_traced, float *r_nodes, 
 		o[5] = hi.y;
 		o[6] = hi.z;
 	}
-	r_traced.bounds = AABB(Vector3(r_nodes[0], r_nodes[1], r_nodes[2]), Vector3(r_nodes[4] - r_nodes[0], r_nodes[5] - r_nodes[1], r_nodes[6] - r_nodes[2]));
+	const Vector<float> packed = pack_tree(nodes, node_count);
+	memcpy(r_nodes, packed.ptr(), packed.size() * sizeof(float));
+	r_traced.bounds = AABB(Vector3(nodes[0], nodes[1], nodes[2]), Vector3(nodes[4] - nodes[0], nodes[5] - nodes[1], nodes[6] - nodes[2]));
 	return SKIN_MOVED;
 }
 
@@ -2281,9 +2348,11 @@ void PXTGI3D::_lay_out_traced() {
 		traced.at = dynamic_geometry.size();
 		traced.pose = 0; // at rest here until skinned
 		const int base = (geometry.size() + traced.at) / 4;
+		const Vector<float> nodes = pack_tree(level.nodes.ptr(), level.nodes.size() / PhysXGIEffect::NODE_FLOATS);
 		entry.geometry_a = base;
-		entry.geometry_b = base + level.nodes.size() / 4;
-		dynamic_geometry.append_array(level.nodes);
+		entry.geometry_b = base + nodes.size() / 4;
+		traced.packed_floats = nodes.size();
+		dynamic_geometry.append_array(nodes);
 		dynamic_geometry.append_array(level.triangles);
 	}
 	dynamic_version = ++versions;
@@ -2516,7 +2585,7 @@ void PXTGI3D::_update_primitives(PhysXGIEffect::Snapshot &r_snapshot, const Vect
 	if (tracked_root.is_null() || (tracked_changed && ++frames_since_rescan >= 10)) {
 		const uint32_t before = shape_signature;
 		_rescan();
-		rebuild = shape_signature != before;
+		rebuild = shape_signature != before || mesh_shapes != tree_mesh_walk;
 	}
 	if (rebuild) {
 		movers.clear(); // the shapes are numbered anew
@@ -2583,7 +2652,7 @@ void PXTGI3D::_update_primitives(PhysXGIEffect::Snapshot &r_snapshot, const Vect
 		}
 		TracedMesh &traced = traced_meshes[entry.traced];
 		float *nodes = dynamic_geometry.ptrw() + traced.at;
-		if (_skin_traced(traced, nodes, nodes + traced_builds[traced.build].levels[traced.level].nodes.size()) == SKIN_MOVED) {
+		if (_skin_traced(traced, nodes, nodes + traced.packed_floats) == SKIN_MOVED) {
 			entry.local_bounds = traced.bounds;
 			skinned = true;
 		}
@@ -2769,17 +2838,13 @@ void PXTGI3D::_update_primitives(PhysXGIEffect::Snapshot &r_snapshot, const Vect
 		if (ordered_floats.size()) {
 			memcpy(published_primitives.ptrw(), ordered_floats.ptr(), ordered_floats.size() * sizeof(float));
 		}
-		published_nodes.resize(tree_nodes.size());
-		if (tree_nodes.size()) {
-			memcpy(published_nodes.ptrw(), tree_nodes.ptr(), tree_nodes.size() * sizeof(float));
-		}
+		published_nodes = pack_tree(tree_nodes.ptr(), tree_nodes.size() / PhysXGIEffect::NODE_FLOATS);
 		published_count = leaf_order.size();
 		primitives_version = ++versions;
 	}
 	r_snapshot.primitives = published_primitives;
 	r_snapshot.primitive_count = published_count;
 	r_snapshot.nodes = published_nodes;
-	r_snapshot.node_count = published_nodes.size() / PhysXGIEffect::NODE_FLOATS;
 	r_snapshot.primitives_version = primitives_version;
 	r_snapshot.mesh_walk = tree_mesh_walk;
 	moved_poses.clear();
@@ -2965,7 +3030,7 @@ void PXTGI3D::_publish() {
 
 	// The sun: the brightest directional light Godot draws on surfaces (a hidden one, or a sky-only moon, isn't).
 	s.sun_color = Color(0, 0, 0);
-	s.sun_wrap = 0.0f;
+	s.sun_size = 0.0f;
 	s.sun_fog = 0.0f;
 	for (const ObjectID &id : suns) {
 		DirectionalLight3D *light = ObjectDB::get_instance<DirectionalLight3D>(id);
@@ -2979,7 +3044,7 @@ void PXTGI3D::_publish() {
 			// Godot shades a sun with its size only when its shadows are blurred (soft).
 			const float size = light->get_param(Light3D::PARAM_SIZE);
 			const bool soft = size > 0.0f && light->has_shadow() && light->get_param(Light3D::PARAM_SHADOW_BLUR) > 0.0f;
-			s.sun_wrap = soft ? 1.0f - Math::cos(Math::deg_to_rad(size)) : 0.0f;
+			s.sun_size = soft ? Math::sin(Math::deg_to_rad(MIN(size, 180.0f)) * 0.5f) : 0.0f;
 			s.sun_fog = light->get_param(Light3D::PARAM_VOLUMETRIC_FOG_ENERGY);
 		}
 	}

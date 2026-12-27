@@ -138,7 +138,7 @@ class PXTGI3D : public Node3D {
 		LocalVector<float> weights;
 		int influences = 4;
 		LocalVector<int> corners; // three per triangle, in the tree's leaf order: indices into rest
-		Vector<float> nodes; // the tree at rest (8 floats a node)
+		Vector<float> nodes; // the tree at rest, as built (8 floats a node)
 		Vector<float> triangles; // 12 floats a triangle: three corners, each w its color channel plus 1 (0: none)
 	};
 	// A mesh resource with its materials, read once and shared by its instances: [0] every triangle, then each of its
@@ -155,6 +155,7 @@ class PXTGI3D : public Node3D {
 		float share = 1.0f; // its triangles' share of its root's (at full detail)
 		AABB bounds; // world space, this frame's
 		int at = 0; // where its tree starts in dynamic_geometry (floats)
+		int packed_floats = 0; // the tree's, there; its triangles follow
 		uint32_t pose = 0; // its bones' poses when last skinned (0: not skinned where it's laid out)
 	};
 	LocalVector<TracedMesh> traced_meshes;
@@ -176,7 +177,7 @@ class PXTGI3D : public Node3D {
 	struct GeometryBlock {
 		int type = 0;
 		Vector<float> planes; // hull: normal, offset
-		Vector<float> nodes; // mesh: its tree (8 floats a node; indices relative to the mesh)
+		Vector<float> nodes; // mesh: its tree, packed (indices relative to the mesh)
 		Vector<float> triangles; // mesh: 12 floats a triangle (three corners, padded)
 		AABB bounds;
 		bool cut = false; // mesh: its body's glass is left out
