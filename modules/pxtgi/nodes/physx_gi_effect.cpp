@@ -39,6 +39,7 @@
 #include "scene/resources/3d/world_3d.h"
 #include "servers/rendering/renderer_rd/environment/sky.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
+#include "servers/rendering/renderer_rd/shaders/sun_planets_inc.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
@@ -156,8 +157,37 @@ layout(set = 0, binding = 9, std140) uniform Frame {
 	vec4 tree_lo; // the shape tree's first two vec4s (see Geometry)
 	vec4 tree_step;
 	vec4 exposed; // x: the camera's exposure over last frame's, which light kept from that frame is scaled by
+	// The planets that dim or hide the sun: how many; y: 1 when the fog is a planet's, whose light the sky's rays take too.
+	ivec4 sun_planets;
+	SunPlanet planets[MAX_SUN_PLANETS];
+	// The fog: its density at altitude 0, the height over which it thins out to 37%, the camera's altitude.
+	vec4 fog_layer;
+	vec4 fog_up; // away from the planet's center, w: the fog's anisotropy
+	// A planet's fog: the sun's light over it (w: its optical depth toward the sun, all of it); the share of light it
+	// scatters (w: the share it scatters nearly straight on); its glow; and by the share of the layer above, 0 to 1, the
+	// light bouncing in it: all directions' mean, and how much more of it comes from above than from the side.
+	vec4 fog_sun;
+	vec4 fog_color;
+	vec4 fog_glow;
+	vec4 fog_field[16];
+	vec4 fog_flow[16];
 }
 f;
+
+float fog_altitude(vec3 x) {
+	return f.fog_layer.z + dot(x - f.view_to_world[3].xyz, f.fog_up.xyz);
+}
+
+// The fog's optical depth along a ray of length p_length that starts at an altitude and rises by p_rise a meter.
+float fog_between(float p_altitude, float p_rise, float p_length) {
+	float k = abs(p_rise) * p_length / f.fog_layer.y;
+	float lowest = min(p_altitude, p_altitude + p_rise * p_length);
+	return f.fog_layer.x * exp(min(-lowest / f.fog_layer.y, 20.0)) * p_length * (k < 1e-2 ? 1.0 - 0.5 * k : (1.0 - exp(-k)) / k);
+}
+
+float henyey_greenstein(float cos_theta, float g) {
+	return 0.0795774715459 * (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * cos_theta, 1.5);
+}
 
 layout(set = 0, binding = 60) uniform sampler2D prev_fog_screen;
 layout(set = 0, binding = 61) uniform sampler2D prev_fog_depth;
@@ -1253,6 +1283,61 @@ vec3 background_light(vec3 d) {
 
 )"
 					R"(
+// What planets leave of the sun's light on its way to x.
+vec3 sun_left(vec3 x) {
+	vec3 left = vec3(1.0);
+	for (int i = 0; i < f.sun_planets.x; i++) {
+		left *= sun_past_planet(f.planets[i], x - f.view_to_world[3].xyz, f.sun_direction.xyz, f.light_size[4].x);
+	}
+	return left;
+}
+
+// The light bouncing in a planet's fog, all directions' mean. p_above: the share of the layer above.
+vec3 fog_field(float p_above, float p_rise) {
+	float at = clamp(p_above * 16.0 - 0.5, 0.0, 15.0);
+	int i = min(int(at), 14);
+	return mix(f.fog_field[i].rgb + p_rise * f.fog_flow[i].rgb, f.fog_field[i + 1].rgb + p_rise * f.fog_flow[i + 1].rgb, at - float(i));
+}
+
+// The sun's light that a planet's fog turned only a little, over that share of the layer.
+vec3 fog_halo(float p_above) {
+	float depth = p_above * f.fog_sun.w;
+	return f.fog_sun.rgb * (exp(-depth * (1.0 - f.fog_color.w)) - exp(-depth));
+}
+
+// The light a planet's fog sends to x from along d, where a ray leaves the scene; p_through: what it lets through.
+// Light it scatters nearly straight on counts as let through (delta scaling).
+vec3 fog_over(vec3 x, vec3 d, out float p_through) {
+	p_through = 1.0;
+	if (f.sun_planets.y == 0) {
+		return vec3(0.0);
+	}
+	float altitude = max(fog_altitude(x), 0.0);
+	float rise = dot(d, f.fog_up.xyz);
+	float kept = 1.0 - f.fog_color.w;
+	p_through = exp(-kept * fog_between(altitude, rise, rise < 0.0 ? min(altitude / -rise, 1e5) : 1e5));
+	float g = f.fog_up.w;
+	float cos_theta = dot(d, f.sun_direction.xyz);
+	float direct = henyey_greenstein(cos_theta, g / (1.0 + g));
+	float here = exp(-altitude / f.fog_layer.y);
+	vec3 light = vec3(0.0);
+	for (int i = 0; i < 4; i++) {
+		// In steps that each add an equal share.
+		float depth = -log(1.0 - (float(i) + 0.5) * 0.25 * (1.0 - p_through)) / kept;
+		float above = clamp(here - depth * rise / (f.fog_layer.x * f.fog_layer.y), 0.0, 1.0);
+		light += fog_field(above, rise) + f.fog_sun.rgb * exp(-above * f.fog_sun.w * kept) * direct;
+	}
+	light = max(light * 0.25 * (f.fog_color.rgb - f.fog_color.w) + f.fog_glow.rgb, vec3(0.0)) * (1.0 - p_through) / kept;
+	return rise > 0.0 ? light + fog_halo(here) * henyey_greenstein(cos_theta, g) : light;
+}
+
+// background_light as x sees it, through a planet's fog.
+vec3 background_from(vec3 x, vec3 d) {
+	float through;
+	vec3 fog = fog_over(x, d, through);
+	return background_light(d) * through + fog;
+}
+
 // Whether a ray that hit nothing within reach has left the scene (the box around every shape): only then does it see
 // the background. One that ran out of reach inside a large closed space (a long tunnel) doesn't.
 bool escapes(vec3 o, vec3 d, float reach) {
@@ -1305,7 +1390,7 @@ vec3 direct_light(vec3 x, vec3 n) {
 				l = f.sun_direction.xyz;
 				float lit = sized_nl(dot(n, l), f.light_size[4].x, 1.0);
 				if (lit > 0.0 && f.sun_direction.w > 0.5) {
-					given = f.sun_color.rgb * lit;
+					given = f.sun_color.rgb * lit * sun_left(x);
 					reach = scene_exit(o, l);
 				}
 				continue;
@@ -2441,7 +2526,7 @@ void main() {
 		// the scene's box far out.
 		float exit = scene_exit(origin, dir);
 		if (exit <= f.ambient.w || !blocked(origin + dir * f.ambient.w, dir, exit - f.ambient.w)) {
-			sources_now = background_light(dir);
+			sources_now = background_from(origin, dir);
 		}
 	}
 	if (emissives > 0) {
@@ -2948,7 +3033,7 @@ vec3 lights_on(vec3 x, vec3 n) {
 	vec3 light = f.ambient.rgb;
 	float lit = sized_nl(dot(n, f.sun_direction.xyz), f.light_size[4].x, 1.0);
 	if (lit > 0.0 && f.sun_direction.w > 0.5 && lit_from(x + f.sun_direction.xyz * scene_exit(x, f.sun_direction.xyz), x)) {
-		light += f.sun_color.rgb * lit;
+		light += f.sun_color.rgb * lit * sun_left(x);
 	}
 	for (int i = 0; i < f.counts.z; i++) {
 		vec3 to = f.omni_position[i].xyz - x;
@@ -3010,8 +3095,12 @@ vec4 path(vec3 x, vec3 n) {
 		vec3 hn;
 		int hit = trace_from(x, dir, t, hn, bounce == 0 ? own : -1);
 		if (hit < 0) {
-			if (bounce > 0 && escapes(x, dir, 1e4)) {
-				light += weight * background_light(dir);
+			if (bounce == 0) {
+				float through;
+				light += fog_over(x, dir, through);
+				first_hit = 1.0 - through;
+			} else if (escapes(x, dir, 1e4)) {
+				light += weight * background_from(x, dir);
 			}
 			break;
 		}
@@ -3834,7 +3923,12 @@ void main() {
 				vec3 hn;
 				int hit = trace_from(x, dir, t, hn, own);
 				if (hit < 0) {
-					light.a += bright_slot < 0 ? 1.0 : 0.0; // Godot's ambient light takes the misses' share
+					if (bright_slot < 0) {
+						// Godot's ambient light takes the misses' share: what a planet's fog lets through of it.
+						float through;
+						light.rgb += fog_over(x, dir, through) * (float(RAYS) / float(cosine_rays));
+						light.a += through;
+					}
 					continue;
 				}
 				vec3 h = x + dir * t;
@@ -3916,7 +4010,7 @@ void main() {
 			d = normalize(sb[0] * (sqrt(u) * cos(phi)) + sb[1] * (sqrt(u) * sin(phi)) + short_n * sqrt(max(0.0, 1.0 - u)));
 			o = short_pos + short_n * 0.02;
 			reach = scene_exit(o, d);
-			carried = background_light(d);
+			carried = background_from(short_pos, d);
 			// From the sky's side, as the emissives'.
 			o += d * reach;
 			d = -d;
@@ -4358,7 +4452,7 @@ void main() {
 		} else if (hit < 0) {
 			float exit = scene_exit(x, d);
 			if (exit <= f.ambient.w || !blocked(x + d * f.ambient.w, d, exit - f.ambient.w)) {
-				light = background_light(d);
+				light = background_from(x, d);
 			}
 		}
 		if (k == 0 && test_inside) {
@@ -4551,9 +4645,9 @@ layout(set = 0, binding = 47) uniform sampler3D volume_reach1;
 layout(set = 0, binding = 48) uniform sampler3D volume_reach2;
 layout(push_constant, std430) uniform Params {
 	ivec4 size; // xy: the texels (the screen's, or the map's columns), z: the map's slices (0: the screen, -1: the sun map, -2: the reflections), w: a texel's pixels across (the reflections: the first texel, 16 bits each way)
-	vec4 fog; // x: density, y: anisotropy, z: length, w: detail spread
-	vec4 scattering; // rgb: the share of the light arriving it scatters (times density), w: how much of the GI volume's it takes
-	vec4 emission; // rgb: its glow (times density), w: how much ambient light it takes
+	vec4 fog; // y: anisotropy, z: length, w: detail spread
+	vec4 scattering; // rgb: the share of the light arriving it scatters, w: how much of the GI volume's it takes
+	vec4 emission; // rgb: its glow, w: how much ambient light it takes
 	vec4 ambient; // rgb: the ambient light's colour, w: the sky's share of it
 	ivec4 base[3]; // each GI volume level's first lattice point; w: its spacing (float bits)
 }
@@ -4625,11 +4719,11 @@ vec3 volume_at(vec3 x) {
 		sum += light.rgb * w * left;
 		left *= 1.0 - w;
 	}
+	if (left > 0.0 && f.sun_planets.y != 0) {
+		float above = exp(-max(fog_altitude(x), 0.0) / f.fog_layer.y);
+		sum += left * (fog_field(above, 0.0) + fog_halo(above) * 0.0795774715459);
+	}
 	return sum;
-}
-
-float henyey_greenstein(float cos_theta, float g) {
-	return 0.0795774715459 * (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * cos_theta, 1.5);
 }
 
 // The sun map: over a square around the camera, seen from the sun, how far toward the sun (along f.sun_direction) the
@@ -4701,13 +4795,14 @@ float sun_reaches(vec3 x) {
 	return mix(mix(lit.w, lit.z, w.x), mix(lit.x, lit.y, w.x), w.y);
 }
 
-// What the fog at world point x sends along d toward the camera, per unit length: the light it scatters (density
-// included; p_gi: the GI volume's there) and its glow. Godot's lights are pi times as bright as the trace's
+// What the fog at world point x sends along d toward the camera, per unit of optical depth: the light it scatters
+// (p_gi: the GI volume's there) and its glow. Godot's lights are pi times as bright as the trace's
 // (light_strength).
 vec3 fog_source(vec3 x, vec3 d, vec2 xi, vec3 p_gi) {
 	vec3 light = vec3(0.0);
 	float g = pc.fog.y;
-	if (f.sun_direction.w > 0.5 && f.fog_energy[4].x > 0.0) {
+	vec3 sun = f.sun_direction.w > 0.5 ? f.sun_color.rgb * f.fog_energy[4].x * sun_left(x) : vec3(0.0);
+	if (sun != vec3(0.0)) {
 		float lit = sun_reaches(x);
 		if (lit < 0.0) {
 			// Past the map: traced, over the sun's disk.
@@ -4715,7 +4810,7 @@ vec3 fog_source(vec3 x, vec3 d, vec2 xi, vec3 p_gi) {
 			vec3 l = toward_light(f.sun_direction.xyz, 1.0, f.light_size[4].x, xi, reach);
 			lit = blocked(x, l, scene_exit(x, l)) ? 0.0 : 1.0;
 		}
-		light += f.sun_color.rgb * f.fog_energy[4].x * lit * henyey_greenstein(dot(d, f.sun_direction.xyz), g);
+		light += sun * lit * henyey_greenstein(dot(d, f.sun_direction.xyz), g);
 	}
 	for (int i = 0; i < f.counts.z; i++) {
 		float energy = f.fog_energy[i >> 2][i & 3];
@@ -4763,11 +4858,11 @@ vec3 fog_source(vec3 x, vec3 d, vec2 xi, vec3 p_gi) {
 	return light * pc.scattering.rgb + pc.emission.rgb;
 }
 
-// The fog over a stretch of length p_length lit by p_source, as Godot's fog integrates it: rgb, the light it sends
-// toward the camera; a, the share of what's behind that gets through.
-vec4 fog_segment(vec3 p_source, float p_length) {
-	float through = exp(-pc.fog.x * p_length);
-	return vec4((p_source - p_source * through) / max(pc.fog.x, 1e-5), through);
+// Fog of an optical depth lit by p_source: rgb, the light it sends toward the camera; a, the share of what's behind
+// that gets through.
+vec4 fog_segment(vec3 p_source, float p_depth) {
+	float through = exp(-p_depth);
+	return vec4(p_source * (1.0 - through), through);
 }
 
 // Fog p_back seen through fog p_front.
@@ -4776,10 +4871,18 @@ vec4 fog_after(vec4 p_front, vec4 p_back) {
 }
 
 // How far along a ray p_far long the fog has let through a p_share of what it lets through over all of it: steps an
-// equal share apart each add as much.
-float equal_share(float p_share, float p_far) {
-	float thick = pc.fog.x * p_far;
-	return thick < 1e-3 ? p_share * p_far : -log(1.0 - p_share * (1.0 - exp(-thick))) / pc.fog.x;
+// equal share apart each add as much. The ray starts at an altitude and rises by p_rise a meter.
+float equal_share(float p_share, float p_far, float p_altitude, float p_rise) {
+	float thick = fog_between(p_altitude, p_rise, p_far);
+	if (thick < 1e-3 || p_share >= 1.0) {
+		return p_share * p_far;
+	}
+	float depth = -log(1.0 - p_share * (1.0 - exp(-thick)));
+	if (abs(p_rise) * p_far < 1e-2 * f.fog_layer.y) {
+		return depth / thick * p_far;
+	}
+	float above = exp(-p_altitude / f.fog_layer.y) - depth * p_rise / (f.fog_layer.x * f.fog_layer.y);
+	return clamp((-f.fog_layer.y * log(above) - p_altitude) / p_rise, 0.0, p_far);
 }
 
 // The map's slice k's far end: its depth.
@@ -4818,14 +4921,15 @@ void fog_column(vec3 eye) {
 		float z_from = k == 0 ? 0.0 : min(slice_depth(k - 1), surface);
 		float z_mid = min(slice_depth(k), surface);
 		float z_to = min(slice_depth(k + 1), surface);
+		float rise = dot(per_z, f.fog_up.xyz);
 		if (z_mid > z_from) {
 			float z = mix(z_from, z_mid, offset);
 			vec3 gi = volume_at(eye + per_z * (z_to > z_mid ? 0.5 * (z + mix(z_mid, z_to, offset)) : z));
 			vec2 xi = fract(vec2(offset, turn) + float(k) * vec2(0.7548776662, 0.5698402910));
-			near = fog_segment(fog_source(eye + per_z * z, per_z / along, xi, gi), (z_mid - z_from) * along);
+			near = fog_segment(fog_source(eye + per_z * z, per_z / along, xi, gi), fog_between(f.fog_layer.z + rise * z_from, rise / along, (z_mid - z_from) * along));
 			if (z_to > z_mid) {
 				xi = fract(vec2(offset, turn) + float(k + 1) * vec2(0.7548776662, 0.5698402910));
-				far = fog_segment(fog_source(eye + per_z * mix(z_mid, z_to, offset), per_z / along, xi, gi), (z_to - z_mid) * along);
+				far = fog_segment(fog_source(eye + per_z * mix(z_mid, z_to, offset), per_z / along, xi, gi), fog_between(f.fog_layer.z + rise * z_mid, rise / along, (z_to - z_mid) * along));
 			}
 		}
 	}
@@ -4902,17 +5006,24 @@ void main() {
 	}
 	float depth = texelFetch(depth_tex, px, 0).r;
 	float surface = depth > 0.0 ? linear_depth(depth, f.clip.x, f.clip.y) : 0.0;
+	bool escaped = depth <= 0.0;
 	vec3 from_at = eye;
 	vec3 dir = view_from_linear(vec2(px), 1.0, f.proj_info);
 	if (pc.size.z == -2) {
 		from_at = (f.view_to_world * vec4(dir * surface, 1.0)).xyz;
 		dir = reflect(normalize(dir), normalize(texelFetch(normal_tex, px, 0).xyz * 2.0 - 1.0));
+		escaped = far >= 60000.0;
 		far = min(far, max(pc.fog.z - surface, 0.0));
 	} else {
 		far = (depth > 0.0 ? min(surface, pc.fog.z) : pc.fog.z) * length(dir);
 		dir = normalize(dir);
 	}
 	dir = mat3(f.view_to_world) * dir;
+	float altitude = fog_altitude(from_at);
+	float rise = dot(dir, f.fog_up.xyz);
+	if (f.sun_planets.y != 0 && rise < 0.0 && escaped) {
+		far = min(far, max(altitude, 0.0) / -rise); // down to the planet's ground
+	}
 	// Four do for a reflection's: most of its sun rays are traced, off the sun map.
 	int steps = clamp(int(ceil(far / 0.5)), 2, pc.size.z == -2 ? min(f.fog_quality.x, 4) : f.fog_quality.x);
 	vec4 acc = vec4(0.0, 0.0, 0.0, 1.0);
@@ -4921,10 +5032,10 @@ void main() {
 	for (int k = 0; k < steps; k++) {
 		vec2 xi = fract(vec2(offset, turn) + float(k) * vec2(0.7548776662, 0.5698402910));
 		if ((k & 1) == 0) {
-			gi = volume_at(from_at + dir * equal_share((float(k) + (k + 1 < steps ? 0.5 : 0.0) + offset) / float(steps), far));
+			gi = volume_at(from_at + dir * equal_share((float(k) + (k + 1 < steps ? 0.5 : 0.0) + offset) / float(steps), far, altitude, rise));
 		}
-		float to = equal_share(float(k + 1) / float(steps), far);
-		acc = fog_after(acc, fog_segment(fog_source(from_at + dir * equal_share((float(k) + offset) / float(steps), far), dir, xi, gi), to - from));
+		float to = equal_share(float(k + 1) / float(steps), far, altitude, rise);
+		acc = fog_after(acc, fog_segment(fog_source(from_at + dir * equal_share((float(k) + offset) / float(steps), far, altitude, rise), dir, xi, gi), fog_between(altitude + rise * from, rise, to - from)));
 		from = to;
 	}
 	if (pc.size.z == -2) {
@@ -4950,12 +5061,27 @@ layout(push_constant, std430) uniform Params {
 }
 pc;
 
+// How much 1 / depth grows per texel: on the side where it changes less, the one more likely on the same surface.
+float slope_along(ivec2 t, ivec2 o, float z) {
+	if (z <= 0.0) {
+		return 0.0;
+	}
+	float before = texelFetch(fog_depth, max(t - o, ivec2(0)), 0).r;
+	float after = texelFetch(fog_depth, min(t + o, pc.size.xy - 1), 0).r;
+	before = before > 0.0 ? 1.0 / z - 1.0 / before : 1e9;
+	after = after > 0.0 ? 1.0 / after - 1.0 / z : 1e9;
+	float least = abs(before) < abs(after) ? before : after;
+	return least < 1e9 ? least : 0.0;
+}
+
 void main() {
 	ivec2 t = ivec2(gl_GlobalInvocationID.xy);
 	if (any(greaterThanEqual(t, pc.size.xy))) {
 		return;
 	}
 	float z = texelFetch(fog_depth, t, 0).r;
+	// How the surface's plane goes on around the texel: 1 / depth is even across the screen.
+	vec2 slope = vec2(slope_along(t, ivec2(1, 0), z), slope_along(t, ivec2(0, 1), z));
 	vec4 sum = vec4(0.0);
 	float weights = 0.0;
 	for (int k = 0; k < 25; k++) {
@@ -4964,7 +5090,7 @@ void main() {
 		float qz = texelFetch(fog_depth, q, 0).r;
 		vec2 w2 = mix(vec2(2.0), vec2(1.0), vec2(equal(abs(o), ivec2(2))));
 		// The sky (0) only with the sky.
-		float near = (z <= 0.0 || qz <= 0.0) ? (z == qz ? 1.0 : 0.0) : max(1.0 - abs(qz - z) / (0.05 * z + 0.02), 0.0);
+		float near = (z <= 0.0 || qz <= 0.0) ? (z == qz ? 1.0 : 0.0) : max(1.0 - abs(qz * (1.0 + z * dot(slope, vec2(q - t))) - z) / (0.05 * z + 0.02), 0.0);
 		float w = w2.x * w2.y * near;
 		sum += texelFetch(fog_in, q, 0) * w;
 		weights += w;
@@ -5252,9 +5378,10 @@ layout(set = 0, binding = 1) uniform sampler2D fog_tex; // rgb: light per share 
 layout(set = 0, binding = 2) uniform sampler2D fog_depth; // the surface's (0: none)
 layout(set = 0, binding = 3) uniform sampler2D reach_tex;
 layout(rgba16f, set = 0, binding = 4) uniform restrict image2D light_img; // PASS_REFLECT's, premultiplied
+layout(set = 0, binding = 5) uniform sampler2D normal_tex;
 layout(push_constant, std430) uniform Params {
 	ivec4 region; // xy: the first reflection texel, zw: past the last
-	vec4 fog; // x: density, y: length, z: how much of it covers the sky
+	vec4 fog; // y: length, z: how much of it covers the sky
 }
 pc;
 
@@ -5267,8 +5394,16 @@ void main() {
 	if (reach <= 0.0) {
 		return;
 	}
-	float z = linear_depth(texelFetch(surface_depth_tex, frame_pixel(px, textureSize(reach_tex, 0)), 0).r, f.clip.x, f.clip.y);
+	ivec2 fp = frame_pixel(px, textureSize(reach_tex, 0));
+	float z = linear_depth(texelFetch(surface_depth_tex, fp, 0).r, f.clip.x, f.clip.y);
 	float far = min(reach, max(pc.fog.y - z, 0.0));
+	// The ray, as PASS_FOG marches it.
+	vec3 at_surface = view_from_linear(vec2(fp), 1.0, f.proj_info);
+	float altitude = f.fog_layer.z + dot(mat3(f.view_to_world) * (at_surface * z), f.fog_up.xyz);
+	float rise = dot(mat3(f.view_to_world) * reflect(normalize(at_surface), normalize(texelFetch(normal_tex, fp, 0).xyz * 2.0 - 1.0)), f.fog_up.xyz);
+	if (f.sun_planets.y != 0 && rise < 0.0 && reach >= 60000.0) {
+		far = min(far, max(altitude, 0.0) / -rise);
+	}
 	// Weights 1 out to 1.5 texels, down to 0 at 2.5: each of the 4 x 4 pattern's offsets counts the same.
 	vec2 at = vec2(px) * 0.5 - 0.25;
 	ivec2 first = ivec2(ceil(at - 2.5));
@@ -5289,14 +5424,14 @@ void main() {
 		}
 		// Near this surface, and seeing about as far.
 		float w = max(1.0 - abs(qz - z) / (0.1 * z + 0.05), 1e-3) * max(1.0 - abs(g.a - far) / (0.25 * far + 0.1), 1e-3);
-		w *= w2.x * w2.y * (1.0 - exp(-pc.fog.x * g.a));
+		w *= w2.x * w2.y * (1.0 - exp(-fog_between(altitude, rise, g.a)));
 		sum += g.rgb * w;
 		weights += w;
 	}
 	if (weights <= 0.0) {
 		return;
 	}
-	float hidden = (1.0 - exp(-pc.fog.x * far)) * (reach >= 60000.0 ? pc.fog.z : 1.0);
+	float hidden = (1.0 - exp(-fog_between(altitude, rise, far))) * (reach >= 60000.0 ? pc.fog.z : 1.0);
 	vec4 c = imageLoad(light_img, px);
 	imageStore(light_img, px, vec4(c.rgb * (1.0 - hidden) + sum / weights * hidden, 1.0 - (1.0 - hidden) * (1.0 - c.a)));
 }
@@ -5308,6 +5443,10 @@ const char *PASS_NAMES[21] = { "atrous", "reflect", "reflect temporal", "cache",
 // The rows of each pass's 8 wide groups (@ROWS@): 4 where threads take different paths (mostly the tracing ones). AMD's
 // drivers run a group of 32 as one wave of 32 rather than half of one of 64, and fewer threads wait for the longest.
 const int GROUP_ROWS[21] = { 4, 4, 4, 4, 4, 4, 4, 4, 8, 8, 8, 4, 8, 8, 4, 8, 4, 8, 4, 8, 8 };
+
+// A planet's fog is drawn up to these altitudes, in meters: from the first on it fades out, and is part of how the planet's
+// ground looks from above.
+constexpr double FOG_FADES[2] = { 2000.0, 5000.0 };
 
 struct FrameData {
 	float view_to_world[16];
@@ -5374,7 +5513,80 @@ struct FrameData {
 	float tree_lo[4];
 	float tree_step[4];
 	float exposed[4];
+	int32_t sun_planets[4];
+	RendererRD::LightStorage::SunPlanetData planets[RendererRD::LightStorage::MAX_SUN_PLANETS];
+	float fog_layer[4];
+	float fog_up[4];
+	float fog_sun[4];
+	float fog_color[4];
+	float fog_glow[4];
+	float fog_field[16][4];
+	float fog_flow[16][4];
 };
+
+// The light bouncing in a flat layer of fog, all directions' mean, in cells from its top to the ground: diffusion
+// (Eddington's approximation, the forward peak of the scattering taken as not scattered: delta scaling).
+// p_depth: the layer's optical depth, p_color: the share of light it scatters, p_peak: nearly straight on, p_forward: its
+// anisotropy, p_sun: the sun's light over it on a surface facing the sun, p_slant: the layer toward the sun over that
+// straight up, p_sky: the sky's light on it, p_ground: the ground's albedo. r_flow: how much more light comes from above
+// than from the side, as it's scattered on.
+template <int CELLS>
+void fog_light(double p_depth, double p_color, double p_peak, double p_forward, double p_sun, double p_slant, double p_sky, double p_ground, float (&r_field)[CELLS][4], float (&r_flow)[CELLS][4], int p_channel) {
+	const double color = MAX(p_color - p_peak, 0.0) / (1.0 - p_peak);
+	const double forward = p_forward / (1.0 + p_forward);
+	const double turning = 1.0 - color * forward;
+	const double cell = MAX(p_depth * (1.0 - p_peak), 1e-6) / CELLS;
+	// Light flows down between two cells by their difference times this, and by the sun's light there times onward.
+	const double spread = 1.0 / (3.0 * turning * cell);
+	const double onward = (1.0 - turning) / turning / p_slant;
+	// Half a cell from the sky, and half a cell from the ground, which takes this share.
+	const double top = 1.0 / (1.0 + 4.0 * spread);
+	const double takes = (1.0 - p_ground) / (1.0 + p_ground);
+	const double bottom = 1.0 / (1.0 + takes / (4.0 * spread));
+	double upper[CELLS];
+	double given[CELLS];
+	for (int i = 0; i < CELLS; i++) {
+		const double from = p_sun * Math::exp(-p_slant * cell * i);
+		const double to = p_sun * Math::exp(-p_slant * cell * (i + 1));
+		double diagonal = cell * (1.0 - color);
+		double source = color * (from - to) / p_slant;
+		if (i == 0) {
+			diagonal += 2.0 * spread * top;
+			source += top * (8.0 * spread * p_sky + onward * from);
+		} else {
+			diagonal += spread * (1.0 - upper[i - 1]);
+			source += spread * given[i - 1] + onward * from;
+		}
+		if (i + 1 < CELLS) {
+			diagonal += spread;
+			source -= onward * to;
+		} else {
+			diagonal += 0.5 * takes * bottom;
+			source += bottom * (2.0 * p_ground / (1.0 + p_ground) * to / p_slant - takes * onward * to / (4.0 * spread));
+		}
+		upper[i] = spread / diagonal;
+		given[i] = source / diagonal;
+	}
+	double light = 0.0;
+	double below = 0.0; // the flow out of the cell
+	for (int i = CELLS - 1; i >= 0; i--) {
+		const double under = light;
+		light = given[i] + (i + 1 < CELLS ? upper[i] * light : 0.0);
+		const double to = p_sun * Math::exp(-p_slant * cell * (i + 1));
+		if (i + 1 < CELLS) {
+			below = onward * to - (under - light) * spread;
+			r_flow[i + 1][p_channel] += below;
+		} else {
+			below = bottom * (0.5 * takes * light - 2.0 * p_ground / (1.0 + p_ground) * to / p_slant + takes * onward * to / (4.0 * spread));
+		}
+		r_flow[i][p_channel] = below;
+		r_field[i][p_channel] = MAX(light, 0.0) / (4.0 * Math::PI);
+	}
+	r_flow[0][p_channel] += top * (2.0 * spread * (4.0 * p_sky - light) + onward * p_sun);
+	for (int i = 0; i < CELLS; i++) {
+		r_flow[i][p_channel] *= 0.5 * 3.0 * forward / (4.0 * Math::PI);
+	}
+}
 
 // Fast path tracing's tiles of update_fraction pixels (1, 2, 3, 4, 6, 8, 9 or 16), whose pixels take turns, one traced a
 // frame in an order spreading the turns over the tile: r_tile gets its size and the pixel whose turn frame p_frame is.
@@ -5551,7 +5763,7 @@ bool PhysXGIEffect::_ensure(RenderingDevice *p_rd) {
 			if (variant == 1) {
 				defines += "#define MESH_WALK\n";
 			}
-			const String source = String(SHADERS[i]).replace("@WORLD@", WORLD).replace("@COMMON@", defines + COMMON).replace("@ROWS@", itos(GROUP_ROWS[i])).replace("@BRIGHT@", BRIGHT).replace("@BRIGHT_SAMPLE@", BRIGHT_SAMPLE).replace("@SCREEN@", SCREEN);
+			const String source = String(SHADERS[i]).replace("@WORLD@", WORLD).replace("@COMMON@", defines + String(sun_planets_inc_shader_glsl) + COMMON).replace("@ROWS@", itos(GROUP_ROWS[i])).replace("@BRIGHT@", BRIGHT).replace("@BRIGHT_SAMPLE@", BRIGHT_SAMPLE).replace("@SCREEN@", SCREEN);
 			if (file->parse_versions_from_text(source) != OK) {
 				// A compile error comes back as a parse error: its first lines say where.
 				const String err = file->get_spirv().is_valid() ? file->get_spirv()->get_stage_compile_error(RD::SHADER_STAGE_COMPUTE).get_slicec('\n', 0) + " " + file->get_spirv()->get_stage_compile_error(RD::SHADER_STAGE_COMPUTE).get_slicec('\n', 1) : file->get_base_error();
@@ -6297,6 +6509,76 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	const bool sun_map = s.sun_color.get_luminance() > 0.0f && s.sun_fog > 0.0f && s.fog_sun_map > 0;
 	data.fog_quality[0] = s.fog_steps;
 	data.fog_quality[1] = sun_map ? s.fog_sun_map : 0;
+	{
+		// The planets around the sun's light, and the fog: the nearest planet's that has some, else the environment's.
+		RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
+		const RenderDataRD *render_data = Object::cast_to<RenderDataRD>(p_render_data);
+		if (render_data != nullptr && render_data->lights != nullptr) {
+			for (uint64_t i = 0; i < render_data->lights->size(); i++) {
+				const RID instance = (*render_data->lights)[i];
+				if (light_storage->owns_light_instance(instance) && light_storage->light_instance_get_base_light(instance) == s.sun_light) {
+					// The light's own, which may differ from its node's.
+					const Vector3 to_sun = light_storage->light_instance_get_base_transform(instance).basis.get_column(2).normalized();
+					for (int k = 0; k < 3; k++) {
+						data.sun_direction[k] = to_sun[k];
+					}
+				}
+			}
+		}
+		const Vector3 to_sun(data.sun_direction[0], data.sun_direction[1], data.sun_direction[2]);
+		const Vector3 eye = cam_transform.origin;
+		const PackedVector4Array planets = light_storage->owns_light(s.sun_light) ? light_storage->light_directional_get_planets(s.sun_light) : PackedVector4Array();
+		data.sun_planets[0] = RendererRD::LightStorage::sun_planets(planets, eye, to_sun, Basis(), data.planets);
+
+		RendererSceneRenderRD *scene_render = RendererSceneRenderRD::get_singleton();
+		const RID env = p_render_data->get_environment();
+		if (env.is_valid() && scene_render->environment_get_volumetric_fog_enabled(env)) {
+			data.fog_layer[0] = scene_render->environment_get_volumetric_fog_density(env);
+			data.fog_layer[1] = 1e12f;
+			const Color glow = scene_render->environment_get_volumetric_fog_emission(env).srgb_to_linear() * scene_render->environment_get_volumetric_fog_emission_energy(env);
+			const Color albedo = scene_render->environment_get_volumetric_fog_scattering(env).srgb_to_linear();
+			for (int k = 0; k < 3; k++) {
+				data.fog_glow[k] = glow[k];
+				data.fog_color[k] = albedo[k];
+			}
+			data.fog_up[1] = 1.0f;
+			data.fog_up[3] = scene_render->environment_get_volumetric_fog_anisotropy(env);
+			double nearest = FOG_FADES[1];
+			for (int i = 0; i + RendererRD::LightStorage::PLANET_VECTORS <= planets.size(); i += RendererRD::LightStorage::PLANET_VECTORS) {
+				const Vector4 *p = planets.ptr() + i;
+				const double away[3] = { double(eye.x) - p[0].x, double(eye.y) - p[0].y, double(eye.z) - p[0].z };
+				const double distance = Math::sqrt(away[0] * away[0] + away[1] * away[1] + away[2] * away[2]);
+				const double altitude = distance - p[0].w;
+				if (p[4].y <= 0.0f || p[4].z <= 0.0f || altitude >= nearest) {
+					continue;
+				}
+				nearest = altitude;
+				data.sun_planets[1] = 1;
+				data.fog_layer[0] = p[4].y * (1.0 - Math::smoothstep(FOG_FADES[0], FOG_FADES[1], altitude));
+				data.fog_layer[1] = p[4].z;
+				data.fog_layer[2] = altitude;
+				double up = 0.0;
+				for (int k = 0; k < 3; k++) {
+					data.fog_up[k] = away[k] / distance;
+					data.fog_color[k] = p[5][k];
+					up += away[k] / distance * to_sun[k];
+				}
+				data.fog_up[3] = p[4].w;
+				// The layer toward the sun over that straight up, as sun_layer's.
+				const double level = Math::sqrt(0.5 * Math::PI * p[0].w / p[4].z);
+				const double slant = level * 2.911 / (1.911 * level * MAX(up, 0.0) + Math::sqrt(level * level * MAX(up, 0.0) * MAX(up, 0.0) + 2.911 * 2.911));
+				const double depth = double(p[4].y) * p[4].z;
+				data.fog_color[3] = p[5].y * p[4].w * p[4].w;
+				data.fog_sun[3] = depth * slant;
+				for (int k = 0; k < 3; k++) {
+					// Godot's lights are pi times as bright as the trace's (light_strength).
+					const double sun = Math::PI * data.sun_color[k];
+					data.fog_sun[k] = sun * p[8][k];
+					fog_light(depth, p[5][k], data.fog_color[3], p[4].w, sun * p[8][k], slant, sun * p[6][k], p[7][k], data.fog_field, data.fog_flow, k);
+				}
+			}
+		}
+	}
 	rd->buffer_update(data_buffer, 0, sizeof(data), &data);
 
 	// The shapes, grown as needed (an empty buffer can't be bound: at least one); sent only when they changed.
@@ -6384,8 +6666,8 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		struct {
 			int32_t region[4];
 			float fog[4];
-		} put = { { p_region.position.x, p_region.position.y, p_region.get_end().x, p_region.get_end().y }, { march.fog[0], march.fog[2], fog_sky_affect, 0.0f } };
-		_dispatch(STAGE_FILTER + 2, PASS_REFLECT_FOG, { sampled(0, nearest_sampler, p_depth), sampled(1, nearest_sampler, p_fog), sampled(2, nearest_sampler, p_fog_depth), sampled(3, nearest_sampler, p_reach), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, p_light) }, p_region.size, &put, sizeof(put));
+		} put = { { p_region.position.x, p_region.position.y, p_region.get_end().x, p_region.get_end().y }, { 0.0f, march.fog[2], fog_sky_affect, 0.0f } };
+		_dispatch(STAGE_FILTER + 2, PASS_REFLECT_FOG, { sampled(0, nearest_sampler, p_depth), sampled(1, nearest_sampler, p_fog), sampled(2, nearest_sampler, p_fog_depth), sampled(3, nearest_sampler, p_reach), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, p_light), sampled(5, nearest_sampler, p_normal) }, p_region.size, &put, sizeof(put));
 	};
 
 	if (s.multi_bounce && s.primitive_count > 0) {
@@ -6491,9 +6773,6 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 				v.fog_map = rd->texture_create(tf, RD::TextureView());
 				v.fog_size = fog_size;
 			}
-			const float density = scene_render->environment_get_volumetric_fog_density(env);
-			const Color albedo = scene_render->environment_get_volumetric_fog_scattering(env).srgb_to_linear();
-			const Color glow = scene_render->environment_get_volumetric_fog_emission(env).srgb_to_linear() * scene_render->environment_get_volumetric_fog_emission_energy(env);
 			const Color ambient = scene_render->environment_get_ambient_light(env).srgb_to_linear();
 			const float length = MAX(scene_render->environment_get_volumetric_fog_length(env), 0.01f);
 			const float spread = MAX(scene_render->environment_get_volumetric_fog_detail_spread(env), 0.01f);
@@ -6501,17 +6780,17 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			march.size[1] = fog_size.y;
 			march.size[2] = 0;
 			march.size[3] = scale;
-			march.fog[0] = density;
-			march.fog[1] = scene_render->environment_get_volumetric_fog_anisotropy(env);
-			march.fog[2] = length;
+			march.fog[1] = data.fog_up[3];
+			// A planet's fog is drawn as far as it reaches, but in the map.
+			march.fog[2] = data.sun_planets[1] ? MAX(length, 20000.0f) : length;
 			march.fog[3] = spread;
-			march.scattering[0] = albedo.r * density;
-			march.scattering[1] = albedo.g * density;
-			march.scattering[2] = albedo.b * density;
+			march.scattering[0] = data.fog_color[0];
+			march.scattering[1] = data.fog_color[1];
+			march.scattering[2] = data.fog_color[2];
 			march.scattering[3] = scene_render->environment_get_volumetric_fog_gi_inject(env);
-			march.emission[0] = glow.r * density;
-			march.emission[1] = glow.g * density;
-			march.emission[2] = glow.b * density;
+			march.emission[0] = data.fog_glow[0];
+			march.emission[1] = data.fog_glow[1];
+			march.emission[2] = data.fog_glow[2];
 			march.emission[3] = scene_render->environment_get_volumetric_fog_ambient_inject(env) * scene_render->environment_get_ambient_light_energy(env);
 			march.ambient[0] = ambient.r;
 			march.ambient[1] = ambient.g;
@@ -6564,13 +6843,16 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			march.size[1] = map_size.y;
 			march.size[2] = PhysXGIView::FOG_MAP_SLICES;
 			march.size[3] = map_scale;
+			const float reach = march.fog[2];
+			march.fog[2] = length;
 			// The map pass's groups hold four columns of 16 threads, two slices each.
 			static_assert(PhysXGIView::FOG_MAP_SLICES == 32);
 			_dispatch(STAGE_FILTER + 1, PASS_FOG, march_uniforms, Size2i((map_size.x + 3) / 4 * 8, map_size.y * 8), &march, sizeof(march), "fog map");
+			march.fog[2] = reach;
 			struct {
 				int32_t size[4];
 				float fog[4];
-			} map_blur = { { map_size.x, map_size.y, PhysXGIView::FOG_MAP_SLICES, 0 }, { density, march.fog[1], length, spread } };
+			} map_blur = { { map_size.x, map_size.y, PhysXGIView::FOG_MAP_SLICES, 0 }, { 0.0f, 0.0f, length, spread } };
 			// Its groups are 8 x 8 columns and 4 slices, the slices' groups counted along y too.
 			_dispatch(STAGE_FILTER + 2, PASS_FOG_MAP_BLUR, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, v.fog_map_raw), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, v.fog_map) }, Size2i(map_size.x, (map_size.y + 7) / 8 * (PhysXGIView::FOG_MAP_SLICES / 4) * 8), &map_blur, sizeof(map_blur));
 			const int32_t blur[4] = { fog_size.x, fog_size.y, 0, 0 };

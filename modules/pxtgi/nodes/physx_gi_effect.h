@@ -176,6 +176,7 @@ public:
 		// this part is uploaded when only this version changes).
 		Vector<float> dynamic_geometry;
 		uint64_t dynamic_version = 0;
+		RID sun_light;
 		Vector3 sun_direction; // toward the sun, world space
 		Color sun_color; // linear, times energy; black for none
 		float sun_size = 0.0f; // the sine of its angular radius

@@ -3029,6 +3029,7 @@ void PXTGI3D::_publish() {
 	}
 
 	// The sun: the brightest directional light Godot draws on surfaces (a hidden one, or a sky-only moon, isn't).
+	s.sun_light = RID();
 	s.sun_color = Color(0, 0, 0);
 	s.sun_size = 0.0f;
 	s.sun_fog = 0.0f;
@@ -3038,7 +3039,8 @@ void PXTGI3D::_publish() {
 			continue;
 		}
 		const Color color = light_strength(light);
-		if (color.get_luminance() > s.sun_color.get_luminance()) {
+		if (s.sun_light.is_null() || color.get_luminance() > s.sun_color.get_luminance()) {
+			s.sun_light = light->get_light_rid();
 			s.sun_direction = light->get_global_transform().basis.get_column(2).normalized();
 			s.sun_color = color;
 			// Godot shades a sun with its size only when its shadows are blurred (soft).
