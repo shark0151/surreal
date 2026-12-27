@@ -99,6 +99,7 @@ public:
 	uint32_t history_serial = 0; // PXTGI3D::reset_history's count when this view last dropped its history
 	Transform3D prev_cam_transform;
 	Projection prev_projection;
+	uint32_t still_frames = 0; // since the camera last moved
 	// The GI volume (PASS_VOLUME, RenderSceneBuffersRD::gi_volume): its probes' running means, and per level the
 	// textures Godot reads.
 	static constexpr int VOLUME_LEVELS = 3;

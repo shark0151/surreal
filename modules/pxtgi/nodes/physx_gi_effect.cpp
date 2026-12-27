@@ -3365,7 +3365,8 @@ void main() {
 )",
 	// PASS_SHADOW_FILTER: the lights with a size, their random samples averaged into penumbras: over the surface around,
 	// as far as the blockers nearby make the penumbra wide (a blocker near the surface casts a sharp edge), then over the
-	// last 4 frames at the same surface (their samples' cycle), their mean kept within what this frame's samples allow.
+	// last 4 frames at the same surface (their samples' cycle; more in a wide penumbra while the view moves), their mean
+	// kept within what this frame's samples allow.
 	R"(
 #[compute]
 #version 450
@@ -3380,8 +3381,8 @@ layout(set = 0, binding = 7) uniform sampler2DArray sums_tex;
 layout(set = 0, binding = 10) uniform usampler2D guide_tex; // the pixels' depth and normal (pack_guide)
 layout(set = 0, binding = 11) uniform usampler2D prev_guide_tex; // last frame's
 layout(r8, set = 0, binding = 3) uniform restrict image2DArray mask_img;
-// The last 3 frames' shadows, newest first (-1: none), and the linear depth they were for; the reference's: its lit
-// samples and its samples.
+// The last 3 frames' shadows, newest first (-1: none; the third a running mean of the older ones), and the linear depth
+// they were for; the reference's: its lit samples and its samples.
 layout(set = 0, binding = 4) uniform sampler2DArray prev_history;
 layout(rgba16f, set = 0, binding = 5) uniform restrict writeonly image2DArray history_img;
 layout(set = 0, binding = 6) uniform sampler2D velocity_tex;
@@ -3390,7 +3391,7 @@ layout(push_constant, std430) uniform Params {
 	// x: the layers whose history is their light's (a bit each), y: velocity_tex is valid, z: the frames the reference
 	// summed so far (-1: off)
 	ivec4 history;
-	ivec4 out_size; // xy: the GI buffer's size, z: the reference adds this frame's samples
+	ivec4 out_size; // xy: the GI buffer's size, z: the reference adds this frame's samples, w: the third history's weight (thousandths)
 }
 pc;
 
@@ -3555,6 +3556,7 @@ void main() {
 			float weight2 = here.w;
 			float taps = 1.0;
 			float area = 49.0; // the pixels the taps cover between them
+			float width = 0.0; // the penumbra's, in pixels
 			// Lit all around, or blocked all around, as it was last frame: no penumbra here to average.
 			bool settled = (found <= 0.0 && lit > 0.0 && (was < 0.0 || was > 0.999)) || (lit <= 0.0 && found > 0.0 && was < 0.001);
 			if (settled) {
@@ -3563,7 +3565,9 @@ void main() {
 			} else {
 				// Averaged over an eighth of the penumbra's width: wider rounds off its sharp inner edge. At least two
 				// pixels each way, stretched or not: closer, the taps share them.
-				radius = min(found > 0.0 ? 0.125 * (pooled ? t_sum / found : penumbra_width(t_sum / found, size, sun, to_light)) : 0.0, 32.0 * pixel);
+				radius = found > 0.0 ? 0.125 * (pooled ? t_sum / found : penumbra_width(t_sum / found, size, sun, to_light)) : 0.0;
+				width = 8.0 * radius / pixel;
+				radius = min(radius, 32.0 * pixel);
 				vec3 reach_along = along_v * max(radius * stretch, 2.0 * pixel);
 				vec3 reach_side = side_v * max(radius, 2.0 * pixel);
 				area = 3.14159265 * (max(radius * stretch, 2.0 * pixel) / pixel + 3.5) * (max(radius, 2.0 * pixel) / pixel + 3.5);
@@ -3603,6 +3607,13 @@ void main() {
 					}
 				}
 			}
+			// The older frames count for more in a wide penumbra only: resampled every frame, they'd blur a sharp edge.
+			float older = mix(1.0, float(pc.out_size.w) / 1000.0, smoothstep(8.0, 32.0, width));
+			if (past > 0.0) {
+				vec3 each = step(vec3(0.0), hist) * vec3(1.0, 1.0, older);
+				past = each.x + each.y + each.z;
+				was = dot(hist, each) / past;
+			}
 			float now;
 			if (weight <= 0.0) {
 				// No sample here this frame (the light at a grazing angle): the last frames' stands.
@@ -3621,7 +3632,7 @@ void main() {
 					result = (now + clamp(was, now - window, now + window) * past) / (1.0 + past);
 				}
 			}
-			stored = vec4(now, hist.xy, -p.z);
+			stored = vec4(now, hist.x, hist.y >= 0.0 && hist.z >= 0.0 ? mix(hist.z, hist.y, 1.0 / older) : hist.y, -p.z);
 		}
 		imageStore(mask_img, ivec3(px, s), vec4(result));
 		imageStore(history_img, ivec3(px, s), stored);
@@ -3855,7 +3866,8 @@ layout(r8, set = 0, binding = 18) uniform restrict writeonly image2D age_out; //
 layout(rgba16f, set = 0, binding = 19) uniform restrict writeonly image2D nee_out; // as PASS_PT_HOLD's
 layout(set = 0, binding = 21) uniform sampler2D velocity_tex;
 layout(push_constant, std430) uniform Params {
-	ivec4 pt; // x: the view's frame count, y: update_fraction, z: velocity_tex is valid, w: there is history
+	ivec4 pt; // x: the view's frame count, y: update_fraction, z: velocity_tex is valid, w: how much of a pixel's light its
+	          // newest trace is, the mean of those before it the rest, in thousandths (0: there is no history)
 	ivec4 tile; // xy: the tile's size, zw: the pixel in each tile traced this frame
 }
 pc;
@@ -4029,7 +4041,7 @@ layout(set = 0, binding = 5) uniform sampler2D nee_tex; // as PASS_PT_HOLD's
 layout(rgba16f, set = 0, binding = 6) uniform restrict writeonly image2D guide_out; // depth, normal, reach
 layout(set = 0, binding = 7) uniform sampler2D older_tex; // the trace before (a < 0: none)
 layout(push_constant, std430) uniform Params {
-	ivec4 cap; // x: the filter's reach per meter of hit distance, in thousandths; y: update_fraction
+	ivec4 cap; // x: the filter's reach per meter of hit distance, in thousandths; y: update_fraction; z: PASS_PT_TRACE's pt.w
 }
 pc;
 
@@ -4044,7 +4056,7 @@ vec4 light_at(ivec2 q) {
 	if (a >= 255.0 || o.a < 0.0) {
 		return c;
 	}
-	return mix(o, c, min((mod(a, 128.0) + 1.0) / float(max(pc.cap.y, 1)), 1.0));
+	return mix(o, c, float(pc.cap.z) / 1000.0 * min((mod(a, 128.0) + 1.0) / float(max(pc.cap.y, 1)), 1.0));
 }
 
 // What a pixel's light is compared by: what its rays brought back per hit (-1: none hit), so a pixel whose few hits
@@ -4185,6 +4197,7 @@ void main() {
 	float glow = 0.0;
 	// A traced pixel keeps the light it held as its trace before: up to update_fraction frames old.
 	float oldest = float(max(pc.pt.y, 1)) - (traced ? 0.0 : 1.0);
+	float share = float(pc.pt.w) / 1000.0;
 	if (pc.pt.w != 0 && !(traced && light_restart())) {
 		float expected;
 		vec2 pp = prev_pixel(p, expected);
@@ -4219,7 +4232,13 @@ void main() {
 					continue;
 				}
 				vec4 lt = texelFetch(prev_light, t, 0);
-				vec4 ot = traced ? lt : texelFetch(prev_older, t, 0);
+				vec4 ot = texelFetch(prev_older, t, 0);
+				if (traced && ot.a >= 0.0) {
+					// All the way once close: half floats would hold a closed room's hit share just short of 1.
+					ot = vec4(mix(ot.rgb, lt.rgb, share), abs(lt.a - ot.a) < 0.004 ? lt.a : mix(ot.a, lt.a, share));
+				} else if (traced) {
+					ot = lt;
+				}
 				light_sum += lt * w;
 				nee_sum += texelFetch(prev_nee, t, 0) * w;
 				weights += w;
@@ -4243,7 +4262,7 @@ void main() {
 			}
 		}
 	}
-	imageStore(older_out, px, older);
+	imageStore(older_out, px, round_hits(older));
 	if (traced) {
 		return;
 	}
@@ -5899,8 +5918,10 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	const RenderSceneDataRD *scene_rd = Object::cast_to<RenderSceneDataRD>(scene);
 	ERR_FAIL_NULL(scene_rd);
 	const Projection projection = scene_rd->cam_projection;
+	v.still_frames++;
 	if (v.have_history && (cam_transform != v.prev_cam_transform || projection != v.prev_projection)) {
 		unsettle();
+		v.still_frames = 0;
 	}
 	if (!v.have_history) {
 		v.prev_cam_transform = cam_transform;
@@ -6570,9 +6591,16 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		// A pixel of each tile traced (PASS_PT_TRACE), the others keeping their last trace's light (PASS_PT_HOLD, first),
 		// then the spatial filter.
 		v.pt_frame = (v.pt_frame + 1) % (1 << 20);
-		int32_t pt[8] = { (int32_t)v.pt_frame, s.update_fraction, velocity.is_valid() ? 1 : 0, v.have_history ? 1 : 0, 1, 1, 0, 0 };
+		int32_t pt[8] = { (int32_t)v.pt_frame, s.update_fraction, velocity.is_valid() ? 1 : 0, 0, 1, 1, 0, 0 };
 		pt_tile(s.update_fraction, v.pt_frame, pt + 4);
 		pt[1] = pt[4] * pt[5]; // the fraction the tiles have
+		// While the view moves, a pixel's light is a running mean of its surface's traces, the newest this much of it: each
+		// comes from another pixel's rays, whose error would shimmer. The light then lags pt[1] / share - 1 frames: at most
+		// 11, or what the tracing itself takes. A still view's are the same rays each time: only the newest counts there,
+		// which follows the light faster (after a while: a camera may move on physics ticks only).
+		const float moving_share = CLAMP((float)pt[1] / 12.0f, 1.0f / 3.0f, 1.0f);
+		const int32_t share = (int32_t)Math::round(1000.0f * CLAMP((float)v.still_frames / 48.0f, moving_share, 1.0f));
+		pt[3] = v.have_history ? share : 0;
 		if (s.light_change_age == 0) {
 			// The light sources changed: every pixel traced this frame (PASS_PT_TRACE takes pt[1]'s share of the rays).
 			pt[4] = pt[5] = 1;
@@ -6582,7 +6610,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		_dispatch(rd, PASS_PT_TRACE, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 18, v.pt_age[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 19, v.pt_nee[v.current]), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, bright_cells) }, Size2i((v.trace_size.x + pt[4] - 1) / pt[4], (v.trace_size.y + pt[5] - 1) / pt[5]), pt, sizeof(pt));
 		// A pixel whose rays found a small bright spot can't stand out of its neighbors. y: the filter's reach per meter
 		// of hit distance.
-		const int32_t cap[4] = { (int32_t)Math::round(250.0f * s.filter_width), pt[1], 0, 0 };
+		const int32_t cap[4] = { (int32_t)Math::round(250.0f * s.filter_width), pt[1], share, 0 };
 		_dispatch(rd, PASS_CAP, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, nearest_sampler, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.filtered[1]), sampled(4, nearest_sampler, v.pt_age[v.current]), sampled(5, nearest_sampler, v.pt_nee[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, v.guide), sampled(7, nearest_sampler, v.pt_older[v.current]) }, v.trace_size, cap, sizeof(cap));
 		// The spatial filter: a pass along contacts, then four passes, the taps 1 to 8 pixels apart (a fifth smooths little
 		// more and blurs contacts). Off, one still fills the pixels without light.
@@ -6739,7 +6767,9 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 					kept |= 1 << i;
 				}
 			}
-			const int32_t filter[8] = { kept, velocity.is_valid() ? 1 : 0, shadow_reference_frames, 0, out_size.x, out_size.y, shadow_reference_adds ? 1 : 0, 0 };
+			// While the view moves, about 9 frames averaged, as each has other pixels' samples; a still view's repeat every 4.
+			const int32_t tail = (int32_t)Math::round(1000.0f * CLAMP(5.5f - (float)v.still_frames * 3.0f / 32.0f, 1.0f, 4.0f));
+			const int32_t filter[8] = { kept, velocity.is_valid() ? 1 : 0, shadow_reference_frames, 0, out_size.x, out_size.y, shadow_reference_adds ? 1 : 0, tail };
 			_dispatch(rd, PASS_SHADOW_PREFILTER, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, nearest_sampler, v.shadow_raw), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.shadow_sums), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.shadow_guide[v.current]) }, (size + Size2i(1, 1)) / 2, nullptr, 0); // 16x16 groups
 			_dispatch(rd, PASS_SHADOW_FILTER, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, nearest_sampler, v.shadow_raw), sampled(7, nearest_sampler, v.shadow_sums), sampled(10, nearest_sampler, v.shadow_guide[v.current]), sampled(11, nearest_sampler, v.shadow_guide[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, mask), sampled(4, nearest_sampler, v.shadow_history[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.shadow_history[v.current]), sampled(6, nearest_sampler, velocity.is_valid() ? velocity : depth), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, ambient) }, size, filter, sizeof(filter));
 		}
