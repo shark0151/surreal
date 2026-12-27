@@ -465,7 +465,7 @@ PackedVector4Array LightStorage::light_directional_get_planets(RID p_light) cons
 	return light->planets;
 }
 
-int LightStorage::sun_planets(const PackedVector4Array &p_planets, const Vector3 &p_eye, const Vector3 &p_to_light, const Basis &p_turn, SunPlanetData *r_planets) {
+int LightStorage::sun_planets(const PackedVector4Array &p_planets, const Vector3 &p_eye, const Vector3 &p_to_light, const Basis &p_turn, SunPlanetData *r_planets, int *r_from) {
 	const double SURROUNDINGS = 50000.0; // how far around the eye the light must be right, in meters
 	int count = 0;
 	for (int i = 0; i + PLANET_VECTORS <= p_planets.size() && count < MAX_SUN_PLANETS; i += PLANET_VECTORS) {
@@ -485,6 +485,9 @@ int LightStorage::sun_planets(const PackedVector4Array &p_planets, const Vector3
 				continue;
 			}
 		}
+		if (r_from != nullptr) {
+			r_from[count] = i;
+		}
 		SunPlanetData &p = r_planets[count++];
 		const Vector3 up = p_turn.xform(Vector3(x / distance, y / distance, z / distance)).normalized();
 		const auto store = [](float *r_to, const Vector4 &p_from) {
@@ -501,6 +504,155 @@ int LightStorage::sun_planets(const PackedVector4Array &p_planets, const Vector3
 		store(p.size, Vector4(v[0].w, MAX(v[4].x, 1.0f), top, 0.0f));
 	}
 	return count;
+}
+
+static float _exposure(RID p_camera_attributes) {
+	return p_camera_attributes.is_valid() ? RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_camera_attributes) : 1.0f;
+}
+
+// What a surface facing a directional light gets of it.
+Vector3 LightStorage::_exposed_light(const Light *p_light, RID p_camera_attributes) {
+	const Color color = p_light->color.srgb_to_linear();
+	const float energy = p_light->param[RSE::LIGHT_PARAM_ENERGY] * (p_light->negative ? -1.0f : 1.0f) * _exposure(p_camera_attributes);
+	return Vector3(color.r, color.g, color.b) * (energy * (RendererSceneRenderRD::get_singleton()->is_using_physical_light_units() ? p_light->param[RSE::LIGHT_PARAM_INTENSITY] : float(Math::PI)));
+}
+
+// p_planet: its vectors, p_index: where it is among the frame's.
+static void _planet_air(const Vector4 *p_planet, int p_index, RID p_camera_attributes, PlanetAirData &r_air) {
+	const float exposure = _exposure(p_camera_attributes);
+	for (int k = 0; k < 3; k++) {
+		r_air.sunlight[k] = p_planet[9][k] * exposure;
+		r_air.haze_scattered[k] = p_planet[10][k];
+		r_air.haze_forward[k] = p_planet[11][k];
+		for (int i = 0; i < 3; i++) {
+			r_air.bounced[i][k] = p_planet[12 + i][k];
+		}
+	}
+	r_air.haze_scattered[3] = p_index;
+	r_air.haze_forward[3] = MAX(MAX(p_planet[1].w, p_planet[2].w), 1.0f);
+}
+
+// The light bouncing in a flat layer of fog, all directions' mean, in cells from its top to the ground: diffusion
+// (Eddington's approximation, the forward peak of the scattering taken as not scattered: delta scaling).
+// p_depth: the layer's optical depth, p_color: the share of light it scatters, p_peak: nearly straight on, p_forward: its
+// anisotropy, p_sun: the sun's light over it on a surface facing the sun, p_slant: the layer toward the sun over that
+// straight up, p_sky: the sky's light on it, p_ground: the ground's albedo. The flow: how much more light comes from above
+// than from the side.
+static void _fog_light(double p_depth, double p_color, double p_peak, double p_forward, double p_sun, double p_slant, double p_sky, double p_ground, PlanetFogData &r_fog, int p_channel) {
+	constexpr int CELLS = PlanetFogData::CELLS;
+	const double color = MAX(p_color - p_peak, 0.0) / (1.0 - p_peak);
+	const double forward = p_forward / (1.0 + p_forward);
+	const double turning = 1.0 - color * forward;
+	const double cell = MAX(p_depth * (1.0 - p_peak), 1e-6) / CELLS;
+	// Light flows down between two cells by their difference times this, and by the sun's light there times onward.
+	const double spread = 1.0 / (3.0 * turning * cell);
+	const double onward = (1.0 - turning) / turning / p_slant;
+	// Half a cell from the sky, and half a cell from the ground, which takes this share.
+	const double top = 1.0 / (1.0 + 4.0 * spread);
+	const double takes = (1.0 - p_ground) / (1.0 + p_ground);
+	const double bottom = 1.0 / (1.0 + takes / (4.0 * spread));
+	double upper[CELLS];
+	double given[CELLS];
+	for (int i = 0; i < CELLS; i++) {
+		const double from = p_sun * Math::exp(-p_slant * cell * i);
+		const double to = p_sun * Math::exp(-p_slant * cell * (i + 1));
+		double diagonal = cell * (1.0 - color);
+		double source = color * (from - to) / p_slant;
+		if (i == 0) {
+			diagonal += 2.0 * spread * top;
+			source += top * (8.0 * spread * p_sky + onward * from);
+		} else {
+			diagonal += spread * (1.0 - upper[i - 1]);
+			source += spread * given[i - 1] + onward * from;
+		}
+		if (i + 1 < CELLS) {
+			diagonal += spread;
+			source -= onward * to;
+		} else {
+			diagonal += 0.5 * takes * bottom;
+			source += bottom * (2.0 * p_ground / (1.0 + p_ground) * to / p_slant - takes * onward * to / (4.0 * spread));
+		}
+		upper[i] = spread / diagonal;
+		given[i] = source / diagonal;
+	}
+	double light = 0.0;
+	double below = 0.0; // the flow out of the cell
+	for (int i = CELLS - 1; i >= 0; i--) {
+		const double under = light;
+		light = given[i] + (i + 1 < CELLS ? upper[i] * light : 0.0);
+		const double to = p_sun * Math::exp(-p_slant * cell * (i + 1));
+		if (i + 1 < CELLS) {
+			below = onward * to - (under - light) * spread;
+			r_fog.flow[i + 1][p_channel] += below;
+		} else {
+			below = bottom * (0.5 * takes * light - 2.0 * p_ground / (1.0 + p_ground) * to / p_slant + takes * onward * to / (4.0 * spread));
+		}
+		r_fog.flow[i][p_channel] = below;
+		r_fog.field[i][p_channel] = MAX(light, 0.0) / (4.0 * Math::PI);
+	}
+	r_fog.flow[0][p_channel] += top * (2.0 * spread * (4.0 * p_sky - light) + onward * p_sun);
+	for (int i = 0; i < CELLS; i++) {
+		r_fog.flow[i][p_channel] *= 0.5 * 3.0 / (4.0 * Math::PI);
+	}
+}
+
+bool LightStorage::planet_fog(const PackedVector4Array &p_planets, const Vector3 &p_eye, const Vector3 &p_to_light, const Vector3 &p_light, const Basis &p_turn, PlanetFogData &r_fog) {
+	// From the first of these altitudes on it fades out, and is part of how the planet's ground looks from above.
+	const double FADES[2] = { 2000.0, 5000.0 };
+	double nearest = FADES[1];
+	const Vector4 *p = nullptr;
+	Vector3 up;
+	for (int i = 0; i + PLANET_VECTORS <= p_planets.size(); i += PLANET_VECTORS) {
+		const Vector4 *v = p_planets.ptr() + i;
+		const double away[3] = { double(p_eye.x) - v[0].x, double(p_eye.y) - v[0].y, double(p_eye.z) - v[0].z };
+		const double distance = Math::sqrt(away[0] * away[0] + away[1] * away[1] + away[2] * away[2]);
+		const double altitude = distance - v[0].w;
+		if (v[4].y > 0.0f && v[4].z > 0.0f && altitude < nearest) {
+			nearest = altitude;
+			p = v;
+			up = Vector3(away[0] / distance, away[1] / distance, away[2] / distance);
+		}
+	}
+	if (p == nullptr) {
+		return false;
+	}
+	const double depth = double(p[4].y) * p[4].z;
+	const double forward = p[4].w;
+	const double peak = p[5].y * forward * forward;
+	// The layer toward the sun over that straight up, as sun_layer's.
+	const double rise = MAX(double(up.dot(p_to_light)), 0.0);
+	const double level = Math::sqrt(0.5 * Math::PI * p[0].w / p[4].z);
+	const double slant = level * 2.911 / (1.911 * level * rise + Math::sqrt(level * level * rise * rise + 2.911 * 2.911));
+	const Vector3 turned_up = p_turn.xform(up).normalized();
+	const Vector3 turned_to_light = p_turn.xform(p_to_light).normalized();
+	r_fog = PlanetFogData();
+	r_fog.layer[0] = p[4].y * (1.0 - Math::smoothstep(FADES[0], FADES[1], nearest));
+	r_fog.layer[1] = p[4].z;
+	r_fog.layer[2] = nearest;
+	r_fog.up[3] = forward;
+	r_fog.to_sun[3] = forward / (1.0 + forward);
+	r_fog.sun[3] = depth * slant;
+	r_fog.color[3] = peak;
+	for (int k = 0; k < 3; k++) {
+		r_fog.up[k] = turned_up[k];
+		r_fog.to_sun[k] = turned_to_light[k];
+		r_fog.sun[k] = p_light[k] * p[8][k];
+		r_fog.color[k] = p[5][k];
+		_fog_light(depth, p[5][k], peak, forward, r_fog.sun[k], slant, double(p_light[k]) * p[6][k], p[7][k], r_fog, k);
+	}
+	return true;
+}
+
+bool LightStorage::planet_fog(const RenderDataRD *p_render_data, PlanetFogData &r_fog) {
+	LightStorage *storage = get_singleton();
+	for (int i = 0; i < (int)p_render_data->lights->size(); i++) {
+		const LightInstance *instance = storage->light_instance_owner.get_or_null((*p_render_data->lights)[i]);
+		const Light *light = instance ? storage->light_owner.get_or_null(instance->light) : nullptr;
+		if (light != nullptr && !light->planets.is_empty()) {
+			return planet_fog(light->planets, p_render_data->scene_data->cam_transform.origin, instance->transform.basis.get_column(2).normalized(), _exposed_light(light, p_render_data->camera_attributes), Basis(), r_fog);
+		}
+	}
+	return false;
 }
 
 RSE::LightDirectionalSkyMode LightStorage::light_directional_get_sky_mode(RID p_light) const {
@@ -843,8 +995,19 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 				light_data.direction[2] = direction.z;
 
 				if (!light->planets.is_empty() && sun.count == 0) {
+					const Vector3 to_light = light_transform.basis.get_column(2).normalized();
+					const Basis turn = inverse_transform.basis.orthonormalized();
+					int from[MAX_SUN_PLANETS];
 					sun.light = r_directional_light_count;
-					sun.count = sun_planets(light->planets, p_camera_transform.origin, light_transform.basis.get_column(2).normalized(), inverse_transform.basis.orthonormalized(), sun.planets);
+					sun.count = sun_planets(light->planets, p_camera_transform.origin, to_light, turn, sun.planets, from);
+					for (uint32_t k = 0; k < sun.count; k++) {
+						if (sun.planets[k].up[3] < sun.planets[k].size[2]) {
+							_planet_air(light->planets.ptr() + from[k], k, p_render_data->camera_attributes, sun.air);
+							p_render_data->planet_air = true;
+							break;
+						}
+					}
+					p_render_data->planet_fog = planet_fog(light->planets, p_camera_transform.origin, to_light, _exposed_light(light, p_render_data->camera_attributes), turn, sun.fog);
 				}
 
 				float sign = light->negative ? -1 : 1;
@@ -1359,8 +1522,9 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 
 	if (r_directional_light_count) {
 		RD::get_singleton()->buffer_update(directional_light_buffer, 0, sizeof(DirectionalLightData) * r_directional_light_count, directional_lights);
-		RD::get_singleton()->buffer_update(directional_light_buffer, sizeof(DirectionalLightData) * max_directional_lights, sizeof(SunPlanetsData), &sun);
 	}
+	// Without lights as well: the surfaces read the air and the fog whatever there is.
+	RD::get_singleton()->buffer_update(directional_light_buffer, sizeof(DirectionalLightData) * max_directional_lights, sizeof(SunPlanetsData), &sun);
 }
 
 /* REFLECTION PROBE */

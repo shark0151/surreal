@@ -84,6 +84,7 @@ class PXTGI3D : public Node3D {
 	int reflection_mode = 2;
 	float reflection_cutoff = 0.5f;
 	int fog_resolution = 4;
+	bool fog_traced = true;
 	int fog_steps = 8;
 	int fog_sun_map = 512;
 	int traced_mesh_triangles = 12000;
@@ -340,6 +341,8 @@ public:
 	float get_reflection_roughness_cutoff() const { return reflection_cutoff; }
 	void set_fog_resolution(int p_value);
 	int get_fog_resolution() const { return fog_resolution; }
+	void set_fog_traced(bool p_value) { fog_traced = p_value; }
+	bool get_fog_traced() const { return fog_traced; }
 	void set_fog_steps(int p_value) { fog_steps = CLAMP(p_value, 2, 16); }
 	int get_fog_steps() const { return fog_steps; }
 	void set_fog_sun_map(int p_value);

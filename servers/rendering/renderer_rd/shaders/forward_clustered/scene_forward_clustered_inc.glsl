@@ -150,6 +150,14 @@ bool sc_use_lightmap_specular() {
 	return ((sc_packed_1() >> 6) & 1U) != 0;
 }
 
+bool sc_planet_fog() {
+	return ((sc_packed_1() >> 8) & 1U) != 0;
+}
+
+bool sc_planet_air() {
+	return ((sc_packed_1() >> 9) & 1U) != 0;
+}
+
 bool sc_material_feedback() {
 	return ((sc_packed_1() >> 7) & 1U) != 0;
 }
@@ -229,6 +237,9 @@ layout(set = 0, binding = 7, std140) uniform DirectionalLights {
 	SunPlanet planets[MAX_SUN_PLANETS]; // between the camera's surroundings and light planets_light
 	uint planets_light;
 	uint planet_count;
+	uvec2 planets_pad;
+	PlanetAir air;
+	PlanetFog fog;
 }
 directional_lights;
 
@@ -339,7 +350,7 @@ struct ImplementationData {
 	uint ss_effects_flags;
 	float ssao_light_affect;
 	float ssao_ao_affect;
-	uint pad1;
+	bool planet_fog_ambient; // the ambient light is a planet's fog's: no effect provides GI, which has it
 
 	mat4 sdf_to_bounds;
 

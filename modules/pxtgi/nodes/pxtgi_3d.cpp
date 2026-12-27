@@ -2885,6 +2885,7 @@ void PXTGI3D::_publish() {
 	s.cache_history = cache_history;
 	s.reflection_mode = reflection_mode;
 	s.reflection_cutoff = reflection_cutoff;
+	s.fog_traced = fog_traced;
 	s.fog_scale = fog_resolution;
 	s.fog_steps = fog_steps;
 	s.fog_sun_map = fog_sun_map;
@@ -3344,6 +3345,8 @@ void PXTGI3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_reflection_roughness_cutoff"), &PXTGI3D::get_reflection_roughness_cutoff);
 	ClassDB::bind_method(D_METHOD("set_fog_resolution", "pixels"), &PXTGI3D::set_fog_resolution);
 	ClassDB::bind_method(D_METHOD("get_fog_resolution"), &PXTGI3D::get_fog_resolution);
+	ClassDB::bind_method(D_METHOD("set_fog_traced", "enabled"), &PXTGI3D::set_fog_traced);
+	ClassDB::bind_method(D_METHOD("get_fog_traced"), &PXTGI3D::get_fog_traced);
 	ClassDB::bind_method(D_METHOD("set_fog_steps", "steps"), &PXTGI3D::set_fog_steps);
 	ClassDB::bind_method(D_METHOD("get_fog_steps"), &PXTGI3D::get_fog_steps);
 	ClassDB::bind_method(D_METHOD("set_traced_mesh_triangles", "triangles"), &PXTGI3D::set_traced_mesh_triangles);
@@ -3380,6 +3383,7 @@ void PXTGI3D::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "reflection_mode", PROPERTY_HINT_ENUM, "Godot,Screen Space,Traced,Traced + Probes"), "set_reflection_mode", "get_reflection_mode");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "reflection_roughness_cutoff", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_reflection_roughness_cutoff", "get_reflection_roughness_cutoff");
 	ADD_GROUP("Fog", "fog_");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "fog_traced"), "set_fog_traced", "get_fog_traced");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "fog_resolution", PROPERTY_HINT_ENUM, "Full:1,Half:2,Quarter:4,Eighth:8"), "set_fog_resolution", "get_fog_resolution");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "fog_steps", PROPERTY_HINT_RANGE, "2,16,1"), "set_fog_steps", "get_fog_steps");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "fog_sun_map", PROPERTY_HINT_ENUM, "Off:0,256:256,512:512,1024:1024"), "set_fog_sun_map", "get_fog_sun_map");

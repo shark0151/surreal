@@ -58,6 +58,8 @@ layout(set = 0, binding = 1, std430) restrict readonly buffer GlobalShaderUnifor
 }
 global_shader_uniforms;
 
+#include "../sun_planets_inc.glsl"
+
 layout(set = 0, binding = 2, std140) uniform SkySceneData {
 	mat4 combined_reprojection[2];
 	mat4 view_inv_projections[2];
@@ -80,8 +82,13 @@ layout(set = 0, binding = 2, std140) uniform SkySceneData {
 	uint directional_light_count; // 4 - 56
 	bool fog_use_legacy_blending; // 4 - 60
 	uint volumetric_fog_screen; // 4 - 64 (1: take the provided fog's screen texels)
+
+	PlanetFog planet_fog; // by formula, while no other volumetric fog is there
 }
 sky_scene_data;
+
+#define PLANET_FOG sky_scene_data.planet_fog
+#include "../planet_fog_inc.glsl"
 
 struct DirectionalLightData {
 	vec4 direction_energy;
@@ -333,6 +340,10 @@ void main() {
 			fog.rgb = frag_color.rgb * fog.a + fog.rgb;
 			frag_color.rgb = mix(frag_color.rgb, fog.rgb, sky_scene_data.volumetric_fog_sky_affect);
 		}
+	} else if (PLANET_FOG.layer.x > 0.0) {
+		float rise = dot(cube_normal, PLANET_FOG.up.xyz);
+		vec4 fog = fog_along(PLANET_FOG.layer.z, rise, fog_reach(max(PLANET_FOG.layer.z, 0.0), rise), dot(cube_normal, PLANET_FOG.to_sun.xyz));
+		frag_color.rgb = frag_color.rgb * fog.a + fog.rgb;
 	}
 #endif // USE_CUBEMAP_PASS
 

@@ -2,7 +2,7 @@
 
 #define MAX_SUN_PLANETS 4
 
-// A planet around the camera (LightStorage::SunPlanetData), in meters. A layer: its optical depth straight up from the
+// A planet around the camera (SunPlanetData), in meters. A layer: its optical depth straight up from the
 // ground, and the height over which it thins out to 37% (w).
 struct SunPlanet {
 	vec4 up; // away from the planet's center at the camera, w: the camera's altitude
@@ -11,6 +11,27 @@ struct SunPlanet {
 	vec4 fog;
 	vec4 absorbing; // w: the altitude at which this one is thickest
 	vec4 size; // x: the planet's radius, y: how far above and below that altitude the absorbing layer ends, z: the top of the air (0: none)
+};
+
+// What else the light the air around the camera sends takes (PlanetAirData).
+struct PlanetAir {
+	vec4 sunlight; // above the air
+	vec4 haze_scattered; // the share of light that haze scatters, w: which planet's
+	vec4 haze_forward; // its anisotropy, w: the greater of the heights over which gas and haze thin out
+	vec4 bounced[3]; // light that has bounced twice or more: its cube root is a parabola of 1 - exp(-2 altitude / that height)
+};
+
+// The fog around the camera (PlanetFogData), whose functions are in planet_fog_inc.glsl.
+struct PlanetFog {
+	vec4 layer; // its density on the ground (0: none), the height over which it thins out to 37%, the camera's altitude
+	vec4 up; // away from the planet's center, w: its anisotropy
+	vec4 to_sun; // w: its anisotropy without the light it scatters nearly straight on
+	vec4 sun; // the sun's light over it, w: its optical depth toward the sun, all of it
+	vec4 color; // the share of light it scatters, w: the share it scatters nearly straight on
+	// By the share of the layer above, 0 to 1, the light bouncing in it: all directions' mean, and how much more of it
+	// comes from above than from the side.
+	vec4 field[16];
+	vec4 flow[16];
 };
 
 // The layer between a point and the sun, over that straight up from the ground. up: the sine of the sun's height there,

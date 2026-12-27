@@ -1105,6 +1105,79 @@ vec4 volumetric_fog_process(vec2 screen_uv, float z) {
 	return texture(sampler3D(volumetric_fog_texture, SAMPLER_LINEAR_CLAMP), fog_pos);
 }
 
+#define PLANET_FOG directional_lights.fog
+#include "../planet_fog_inc.glsl"
+
+// The sky's light that reaches a point in view space from dir through the planet's fog, and the fog's own.
+vec3 planet_fog_over_sky(vec3 vertex, vec3 dir, vec3 sky) {
+	float through;
+	vec3 light = fog_to_sky(max(PLANET_FOG.layer.z + dot(vertex, PLANET_FOG.up.xyz), 0.0), dot(dir, PLANET_FOG.up.xyz), dot(dir, PLANET_FOG.to_sun.xyz), through);
+	return sky * through + light;
+}
+
+// A layer's mean density between two altitudes, over that on the ground. height: over which it thins out to 37%.
+float air_density(float from, float to, float height) {
+	float a = exp(-from / height);
+	return abs(to - from) < 1.0 ? a : height * (a - exp(-to / height)) / (to - from);
+}
+
+// The planet's air between the camera and a point in view space: the light it sends, and through, the share it lets through.
+vec3 air_process(vec3 vertex, out vec3 through) {
+	// Left out up to here: it's hardly seen, and between walls no sun would reach it.
+	const float START = 100.0;
+	through = vec3(1.0);
+	float far = length(vertex);
+	if (far <= START) {
+		return vec3(0.0);
+	}
+	uint own = uint(directional_lights.air.haze_scattered.w);
+	SunPlanet p = directional_lights.planets[own];
+	vec3 to_sun = directional_lights.data[directional_lights.planets_light].direction;
+	float sun_size = directional_lights.data[directional_lights.planets_light].size;
+	vec3 dir = vertex / far;
+	float cos_theta = dot(dir, to_sun);
+	float even = 1.0 + cos_theta * cos_theta;
+	float gas_phase = 3.0 / (16.0 * M_PI) * even;
+	// Cornette and Shanks.
+	vec3 g = directional_lights.air.haze_forward.rgb;
+	vec3 haze_phase = 3.0 / (8.0 * M_PI) * even * (1.0 - g * g) / ((2.0 + g * g) * pow(1.0 + g * g - 2.0 * g * cos_theta, vec3(1.5)));
+
+	float r = p.size.x + p.up.w;
+	float rise = dot(dir, p.up.xyz);
+	vec3 light = vec3(0.0);
+	int steps = int(min(far / 1500.0 + 1.0, 4.0));
+	float step_size = (far - START) / float(steps);
+	float from_altitude = p.up.w + START * (START + 2.0 * r * rise) / (sqrt(r * r + START * (START + 2.0 * r * rise)) + r);
+	for (int i = 0; i < steps; i++) {
+		vec2 t = START + step_size * (float(i) + vec2(0.5, 1.0));
+		vec2 above = t * (t + 2.0 * r * rise);
+		vec2 altitude = p.up.w + above / (sqrt(r * r + above) + r);
+		vec3 by_gas = p.gas.rgb / p.gas.w * air_density(from_altitude, altitude.y, p.gas.w);
+		vec3 by_haze = p.haze.rgb / p.haze.w * air_density(from_altitude, altitude.y, p.haze.w);
+		vec3 extinction = by_gas + by_haze + p.absorbing.rgb / p.size.y * max(1.0 - abs(altitude.x - p.absorbing.w) / p.size.y, 0.0);
+		extinction = max(extinction, vec3(1e-12));
+		by_haze *= directional_lights.air.haze_scattered.rgb;
+
+		vec3 sun = vec3(1.0);
+		vec3 eclipsed = vec3(1.0); // by the other planets
+		for (uint k = 0; k < directional_lights.planet_count; k++) {
+			vec3 past = sun_past_planet(directional_lights.planets[k], dir * t.x, to_sun, sun_size);
+			sun *= past;
+			eclipsed *= k == own ? vec3(1.0) : past;
+		}
+		float q = min(1.0 - exp(-2.0 * altitude.x / directional_lights.air.haze_forward.w), 0.95);
+		vec3 bounced = max(directional_lights.air.bounced[0].rgb + q * (directional_lights.air.bounced[1].rgb + q * directional_lights.air.bounced[2].rgb), vec3(0.0));
+		bounced *= bounced * bounced;
+
+		vec3 kept = exp(-extinction * step_size);
+		bounced *= eclipsed;
+		light += through * (by_gas * (sun * gas_phase + bounced) + by_haze * (sun * haze_phase + bounced)) * (1.0 - kept) / extinction;
+		through *= kept;
+		from_altitude = altitude.y;
+	}
+	return light * directional_lights.air.sunlight.rgb;
+}
+
 vec4 fog_process(vec3 vertex) {
 	vec3 fog_color = scene_data_block.data.fog_light_color;
 
@@ -1752,6 +1825,7 @@ void fragment_shader(in SceneData scene_data) {
 #endif
 
 		float horizon = min(1.0 + dot(ref_vec, normal), 1.0);
+		vec3 ref_dir = ref_vec;
 		ref_vec = scene_data.radiance_inverse_xform * ref_vec;
 
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
@@ -1773,6 +1847,9 @@ void fragment_shader(in SceneData scene_data) {
 
 #endif //USE_RADIANCE_OCTMAP_ARRAY
 		indirect_specular_light *= scene_data.IBL_exposure_normalization;
+		if (sc_planet_fog()) {
+			indirect_specular_light = planet_fog_over_sky(vertex, normalize(ref_dir), indirect_specular_light);
+		}
 		indirect_specular_light *= horizon * horizon;
 		indirect_specular_light *= scene_data.ambient_light_color_energy.a;
 	} else if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_REFLECTION_COLOR)) {
@@ -1800,6 +1877,11 @@ void fragment_shader(in SceneData scene_data) {
 			vec3 cubemap_ambient = textureLod(sampler2D(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), ambient_uv, roughness_lod).rgb;
 #endif //USE_RADIANCE_OCTMAP_ARRAY
 			cubemap_ambient *= scene_data.IBL_exposure_normalization;
+			if (sc_planet_fog() && implementation_data.planet_fog_ambient) {
+				// The fog has mixed the sky's light with the sun's: its mean and its flow say how much falls on each side.
+				float above = exp(-max(PLANET_FOG.layer.z + dot(vertex, PLANET_FOG.up.xyz), 0.0) / PLANET_FOG.layer.y);
+				cubemap_ambient = max(fog_field(above, 2.0 / 3.0 * dot(indirect_normal, PLANET_FOG.up.xyz)), vec3(0.0)) + fog_halo(above) * max(dot(indirect_normal, PLANET_FOG.to_sun.xyz), 0.0) / M_PI;
+			}
 			ambient_light = mix(ambient_light, cubemap_ambient * scene_data.ambient_light_color_energy.a, scene_data.ambient_color_sky_mix);
 		}
 	}
@@ -1834,7 +1916,11 @@ void fragment_shader(in SceneData scene_data) {
 		vec3 clearcoat_light = textureLod(sampler2D(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), ref_uv, roughness_lod).rgb;
 
 #endif //USE_RADIANCE_OCTMAP_ARRAY
-		cc_specular_light += clearcoat_light * scene_data.IBL_exposure_normalization * scene_data.ambient_light_color_energy.a;
+		clearcoat_light *= scene_data.IBL_exposure_normalization;
+		if (sc_planet_fog()) {
+			clearcoat_light = planet_fog_over_sky(vertex, normalize(cc_ref_vec), clearcoat_light);
+		}
+		cc_specular_light += clearcoat_light * scene_data.ambient_light_color_energy.a;
 	} else if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_REFLECTION_COLOR)) {
 		cc_specular_light = scene_data.reflection_color.rgb;
 	}
@@ -3246,6 +3332,24 @@ void fragment_shader(in SceneData scene_data) {
 #ifndef FOG_DISABLED
 	//restore fog
 	fog = vec4(unpackHalf2x16(fog_rg), unpackHalf2x16(fog_ba));
+	vec3 fog_through = vec3(fog.a);
+#ifndef CUSTOM_FOG_USED
+	if (sc_planet_fog()) {
+		float far = length(vertex);
+		vec3 dir = vertex / max(far, 1e-6);
+		vec4 planet_fog = fog_along(PLANET_FOG.layer.z, dot(dir, PLANET_FOG.up.xyz), far, dot(dir, PLANET_FOG.to_sun.xyz));
+		fog.rgb = fog.rgb * planet_fog.a + planet_fog.rgb;
+		fog_through *= planet_fog.a;
+	}
+#ifndef AIR_DISABLED
+	if (sc_planet_air()) {
+		// Behind the fog.
+		vec3 air_through;
+		fog.rgb += air_process(vertex, air_through) * fog_through;
+		fog_through *= air_through;
+	}
+#endif
+#endif //!CUSTOM_FOG_USED
 #endif //!FOG_DISABLED
 
 #ifdef MODE_SEPARATE_SPECULAR
@@ -3264,8 +3368,8 @@ void fragment_shader(in SceneData scene_data) {
 #endif
 
 #ifndef FOG_DISABLED
-	diffuse_buffer.rgb = diffuse_buffer.rgb * fog.a + fog.rgb;
-	specular_buffer.rgb = specular_buffer.rgb * fog.a;
+	diffuse_buffer.rgb = diffuse_buffer.rgb * fog_through + fog.rgb;
+	specular_buffer.rgb = specular_buffer.rgb * fog_through;
 #endif //!FOG_DISABLED
 
 #else //MODE_SEPARATE_SPECULAR
@@ -3280,7 +3384,7 @@ void fragment_shader(in SceneData scene_data) {
 #endif //USE_NO_SHADING
 
 #ifndef FOG_DISABLED
-	frag_color.rgb = frag_color.rgb * fog.a + fog.rgb;
+	frag_color.rgb = frag_color.rgb * fog_through + fog.rgb;
 #endif //!FOG_DISABLED
 
 #if defined(PREMUL_ALPHA_USED) && !defined(MODE_RENDER_DEPTH)

@@ -72,6 +72,8 @@ public:
 
 	uint32_t directional_light_count = 0;
 	bool directional_light_soft_shadows = false;
+	bool planet_air = false; // the camera is in a planet's air
+	bool planet_fog = false; // the planet around the camera has fog (LightStorage::planet_fog)
 
 	bool lightmap_bicubic_filter = false;
 

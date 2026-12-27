@@ -129,6 +129,7 @@ public:
 	RID fog_map;
 	Size2i fog_size;
 	bool fog_drawn[2] = {};
+	bool fog_by_formula = false; // last frame: a planet's fog that wasn't marched
 	// The sun map PASS_FOG traces when the sun lights the fog: over a square around the camera, how far toward the sun
 	// the first thing its light meets lies; sun_map_size texels a side.
 	RID sun_map;
@@ -228,6 +229,7 @@ public:
 		int light_change_age = 1 << 20; // frames since the light sources changed (0: this frame): the GI follows quickly for a while
 		int reflection_mode = 2; // 0: Godot's own, 1: screen space, 2: screen space then the collision shapes, 3: and the probes
 		float reflection_cutoff = 0.5f; // rougher surfaces keep Godot's reflection (probes, sky)
+		bool fog_traced = true; // off: the scene's shaders draw a planet's fog themselves, without shadows in it
 		int fog_scale = 4; // a fog screen texel's side in pixels
 		int fog_steps = 8; // the most steps a fog screen texel's ray is marched in
 		int fog_sun_map = 512; // the sun map's side in texels (0: none, the fog traces the sun)

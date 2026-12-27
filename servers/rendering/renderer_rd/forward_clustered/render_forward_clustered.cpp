@@ -809,6 +809,8 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 		}
 	}
 
+	scene_state.ubo.planet_fog_ambient = !p_no_fog && !_compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_PROVIDES_GI, RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_OPAQUE);
+
 	if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_UNSHADED) {
 		scene_state.ubo.ss_effects_flags = 0;
 	} else if (p_render_data->reflection_probe.is_null() && is_environment(p_render_data->environment)) {
@@ -2419,6 +2421,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	if (current_cluster_builder) {
 		base_specialization.cluster_has_area_light = current_cluster_builder->get_cluster_count_by_type(ClusterBuilderRD::ELEMENT_TYPE_AREA_LIGHT) != 0;
 	}
+	base_specialization.planet_air = p_render_data->planet_air && !is_reflection_probe;
+	base_specialization.planet_fog = p_render_data->planet_fog && !is_reflection_probe && !(rb.is_valid() && rb->has_custom_data(RB_SCOPE_FOG)) && !_provided_fog_in_use(p_render_data);
 
 	RENDER_TIMESTAMP("Render Opaque Pass");
 
@@ -3646,10 +3650,9 @@ bool RenderForwardClustered::_fog_provider(const RenderDataRD *p_render_data) {
 	return _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_PROVIDES_FOG, RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_OPAQUE);
 }
 
-// Whether the surfaces and the sky take the provided fog: the environment has volumetric fog, and the effect has
-// worked it out.
+// Whether the surfaces and the sky take the provided fog: the effect has worked it out.
 bool RenderForwardClustered::_provided_fog_in_use(const RenderDataRD *p_render_data) {
-	if (!_fog_provider(p_render_data) || !is_environment(p_render_data->environment) || !environment_get_volumetric_fog_enabled(p_render_data->environment)) {
+	if (!_fog_provider(p_render_data) || !is_environment(p_render_data->environment)) {
 		return false;
 	}
 	const RenderSceneBuffersRD::ProvidedFog &fog = p_render_data->render_buffers->provided_fog;

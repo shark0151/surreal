@@ -35,6 +35,7 @@
 #include "servers/rendering/renderer_rd/cluster_builder_rd.h"
 #include "servers/rendering/renderer_rd/environment/sky.h"
 #include "servers/rendering/renderer_rd/storage_rd/forward_id_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/planet_data.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/storage/light_storage.h"
@@ -46,17 +47,7 @@ namespace RendererRD {
 
 class LightStorage : public RendererLightStorage {
 public:
-	// A planet as sun_planets_inc.glsl takes it.
-	static constexpr int MAX_SUN_PLANETS = 4;
-	struct SunPlanetData {
-		float up[4];
-		float gas[4];
-		float haze[4];
-		float fog[4];
-		float absorbing[4];
-		float size[4];
-	};
-	static constexpr int PLANET_VECTORS = 9; // a planet's in light_directional_set_planets
+	static constexpr int PLANET_VECTORS = 15; // a planet's in light_directional_set_planets
 
 	enum ShadowAtlastQuadrant : uint32_t {
 		QUADRANT_SHIFT = 27,
@@ -250,7 +241,11 @@ private:
 		uint32_t light = 0; // the directional light they're for
 		uint32_t count = 0;
 		uint32_t pad[2] = {};
+		PlanetAirData air;
+		PlanetFogData fog;
 	};
+
+	static Vector3 _exposed_light(const Light *p_light, RID p_camera_attributes);
 
 	uint32_t max_directional_lights;
 	DirectionalLightData *directional_lights = nullptr;
@@ -554,7 +549,12 @@ public:
 	virtual void light_directional_set_planets(RID p_light, const PackedVector4Array &p_planets) override;
 	PackedVector4Array light_directional_get_planets(RID p_light) const;
 	// The planets that can dim or hide light p_to_light around p_eye, their directions turned by p_turn. Returns how many.
-	static int sun_planets(const PackedVector4Array &p_planets, const Vector3 &p_eye, const Vector3 &p_to_light, const Basis &p_turn, SunPlanetData *r_planets);
+	// r_from: where each starts in p_planets.
+	static int sun_planets(const PackedVector4Array &p_planets, const Vector3 &p_eye, const Vector3 &p_to_light, const Basis &p_turn, SunPlanetData *r_planets, int *r_from = nullptr);
+	// The fog of the nearest planet that has some, p_light being the sun's above its air. Returns whether there is one.
+	static bool planet_fog(const PackedVector4Array &p_planets, const Vector3 &p_eye, const Vector3 &p_to_light, const Vector3 &p_light, const Basis &p_turn, PlanetFogData &r_fog);
+	// The same for the sun among a frame's lights, as bright as the camera's exposure makes it.
+	static bool planet_fog(const RenderDataRD *p_render_data, PlanetFogData &r_fog);
 	virtual RSE::LightDirectionalSkyMode light_directional_get_sky_mode(RID p_light) const override;
 
 	virtual RSE::LightDirectionalShadowMode light_directional_get_shadow_mode(RID p_light) override;

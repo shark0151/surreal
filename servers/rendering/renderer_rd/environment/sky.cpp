@@ -1237,6 +1237,9 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 		sky_scene_state.ubo.volumetric_fog_detail_spread = p_provided_fog->spread > 0.0 ? 1.0 / p_provided_fog->spread : 1.0;
 		sky_scene_state.ubo.volumetric_fog_screen = 1;
 	}
+	if (sky_scene_state.ubo.volumetric_fog_enabled || !LightStorage::planet_fog(p_render_data, sky_scene_state.ubo.planet_fog)) {
+		sky_scene_state.ubo.planet_fog = PlanetFogData();
+	}
 
 	sky_scene_state.view_count = p_render_data->scene_data->view_count;
 	sky_scene_state.cam_transform = p_render_data->scene_data->cam_transform;
