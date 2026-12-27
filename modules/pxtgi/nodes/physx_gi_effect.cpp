@@ -1586,6 +1586,10 @@ bool screen_edge_on(vec2 sp) {
 	return false;
 }
 
+bool screen_faces(vec2 sp, vec3 n) {
+	return true;
+}
+
 bool prev_lit(vec2 pp, bool p_on_emissive) {
 	return true;
 }
@@ -1642,7 +1646,7 @@ vec3 world_light(vec3 x, vec3 n, int hit, sampler2D depth_tex, sampler2D color_t
 			// Nor, for a bounce, one seen edge on where Godot's lights shine (a reflection keeps it: the cells are too
 			// coarse to show).
 			bool view_dependent = !sharp && screen_edge_on(sp) && godot_lit(x, n);
-			if (!other_glow && abs(surface + v.z) < 0.1 + 0.02 * surface && !screen_not_diffuse(sp) && !view_dependent) {
+			if (!other_glow && abs(surface + v.z) < 0.1 + 0.02 * surface && !screen_not_diffuse(sp) && !view_dependent && screen_faces(sp, n)) {
 				float pd;
 				vec2 pp = screen_prev(sp, v, pd);
 				if (on_screen(pp) && prev_lit(pp, glowing_here)) {
@@ -1975,6 +1979,12 @@ bool screen_not_diffuse(vec2 sp) {
 bool screen_edge_on(vec2 sp) {
 	vec3 to_eye = -normalize(view_from_linear(floor(sp), 1.0, f.proj_info));
 	return dot(texelFetch(normal_tex, ivec2(sp), 0).xyz * 2.0 - 1.0, to_eye) < 0.5;
+}
+
+// Whether pixel sp faces about the way n does (world space). A hit on a face about a pixel thin on screen (a window's
+// lintel from below) lands on its neighbor's pixel, as far away: the sunlit wall's light isn't the lintel's.
+bool screen_faces(vec2 sp, vec3 n) {
+	return dot(texelFetch(normal_tex, ivec2(sp), 0).xyz * 2.0 - 1.0, mat3(f.world_to_view) * n) > 0.5;
 }
 
 // Last frame's image showed no unlit or glossy pixel around pp, nor an emissive at it unless the hit is on one
