@@ -3887,13 +3887,34 @@ float rng() {
 
 @BRIGHT_SAMPLE@
 
+// A pixel's rays are shared out over a block of threads (as dispatched: PT_SPLIT): the pass takes as long as its
+// slowest thread, and one thread's rays are traced one after the other.
+const ivec2 SPLIT = ivec2(4, 2);
+const int THREADS = SPLIT.x * SPLIT.y;
+shared vec4 part_light[64];
+shared vec4 part_near[64];
+shared vec4 part_pos[64]; // w: the short hits
+shared vec4 part_n[64]; // w: glow
+shared vec3 part_weight[64];
+shared vec3 part_bounced[64];
+
+uint share_of(int k) { // the lane of this pixel's thread k
+	uvec2 at = gl_LocalInvocationID.xy / uvec2(SPLIT) * uvec2(SPLIT) + uvec2(k % SPLIT.x, k / SPLIT.x);
+	return at.y * 8u + at.x;
+}
+
 void main() {
-	ivec2 px = ivec2(gl_GlobalInvocationID.xy) * pc.tile.xy + pc.tile.zw;
-	if (any(greaterThanEqual(px, f.sizes.zw))) {
-		return;
-	}
+	ivec2 px = ivec2(gl_GlobalInvocationID.xy) / SPLIT * pc.tile.xy + pc.tile.zw;
+	int thread = int(gl_LocalInvocationID.x) % SPLIT.x + int(gl_LocalInvocationID.y) % SPLIT.y * SPLIT.x;
+	uint lane = gl_LocalInvocationIndex;
+	bool inside = all(lessThan(px, f.sizes.zw));
 	ivec2 fp = frame_pixel(px, f.sizes.zw);
-	float depth = texelFetch(depth_tex, fp, 0).r;
+	float depth = inside ? texelFetch(depth_tex, fp, 0).r : 0.0;
+	const int RAYS = clamp(int(f.cache.w) / (light_restart() ? max(pc.pt.y, 1) : 1), 1, 128);
+	vec3 short_pos = vec3(0.0);
+	vec3 short_n = vec3(0.0);
+	vec3 short_weight = vec3(0.0);
+	float shorts = 0.0;
 	vec4 light = vec4(0.0);
 	bool glow = false;
 	float inv_dist = 0.0; // the rays' mean 1 / hit distance (a miss: 0), for the filter's reach
@@ -3908,7 +3929,6 @@ void main() {
 			// tile's share of the rays, and reads nothing from last frame's image.
 			stale_image = light_restart();
 			glow_sampled = true;
-			const int RAYS = clamp(int(f.cache.w) / (light_restart() ? max(pc.pt.y, 1) : 1), 1, 128);
 			int own = int(f.reflect.z) > 0 ? emissive_at(x) : -1; // the emissive this pixel lies on
 			mat2x3 tb = across(xn);
 			// The cosine rays' two angles step along an R2 sequence by ray, from an offset per pixel: in each 4x4 block, a
@@ -3922,14 +3942,10 @@ void main() {
 			vec2 jitter = vec2(float(hash_u(pixel_hash ^ 0x68e31da4u) & 0xffffu), float(hash_u(pixel_hash ^ 0xb5297a4du) & 0xffffu)) / 65536.0;
 			vec2 shift = vec2(float(block_hash & 0xffffu), float(block_hash >> 16u)) / 65536.0;
 			vec2 noise = fract(shift + (vec2(float(cell & 3u), float(cell >> 2u)) + jitter) * 0.25);
-			rng_state = pixel_hash ^ 0x632be5abu;
+			rng_state = pixel_hash ^ 0x632be5abu ^ hash_u(uint(thread));
 			float bright_share = bright.count > 0u && bright.total > 0.0 && f.cache.z != 0u ? 0.25 : 0.0;
 			uint bright_phase = (pixel_hash >> 8u) & 3u; // which of the pixel's rays go to the bright list: every fourth
-			float shorts = 0.0;
-			vec3 short_pos = vec3(0.0);
-			vec3 short_n = vec3(0.0);
-			vec3 short_weight = vec3(0.0);
-			for (int r = 0; r < RAYS; r++) {
+			for (int r = thread; r < RAYS; r += THREADS) {
 				float u = fract(noise.x + float(r) * 0.7548776662);
 				float phi = 6.2831853 * fract(noise.y + float(r) * 0.5698402910);
 				vec3 dir = normalize(tb[0] * (sqrt(u) * cos(phi)) + tb[1] * (sqrt(u) * sin(phi)) + xn * sqrt(max(0.0, 1.0 - u)));
@@ -3955,7 +3971,6 @@ void main() {
 					vec3 seen = world_light(h, hn, hit, depth_tex, color_tex, true, false, false);
 					glow = glow || (hit_glow && seen != vec3(0.0));
 					if (short_lit) {
-						// One of them, by chance, takes the emissives' and the sky's light below for all.
 						shorts += 1.0;
 						if (rng() * shorts < 1.0) {
 							short_pos = h;
@@ -3966,60 +3981,84 @@ void main() {
 					light += vec4(seen * w, w);
 				}
 			}
-			light /= float(RAYS);
-			inv_dist /= float(RAYS);
-			nearby /= float(RAYS);
-			// For a short hit, as a bounce: the emissives' light (all of them, lit as lights too: no shading of Godot's
-			// there) and the sky's, a ray each. One shadow ray site: a second would grow the pass past what it can afford.
-			int emissives = int(f.reflect.z);
-			for (int k = 1; k < (shorts > 0.0 ? 3 : 1); k++) {
-				vec3 at = short_pos;
-				vec3 an = short_n;
-				vec3 o;
-				vec3 d;
-				float reach;
-				vec3 carried;
-				if (k == 1) {
-					if (emissives <= 0) {
-						continue;
-					}
-					int i;
-					vec3 l;
-					float dist;
-					carried = emissive_candidate(at, an, vec2(rng(), rng()), rng(), 0, emissives, i, l, dist);
-					if (dist <= 0.0) {
-						continue;
-					}
-					// As emissive_blocked.
-					reach = min(dist - 0.05, emissive_entry(at, l, f.emit_center[i].xyz, f.emit_x[i].xyz, f.emit_y[i].xyz, f.emit_z[i].xyz, 0.05) - 0.01);
-					o = at + an * 0.03 + l * reach;
-					d = -l;
-				} else {
-					mat2x3 sb = across(an);
-					float u = rng();
-					float phi = 6.2831853 * rng();
-					d = normalize(sb[0] * (sqrt(u) * cos(phi)) + sb[1] * (sqrt(u) * sin(phi)) + an * sqrt(max(0.0, 1.0 - u)));
-					o = at + an * 0.02;
-					reach = scene_exit(o, d);
-					if (reach > f.ambient.w) {
-						continue;
-					}
-					carried = background_light(d);
-					// From the sky's side, as the emissives'.
-					o += d * reach;
-					d = -d;
-				}
-				if (reach > 0.0 && !blocked(o, d, reach)) {
-					light.rgb += (k == 1 ? emissive_clamped(carried) : carried) * short_weight * (shorts / float(RAYS));
-				}
-			}
-			if (any(isnan(light)) || any(isinf(light))) {
-				light = vec4(0.0);
-			}
 		}
 	}
+	part_light[lane] = light;
+	part_near[lane] = vec4(nearby, inv_dist);
+	part_pos[lane] = vec4(short_pos, shorts);
+	part_n[lane] = vec4(short_n, glow ? 1.0 : 0.0);
+	part_weight[lane] = short_weight;
+	barrier();
+	light = vec4(0.0);
+	vec4 near = vec4(0.0);
+	shorts = 0.0;
+	glow = false;
+	rng_state = hash_u(uint(px.x) | (uint(px.y) << 16u)) ^ 0x3c6ef372u; // the same for all its threads
+	for (int k = 0; k < THREADS; k++) {
+		uint at = share_of(k);
+		light += part_light[at];
+		near += part_near[at];
+		glow = glow || part_n[at].w > 0.0;
+		// One of the short hits, by chance, takes the emissives' and the sky's light for all.
+		shorts += part_pos[at].w;
+		if (part_pos[at].w > 0.0 && rng() * shorts < part_pos[at].w) {
+			short_pos = part_pos[at].xyz;
+			short_n = part_n[at].xyz;
+			short_weight = part_weight[at];
+		}
+	}
+	light /= float(RAYS);
+	near /= float(RAYS);
+	// For a short hit, as a bounce: the emissives' light (all of them, lit as lights too: no shading of Godot's there) and
+	// the sky's, a ray each, a thread each.
+	vec3 bounced = vec3(0.0);
+	if (shorts > 0.0 && thread < 2) {
+		rng_state ^= hash_u(uint(thread) + 1u);
+		int emissives = int(f.reflect.z);
+		vec3 o;
+		vec3 d;
+		float reach = 0.0;
+		vec3 carried;
+		if (thread == 0 && emissives > 0) {
+			int i;
+			vec3 l;
+			float dist;
+			carried = emissive_candidate(short_pos, short_n, vec2(rng(), rng()), rng(), 0, emissives, i, l, dist);
+			if (dist > 0.0) {
+				// As emissive_blocked.
+				reach = min(dist - 0.05, emissive_entry(short_pos, l, f.emit_center[i].xyz, f.emit_x[i].xyz, f.emit_y[i].xyz, f.emit_z[i].xyz, 0.05) - 0.01);
+				o = short_pos + short_n * 0.03 + l * reach;
+				d = -l;
+				carried = emissive_clamped(carried);
+			}
+		} else if (thread == 1) {
+			mat2x3 sb = across(short_n);
+			float u = rng();
+			float phi = 6.2831853 * rng();
+			d = normalize(sb[0] * (sqrt(u) * cos(phi)) + sb[1] * (sqrt(u) * sin(phi)) + short_n * sqrt(max(0.0, 1.0 - u)));
+			o = short_pos + short_n * 0.02;
+			reach = scene_exit(o, d);
+			reach = reach > f.ambient.w ? 0.0 : reach;
+			carried = background_light(d);
+			// From the sky's side, as the emissives'.
+			o += d * reach;
+			d = -d;
+		}
+		if (reach > 0.0 && !blocked(o, d, reach)) {
+			bounced = carried * short_weight * (shorts / float(RAYS));
+		}
+	}
+	part_bounced[lane] = bounced;
+	barrier();
+	if (thread != 0 || !inside) {
+		return;
+	}
+	light.rgb += part_bounced[share_of(0)] + part_bounced[share_of(1)];
+	if (any(isnan(light)) || any(isinf(light))) {
+		light = vec4(0.0);
+	}
 	imageStore(light_out, px, round_hits(light));
-	imageStore(nee_out, px, vec4(nearby, inv_dist));
+	imageStore(nee_out, px, near);
 	imageStore(age_out, px, vec4(glow ? 128.0 / 255.0 : 0.0));
 }
 )",
@@ -5813,6 +5852,8 @@ void PhysXGIView::ensure_volume(RenderingDevice *p_rd) {
 	}
 }
 
+const Size2i PT_SPLIT = Size2i(4, 2); // PASS_PT_TRACE's SPLIT
+
 void PhysXGIEffect::_dispatch(RenderingDevice *p_rd, int p_pass, const Vector<RD::Uniform> &p_uniforms, const Size2i &p_size, const void *p_push, uint32_t p_push_size, const char *p_name) {
 	Vector<RD::Uniform> uniforms = p_uniforms;
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 9, data_buffer));
@@ -6607,7 +6648,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			pt[6] = pt[7] = 0;
 		}
 		_dispatch(rd, PASS_PT_HOLD, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.accum_depth[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.pt_age[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, v.pt_nee[v.current]), sampled(7, nearest_sampler, v.accum[prev]), sampled(8, nearest_sampler, v.accum_depth[prev]), sampled(10, nearest_sampler, v.pt_age[prev]), sampled(11, nearest_sampler, v.pt_nee[prev]), sampled(12, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(13, nearest_sampler, v.pt_older[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 14, v.pt_older[v.current]) }, v.trace_size, pt, sizeof(pt));
-		_dispatch(rd, PASS_PT_TRACE, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 18, v.pt_age[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 19, v.pt_nee[v.current]), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, bright_cells) }, Size2i((v.trace_size.x + pt[4] - 1) / pt[4], (v.trace_size.y + pt[5] - 1) / pt[5]), pt, sizeof(pt));
+		_dispatch(rd, PASS_PT_TRACE, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 18, v.pt_age[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 19, v.pt_nee[v.current]), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, bright_cells) }, Size2i((v.trace_size.x + pt[4] - 1) / pt[4], (v.trace_size.y + pt[5] - 1) / pt[5]) * PT_SPLIT, pt, sizeof(pt));
 		// A pixel whose rays found a small bright spot can't stand out of its neighbors. y: the filter's reach per meter
 		// of hit distance.
 		const int32_t cap[4] = { (int32_t)Math::round(250.0f * s.filter_width), pt[1], share, 0 };
