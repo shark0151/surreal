@@ -450,6 +450,59 @@ void LightStorage::light_directional_set_sky_mode(RID p_light, RSE::LightDirecti
 	light->directional_sky_mode = p_mode;
 }
 
+void LightStorage::light_directional_set_planets(RID p_light, const PackedVector4Array &p_planets) {
+	Light *light = light_owner.get_or_null(p_light);
+	ERR_FAIL_NULL(light);
+	ERR_FAIL_COND(p_planets.size() % PLANET_VECTORS != 0);
+
+	light->planets = p_planets;
+}
+
+PackedVector4Array LightStorage::light_directional_get_planets(RID p_light) const {
+	const Light *light = light_owner.get_or_null(p_light);
+	ERR_FAIL_NULL_V(light, PackedVector4Array());
+
+	return light->planets;
+}
+
+int LightStorage::sun_planets(const PackedVector4Array &p_planets, const Vector3 &p_eye, const Vector3 &p_to_light, const Basis &p_turn, SunPlanetData *r_planets) {
+	const double SURROUNDINGS = 50000.0; // how far around the eye the light must be right, in meters
+	int count = 0;
+	for (int i = 0; i + PLANET_VECTORS <= p_planets.size() && count < MAX_SUN_PLANETS; i += PLANET_VECTORS) {
+		const Vector4 *v = p_planets.ptr() + i;
+		// In doubles: a planet's radius in a float is good to half a meter.
+		const double x = double(p_eye.x) - v[0].x;
+		const double y = double(p_eye.y) - v[0].y;
+		const double z = double(p_eye.z) - v[0].z;
+		const double distance = MAX(Math::sqrt(x * x + y * y + z * z), 1.0);
+		const double altitude = distance - v[0].w;
+		const double top = MAX(double(v[5].w), v[4].y > 0.0f ? 12.5 * v[4].z : 0.0);
+		const double away = x * p_to_light.x + y * p_to_light.y + z * p_to_light.z;
+		if (altitude > top + SURROUNDINGS) {
+			// Out of its air: it matters only when it's about in front of the light.
+			const double beside = Math::sqrt(MAX(distance * distance - away * away, 0.0));
+			if (away >= 0.0 || beside > v[0].w + top + SURROUNDINGS - 0.02 * away) {
+				continue;
+			}
+		}
+		SunPlanetData &p = r_planets[count++];
+		const Vector3 up = p_turn.xform(Vector3(x / distance, y / distance, z / distance)).normalized();
+		const auto store = [](float *r_to, const Vector4 &p_from) {
+			for (int k = 0; k < 4; k++) {
+				r_to[k] = p_from[k];
+			}
+		};
+		store(p.up, Vector4(up.x, up.y, up.z, altitude));
+		store(p.gas, Vector4(v[1].x, v[1].y, v[1].z, MAX(v[1].w, 1.0f)));
+		store(p.haze, Vector4(v[2].x, v[2].y, v[2].z, MAX(v[2].w, 1.0f)));
+		const float fog = v[4].y * v[4].z;
+		store(p.fog, Vector4(fog, fog, fog, MAX(v[4].z, 0.01f)));
+		store(p.absorbing, v[3]);
+		store(p.size, Vector4(v[0].w, MAX(v[4].x, 1.0f), top, 0.0f));
+	}
+	return count;
+}
+
 RSE::LightDirectionalSkyMode LightStorage::light_directional_get_sky_mode(RID p_light) const {
 	const Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL_V(light, RSE::LIGHT_DIRECTIONAL_SKY_MODE_LIGHT_AND_SKY);
@@ -742,7 +795,7 @@ void LightStorage::set_max_lights(const uint32_t p_max_lights) {
 	area_light_sort = memnew_arr(LightInstanceDepthSort, max_lights);
 
 	max_directional_lights = RendererSceneRender::MAX_DIRECTIONAL_LIGHTS;
-	uint32_t directional_light_buffer_size = max_directional_lights * sizeof(DirectionalLightData);
+	uint32_t directional_light_buffer_size = max_directional_lights * sizeof(DirectionalLightData) + sizeof(SunPlanetsData);
 	directional_lights = memnew_arr(DirectionalLightData, max_directional_lights);
 	directional_light_buffer = RD::get_singleton()->uniform_buffer_create(directional_light_buffer_size);
 }
@@ -760,6 +813,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 	spot_light_count = 0;
 	area_light_count = 0;
 	uint32_t directional_contact_shadows_count = 0;
+	SunPlanetsData sun;
 
 	r_directional_light_soft_shadows = false;
 
@@ -787,6 +841,11 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 				light_data.direction[0] = direction.x;
 				light_data.direction[1] = direction.y;
 				light_data.direction[2] = direction.z;
+
+				if (!light->planets.is_empty() && sun.count == 0) {
+					sun.light = r_directional_light_count;
+					sun.count = sun_planets(light->planets, p_camera_transform.origin, light_transform.basis.get_column(2).normalized(), inverse_transform.basis.orthonormalized(), sun.planets);
+				}
 
 				float sign = light->negative ? -1 : 1;
 
@@ -1300,6 +1359,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 
 	if (r_directional_light_count) {
 		RD::get_singleton()->buffer_update(directional_light_buffer, 0, sizeof(DirectionalLightData) * r_directional_light_count, directional_lights);
+		RD::get_singleton()->buffer_update(directional_light_buffer, sizeof(DirectionalLightData) * max_directional_lights, sizeof(SunPlanetsData), &sun);
 	}
 }
 

@@ -180,6 +180,7 @@ layout(constant_id = 2) const bool sc_emulate_point_size = false;
 /* Set 0: Base Pass (never changes) */
 
 #include "../light_data_inc.glsl"
+#include "../sun_planets_inc.glsl"
 
 layout(set = 0, binding = 2) uniform sampler shadow_sampler;
 
@@ -225,6 +226,9 @@ reflections;
 
 layout(set = 0, binding = 7, std140) uniform DirectionalLights {
 	DirectionalLightData data[MAX_DIRECTIONAL_LIGHT_DATA_STRUCTS];
+	SunPlanet planets[MAX_SUN_PLANETS]; // between the camera's surroundings and light planets_light
+	uint planets_light;
+	uint planet_count;
 }
 directional_lights;
 

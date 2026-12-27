@@ -2146,6 +2146,15 @@
 				If [code]true[/code], this directional light will blend between shadow map splits resulting in a smoother transition between them. Equivalent to [member DirectionalLight3D.directional_shadow_blend_splits].
 			</description>
 		</method>
+		<method name="light_directional_set_planets">
+			<return type="void" />
+			<param index="0" name="light" type="RID" />
+			<param index="1" name="planets" type="PackedVector4Array" />
+			<description>
+				Sets the planets that dim a sun: at each point drawn, what their air and fog leave of its light, and nothing behind their ground. Give the light its color and lux above the air. Forward+ only. An empty array removes them.
+				Each planet takes 9 vectors, in meters, with optical depths straight up from the ground: its center and radius; its gas and the height over which it thins out to 37%; its haze and the same; a layer that only absorbs light and the altitude where it's thickest; how far above and below that it ends, the fog's density on the ground, the height over which the fog thins out to 37% and its anisotropy; the fog's color and the top of the air (0: none); the light the sky gives the ground, over the sun's above the air; the ground's albedo; what the air without the fog leaves of the sun's light on the ground.
+			</description>
+		</method>
 		<method name="light_directional_set_shadow_mode">
 			<return type="void" />
 			<param index="0" name="light" type="RID" />

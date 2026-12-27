@@ -11,6 +11,15 @@
 		<link title="3D lights and shadows">$DOCS_URL/tutorials/3d/lights_and_shadows.html#directional-light</link>
 		<link title="Faking global illumination">$DOCS_URL/tutorials/3d/global_illumination/faking_global_illumination.html</link>
 	</tutorials>
+	<methods>
+		<method name="set_planets">
+			<return type="void" />
+			<param index="0" name="planets" type="PackedVector4Array" />
+			<description>
+				The planets whose air, fog and ground dim or hide this light. See [method RenderingServer.light_directional_set_planets].
+			</description>
+		</method>
+	</methods>
 	<members>
 		<member name="directional_shadow_blend_splits" type="bool" setter="set_blend_splits" getter="is_blend_splits_enabled" default="false">
 			If [code]true[/code], shadow detail is sacrificed in exchange for smoother transitions between splits. Enabling shadow blend splitting also has a moderate performance cost. This is ignored when [member directional_shadow_mode] is [constant SHADOW_ORTHOGONAL].

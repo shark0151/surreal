@@ -197,6 +197,7 @@ public:
 	bool is_blend_splits_enabled() const;
 
 	void set_sky_mode(SkyMode p_mode);
+	void set_planets(const PackedVector4Array &p_planets);
 	SkyMode get_sky_mode() const;
 
 	DirectionalLight3D();

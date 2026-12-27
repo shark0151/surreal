@@ -2837,11 +2837,18 @@ void fragment_shader(in SceneData scene_data) {
 
 			float sin_size = sc_use_directional_soft_shadows() ? directional_lights.data[i].size : 0.0;
 
+			vec3 light_color = directional_lights.data[i].color * directional_lights.data[i].energy;
+			if (i == directional_lights.planets_light) {
+				for (uint k = 0; k < directional_lights.planet_count; k++) {
+					light_color *= sun_past_planet(directional_lights.planets[k], vertex, directional_lights.data[i].direction, directional_lights.data[i].size);
+				}
+			}
+
 			light_compute(normal, directional_lights.data[i].direction, normalize(view), sin_size,
 #ifndef DEBUG_DRAW_PSSM_SPLITS
-					directional_lights.data[i].color * directional_lights.data[i].energy,
+					light_color,
 #else
-					directional_lights.data[i].color * directional_lights.data[i].energy * tint,
+					light_color * tint,
 #endif
 					true, shadow, f0, roughness, metallic, directional_lights.data[i].specular, albedo, alpha, screen_uv, energy_compensation,
 #ifdef LIGHT_BACKLIGHT_USED
