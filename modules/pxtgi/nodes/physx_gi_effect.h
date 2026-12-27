@@ -109,14 +109,15 @@ public:
 	RID volume_filtered[VOLUME_LEVELS * 2]; // PASS_VOLUME_FILTER's: light, then direction (what's published)
 	// The volumetric fog PXTGI provides (RenderSceneBuffersRD::provided_fog): PASS_FOG's screen texels (fog_raw, a
 	// fog_scale pixel square each, and their surfaces' depth fog_depth), evened out by PASS_FOG_BLUR (fog_screen); and its
-	// map, a column per FOG_MAP_SCALE pixel square. Screen and depth by current, last frame's kept (fog_drawn) for taking
-	// its fog out of last frame's image.
+	// map, a column per FOG_MAP_SCALE pixel square (fog_map_raw, evened out by PASS_FOG_MAP_BLUR: fog_map). Screen and
+	// depth by current, last frame's kept (fog_drawn) for taking its fog out of last frame's image.
 	int fog_scale = 4;
 	static constexpr int FOG_MAP_SCALE = 16;
 	static constexpr int FOG_MAP_SLICES = 32;
 	RID fog_raw;
 	RID fog_screen[2];
 	RID fog_depth[2];
+	RID fog_map_raw;
 	RID fog_map;
 	Size2i fog_size;
 	bool fog_drawn[2] = {};
@@ -299,6 +300,7 @@ private:
 		PASS_FOG_BLUR,
 		PASS_VOLUME_FILTER,
 		PASS_ALONG,
+		PASS_FOG_MAP_BLUR,
 		PASS_COUNT,
 	};
 	static constexpr uint32_t REFERENCE_PATHS = 4096; // per pixel, then the reference stops tracing

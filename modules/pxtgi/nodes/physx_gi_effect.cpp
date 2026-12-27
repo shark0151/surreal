@@ -2078,7 +2078,7 @@ float ray_weight(vec3 x, vec3 dir, vec3 n, float bright_share, vec3 h, vec3 hn, 
 }
 )";
 
-const char *SHADERS[19] = {
+const char *SHADERS[20] = {
 	// PASS_ATROUS: one pass of an edge-aware a-trous filter (3x3 taps, spaced by the pass's step) over neighbors on the
 	// same surface (the same plane, facing the same way), within a reach set by how far what lights the texel is: a
 	// fraction of its rays' harmonic mean hit distance, as an irradiance cache sizes a record's reach. Light from far away
@@ -5199,9 +5199,64 @@ void main() {
 	imageStore(light_out, px, round_hits(sum / weights));
 }
 )",
+	// PASS_FOG_MAP_BLUR: PASS_FOG's map evened out like its screen texels, slice by slice: each column blended with the
+	// 5 x 5 around, one that ends short of the slice (at a surface in front of it) as far as it reaches into it.
+	R"(
+#[compute]
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 4) in;
+@COMMON@
+layout(set = 0, binding = 0) uniform sampler2D depth_tex;
+layout(set = 0, binding = 1) uniform sampler3D map_in;
+layout(rgba16f, set = 0, binding = 2) uniform restrict writeonly image3D map_out;
+layout(push_constant, std430) uniform Params {
+	ivec4 size; // xyz: the map's; the groups go through its slices four at a time, then on down its rows
+	vec4 fog; // as PASS_FOG's
+}
+pc;
+
+const int SIDE = 8 + 4; // the group's columns and two around
+shared float s_surface[SIDE * SIDE]; // the depth of the surface each column ends at
+
+float slice_depth(int k) {
+	return k < 0 ? 0.0 : pc.fog.z * pow((float(k) + 0.5) / float(pc.size.z), pc.fog.w);
+}
+
+void main() {
+	int layers = pc.size.z / 4;
+	ivec2 base = ivec2(gl_WorkGroupID.x, int(gl_WorkGroupID.y) / layers) * 8;
+	int li = int(gl_LocalInvocationIndex);
+	if (li < SIDE * SIDE) {
+		ivec2 q = clamp(base + ivec2(li % SIDE, li / SIDE) - 2, ivec2(0), pc.size.xy - 1);
+		// As fog_column's.
+		vec2 px = (vec2(q) + 0.5) / vec2(pc.size.xy) * vec2(f.sizes.xy);
+		float depth = texelFetch(depth_tex, clamp(ivec2(px), ivec2(0), f.sizes.xy - 1), 0).r;
+		s_surface[li] = depth > 0.0 ? linear_depth(depth, f.clip.x, f.clip.y) : pc.fog.z;
+	}
+	barrier();
+	ivec2 l = ivec2(gl_LocalInvocationID.xy);
+	ivec3 t = ivec3(base + l, int(gl_WorkGroupID.y) % layers * 4 + int(gl_LocalInvocationID.z));
+	if (any(greaterThanEqual(t, pc.size.xyz))) {
+		return;
+	}
+	float from = slice_depth(t.z - 1);
+	float to = slice_depth(t.z);
+	vec4 sum = vec4(0.0);
+	float weights = 0.0;
+	for (int k = 0; k < 25; k++) {
+		ivec2 o = ivec2(k % 5, k / 5);
+		vec2 w2 = mix(vec2(2.0), vec2(1.0), vec2(equal(abs(o - 2), ivec2(2))));
+		float reached = clamp((s_surface[(l.y + o.y) * SIDE + l.x + o.x] - from) / (to - from), 0.001, 1.0);
+		float w = w2.x * w2.y * reached;
+		sum += texelFetch(map_in, ivec3(clamp(t.xy + o - 2, ivec2(0), pc.size.xy - 1), t.z), 0) * w;
+		weights += w;
+	}
+	imageStore(map_out, t, sum / weights);
+}
+)",
 };
 
-const char *PASS_NAMES[19] = { "atrous", "reflect", "reflect temporal", "cache", "resolve", "reflect filter", "reference", "shadow", "shadow filter", "shadow prefilter", "bright", "pt trace", "cap", "pt hold", "volume", "fog", "fog blur", "volume filter", "along" };
+const char *PASS_NAMES[20] = { "atrous", "reflect", "reflect temporal", "cache", "resolve", "reflect filter", "reference", "shadow", "shadow filter", "shadow prefilter", "bright", "pt trace", "cap", "pt hold", "volume", "fog", "fog blur", "volume filter", "along", "fog map blur" };
 
 struct FrameData {
 	float view_to_world[16];
@@ -5500,7 +5555,7 @@ void PhysXGIView::free_data() {
 	if (rd == nullptr) {
 		return;
 	}
-	for (RID *r : { &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &filtered[0], &filtered[1], &guide, &fill_reach, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &front_reflect_trace, &front_reflect_accum[0], &front_reflect_accum[1], &front_reflect_depth[0], &front_reflect_depth[1], &front_reflect_filtered[0], &front_reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &shadow_raw, &shadow_sums, &shadow_guide[0], &shadow_guide[1], &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1], &pt_older[0], &pt_older[1], &volume_probes, &volume_pasts, &volume_light[0], &volume_light[1], &volume_light[2], &volume_direction[0], &volume_direction[1], &volume_direction[2], &volume_shadow[0], &volume_shadow[1], &volume_shadow[2], &volume_reach[0], &volume_reach[1], &volume_reach[2], &volume_filtered[0], &volume_filtered[1], &volume_filtered[2], &volume_filtered[3], &volume_filtered[4], &volume_filtered[5], &fog_raw, &fog_screen[0], &fog_screen[1], &fog_depth[0], &fog_depth[1], &fog_map, &sun_map }) {
+	for (RID *r : { &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &filtered[0], &filtered[1], &guide, &fill_reach, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &front_reflect_trace, &front_reflect_accum[0], &front_reflect_accum[1], &front_reflect_depth[0], &front_reflect_depth[1], &front_reflect_filtered[0], &front_reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &shadow_raw, &shadow_sums, &shadow_guide[0], &shadow_guide[1], &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1], &pt_older[0], &pt_older[1], &volume_probes, &volume_pasts, &volume_light[0], &volume_light[1], &volume_light[2], &volume_direction[0], &volume_direction[1], &volume_direction[2], &volume_shadow[0], &volume_shadow[1], &volume_shadow[2], &volume_reach[0], &volume_reach[1], &volume_reach[2], &volume_filtered[0], &volume_filtered[1], &volume_filtered[2], &volume_filtered[3], &volume_filtered[4], &volume_filtered[5], &fog_raw, &fog_screen[0], &fog_screen[1], &fog_depth[0], &fog_depth[1], &fog_map_raw, &fog_map, &sun_map }) {
 		if (r->is_valid()) {
 			rd->free_rid(*r);
 			*r = RID();
@@ -6236,7 +6291,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			const Size2i fog_size((size.x + scale - 1) / scale, (size.y + scale - 1) / scale);
 			const Size2i map_size((size.x + map_scale - 1) / map_scale, (size.y + map_scale - 1) / map_scale);
 			if (v.fog_raw.is_null() || v.fog_size != fog_size) {
-				for (RID *r : { &v.fog_raw, &v.fog_screen[0], &v.fog_screen[1], &v.fog_depth[0], &v.fog_depth[1], &v.fog_map }) {
+				for (RID *r : { &v.fog_raw, &v.fog_screen[0], &v.fog_screen[1], &v.fog_depth[0], &v.fog_depth[1], &v.fog_map_raw, &v.fog_map }) {
 					if (r->is_valid()) {
 						rd->free_rid(*r);
 					}
@@ -6258,6 +6313,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 				tf.width = map_size.x;
 				tf.height = map_size.y;
 				tf.depth = PhysXGIView::FOG_MAP_SLICES;
+				v.fog_map_raw = rd->texture_create(tf, RD::TextureView());
 				v.fog_map = rd->texture_create(tf, RD::TextureView());
 				v.fog_size = fog_size;
 			}
@@ -6301,7 +6357,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 				}
 				memcpy(&march.base[i][3], &volume.spacing[i], sizeof(float));
 			}
-			Vector<RD::Uniform> fog_uniforms = { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 30, v.fog_raw), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 31, v.fog_depth[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 32, v.fog_map) };
+			Vector<RD::Uniform> fog_uniforms = { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 30, v.fog_raw), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 31, v.fog_depth[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 32, v.fog_map_raw) };
 			for (int i = 0; i < PhysXGIView::VOLUME_LEVELS; i++) {
 				fog_uniforms.push_back(sampled(40 + i, nearest_sampler, v.volume_filtered[i]));
 				fog_uniforms.push_back(sampled(46 + i, nearest_sampler, v.volume_reach[i]));
@@ -6341,6 +6397,12 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			// The map pass's groups hold four columns of 16 threads, two slices each.
 			static_assert(PhysXGIView::FOG_MAP_SLICES == 32);
 			_dispatch(rd, PASS_FOG, fog_uniforms, Size2i((map_size.x + 3) / 4 * 8, map_size.y * 8), &march, sizeof(march));
+			struct {
+				int32_t size[4];
+				float fog[4];
+			} map_blur = { { map_size.x, map_size.y, PhysXGIView::FOG_MAP_SLICES, 0 }, { density, march.fog[1], length, spread } };
+			// Its groups are 8 x 8 columns and 4 slices, the slices' groups counted along y too.
+			_dispatch(rd, PASS_FOG_MAP_BLUR, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, v.fog_map_raw), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, v.fog_map) }, Size2i(map_size.x, (map_size.y + 7) / 8 * (PhysXGIView::FOG_MAP_SLICES / 4) * 8), &map_blur, sizeof(map_blur));
 			const int32_t blur[4] = { fog_size.x, fog_size.y, 0, 0 };
 			_dispatch(rd, PASS_FOG_BLUR, { sampled(0, nearest_sampler, v.fog_raw), sampled(1, nearest_sampler, v.fog_depth[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, v.fog_screen[v.current]) }, fog_size, blur, sizeof(blur));
 			v.fog_drawn[v.current] = true;
