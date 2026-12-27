@@ -789,7 +789,7 @@
 			Represents the size of the [enum Flags] enum.
 		</constant>
 		<constant name="DIFFUSE_BURLEY" value="0" enum="DiffuseMode">
-			Default diffuse scattering algorithm.
+			Default diffuse scattering algorithm. Rough surfaces scatter more light back toward its source, and give back exactly their albedo's share of the light at every angle (energy-preserving Oren-Nayar).
 		</constant>
 		<constant name="DIFFUSE_LAMBERT" value="1" enum="DiffuseMode">
 			Diffuse scattering ignores roughness.

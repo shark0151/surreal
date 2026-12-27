@@ -813,7 +813,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 
 				float size = light->param[RSE::LIGHT_PARAM_SIZE];
 
-				light_data.size = 1.0 - Math::cos(Math::deg_to_rad(size)); //angle to cosine offset
+				light_data.size = Math::sin(Math::deg_to_rad(MIN(size, 180.0f)) * 0.5f); // the sine of its angular radius
 
 				light_data.shadow_opacity = (p_using_shadows && light->shadow && !light->traced_shadow)
 						? light->param[RSE::LIGHT_PARAM_SHADOW_OPACITY]

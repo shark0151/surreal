@@ -27,6 +27,54 @@ half D_GGX(half NoH, half roughness, hvec3 n, hvec3 h) {
 	return saturateHalf(d);
 }
 
+// Of the light a sphere light would give a surface facing it, the share it gives one it stands at this cosine to: N.L
+// while all of it is above the horizon, then what the part above it gives. sin_size: the sine of its angular radius.
+// Snyder, "Area Light Sources for Real-Time Graphics", 1996.
+float sphere_light_NdotL(float NdotL, float sin_size) {
+	float s2 = sin_size * sin_size;
+	if (NdotL * NdotL >= s2) {
+		return max(NdotL, 0.0);
+	}
+	float t = NdotL / sin_size;
+	if (s2 < 0.01) {
+		// Small, it is a flat disk (the form below loses its digits).
+		return sin_size * (t * acos(-t) + sqrt(1.0 - t * t) * (2.0 + t * t) / 3.0) / M_PI;
+	}
+	float sin_theta = sqrt(1.0 - NdotL * NdotL);
+	float x = sqrt(1.0 / s2 - 1.0);
+	float y = clamp(-x * NdotL / sin_theta, -1.0, 1.0);
+	float q = sin_theta * sqrt(1.0 - y * y);
+	return max(NdotL * acos(y) - x * q + atan(q, x) / s2, 0.0) / M_PI;
+}
+
+// The part of a sphere light above the horizon, taken as a light of its own: how much of it that is, and in l and
+// sin_size the way toward that part's middle and its size.
+float sphere_light_seen(vec3 n, inout vec3 l, inout float sin_size) {
+	float t = clamp(dot(n, l) / sin_size, -1.0, 1.0);
+	float share = max(0.5 + (t * sqrt(1.0 - t * t) + asin(t)) / M_PI, 1e-4);
+	l = normalize(l + n * (0.5 * sin_size * (1.0 - t)));
+	sin_size *= sqrt(share);
+	return share;
+}
+
+// How far the half vector h toward a sphere light's middle moves over the light, as slopes, squared.
+float sphere_light_slope2(float sin_size, float VdotH, float NdotH) {
+	return sin_size * sin_size / ((1.0 + sqrt(1.0 - sin_size * sin_size)) * 2.0 * max(VdotH, 1e-3) * pow(max(NdotH, 1e-3), 3.0));
+}
+
+// D_GGX averaged over a sphere light. In slopes GGX is an even spread over a sphere seen in stereographic projection, so
+// what a disk of them holds (the light's, slope2 wide around h) is a spherical cap: a closed form.
+half D_GGX_sphere(half roughness, hvec3 n, hvec3 h, float slope2, float sin_size) {
+	vec3 NxH = cross(vec3(n), vec3(h));
+	float NdotH = max(dot(vec3(n), vec3(h)), 1e-3);
+	float NdotH2 = NdotH * NdotH;
+	float a2 = max(float(roughness) * float(roughness), 1e-7);
+	float p = a2 + dot(NxH, NxH) / NdotH2 - slope2;
+	float q = sqrt(p * p + 4.0 * a2 * slope2);
+	float d = p > 0.0 ? 2.0 * a2 / (q * (q + p)) : (q - p) / (2.0 * slope2 * q);
+	return saturateHalf(d * 2.0 / ((1.0 + sqrt(1.0 - sin_size * sin_size)) * M_PI * NdotH2 * NdotH2));
+}
+
 #ifdef LIGHT_TRANSMITTANCE_USED
 #ifdef SSS_MODE_SKIN
 hvec3 SSS_skin(half NdotL, half transmittance_depth, half transmittance_z, half transmittance_boost, hvec4 transmittance_color, hvec3 light_color) {
@@ -73,6 +121,24 @@ half V_GGX_anisotropic(half alpha_x, half alpha_y, half TdotV, half TdotL, half 
 	return saturateHalf(v);
 }
 
+// Rough matte surfaces: the energy-preserving Oren-Nayar BRDF (Portsmouth, Kutz and Hill, "EON: A Practical
+// Energy-Preserving Rough Diffuse BRDF", 2025) of a white one, multiplied by the albedo later: that is then the share of
+// light given back seen from anywhere, as the ambient and bounce light take it. Its roughness is fitted to a GGX
+// surface of matte facets. s: L.V - N.L * N.V.
+float EON_albedo(float mu, float r) {
+	float m = 1.0 - mu;
+	return (1.0 + r * m * (0.0571085289 + m * (0.491881867 + m * (-0.332181442 + m * 0.0714429953)))) / (1.0 + 0.2877934 * r);
+}
+
+float diffuse_EON(float NdotL, float NdotV, float s, float roughness) {
+	float a = roughness * roughness;
+	float r = a * (1.0 - 0.37 * a);
+	float A = 1.0 / (1.0 + 0.2877934 * r);
+	float once = A * (1.0 + r * (s > 0.0 ? s / max(max(NdotL, NdotV), 1e-4) : s));
+	float again = (1.0 - EON_albedo(NdotV, r)) * (1.0 - EON_albedo(NdotL, r)) / max(1.0 - A * (1.0 + 0.0724882 * r), 1e-6);
+	return (once + again) / M_PI;
+}
+
 half SchlickFresnel(half u) {
 	half m = half(1.0) - u;
 	half m2 = m * m;
@@ -98,7 +164,7 @@ hvec3 f0_Clear_Coat_To_Surface(hvec3 f0) {
 	return clamp(f0 * (f0 * (half(0.941892) - half(0.263008) * f0) + half(0.346479)) - half(0.0285998), half(0.0), half(1.0));
 }
 
-void light_compute(hvec3 N, hvec3 L, hvec3 V, half A, hvec3 light_color, bool is_directional, half attenuation, hvec3 f0, half roughness, half metallic, half specular_amount, hvec3 albedo, inout half alpha, vec2 screen_uv, hvec3 energy_compensation,
+void light_compute(hvec3 N, hvec3 L, hvec3 V, half sin_size, hvec3 light_color, bool is_directional, half attenuation, hvec3 f0, half roughness, half metallic, half specular_amount, hvec3 albedo, inout half alpha, vec2 screen_uv, hvec3 energy_compensation,
 #ifdef LIGHT_BACKLIGHT_USED
 		hvec3 backlight,
 #endif
@@ -174,7 +240,7 @@ void light_compute(hvec3 N, hvec3 L, hvec3 V, half A, hvec3 light_color, bool is
 	diffuse_light = hvec3(diffuse_light_highp);
 	specular_light = hvec3(specular_light_highp);
 #else // !LIGHT_CODE_USED
-	half NdotL = min(A + dot(N, L), half(1.0));
+	half NdotL = min(dot(N, L), half(1.0));
 	half cNdotV = max(dot(N, V), half(1e-4));
 
 #ifdef LIGHT_TRANSMITTANCE_USED
@@ -198,18 +264,31 @@ void light_compute(hvec3 N, hvec3 L, hvec3 V, half A, hvec3 light_color, bool is
 	// We skip checking on attenuation on directional lights to avoid a branch that is not as beneficial for directional lights as the other ones.
 	if (is_directional || attenuation > HALF_FLT_MIN) {
 		half cNdotL = max(NdotL, half(0.0));
-#if defined(DIFFUSE_BURLEY) || defined(SPECULAR_SCHLICK_GGX) || defined(LIGHT_CLEARCOAT_USED)
-		hvec3 H = normalize(V + L);
-		half cLdotH = clamp(A + dot(L, H), half(0.0), half(1.0));
+		bool sized = sin_size > half(0.0); // a sphere light, or a sun
+		if (sized) {
+			cNdotL = half(sphere_light_NdotL(float(NdotL), float(sin_size)));
+		}
+#if defined(SPECULAR_SCHLICK_GGX) || defined(LIGHT_CLEARCOAT_USED)
+		hvec3 L_seen = L; // toward the middle of what the surface sees of it
+		float seen_size = float(sin_size);
+		half seen = half(1.0);
+		if (sized) {
+			vec3 middle = vec3(L);
+			seen = half(sphere_light_seen(vec3(N), middle, seen_size));
+			L_seen = hvec3(middle);
+		}
+		hvec3 H = normalize(V + L_seen);
+		half cLdotH = clamp(dot(L_seen, H), half(0.0), half(1.0));
 #endif
 
 #if defined(LIGHT_CLEARCOAT_USED)
 		// Clearcoat ignores normal_map, use vertex normal instead
-		half ccNdotL = clamp(A + dot(vertex_normal, L), half(0.0), half(1.0));
-		half ccNdotH = clamp(A + dot(vertex_normal, H), half(0.0), half(1.0));
+		half ccNdotL = sized ? half(sphere_light_NdotL(float(dot(vertex_normal, L)), float(sin_size))) : clamp(dot(vertex_normal, L), half(0.0), half(1.0));
+		half ccNdotH = clamp(dot(vertex_normal, H), half(0.0), half(1.0));
 		half cLdotH5 = SchlickFresnel(cLdotH);
 
-		half Dr = D_GGX(ccNdotH, half(mix(half(0.001), half(0.1), clearcoat_roughness)), vertex_normal, H);
+		half cc_alpha = half(mix(half(0.001), half(0.1), clearcoat_roughness));
+		half Dr = sized ? D_GGX_sphere(cc_alpha, vertex_normal, H, sphere_light_slope2(seen_size, float(cLdotH), float(ccNdotH)), seen_size) : D_GGX(ccNdotH, cc_alpha, vertex_normal, H);
 		half Gr = V_Kelemen(cLdotH);
 		half Fr = mix(half(0.04), half(1.0), cLdotH5) * clearcoat;
 		cc_attenuation = half(1.0) - Fr;
@@ -230,12 +309,8 @@ void light_compute(hvec3 N, hvec3 L, hvec3 V, half A, hvec3 light_color, bool is
 			diffuse_brdf_NL = smoothstep(-roughness, max(roughness, half(0.01)), NdotL) * half(1.0 / M_PI);
 
 #elif defined(DIFFUSE_BURLEY)
-			{
-				half FD90_minus_1 = half(2.0) * cLdotH * cLdotH * roughness - half(0.5);
-				half FdV = half(1.0) + FD90_minus_1 * SchlickFresnel(cNdotV);
-				half FdL = half(1.0) + FD90_minus_1 * SchlickFresnel(cNdotL);
-				diffuse_brdf_NL = half(1.0 / M_PI) * FdV * FdL * cNdotL;
-			}
+			// Named after the BRDF it was: Burley's gives back up to half as much light again as arrives.
+			diffuse_brdf_NL = half(diffuse_EON(float(cNdotL), float(cNdotV), float(dot(L, V)) - float(NdotL) * float(cNdotV), float(roughness)) * float(cNdotL));
 #else
 			// lambert
 			diffuse_brdf_NL = cNdotL * half(1.0 / M_PI);
@@ -250,7 +325,9 @@ void light_compute(hvec3 N, hvec3 L, hvec3 V, half A, hvec3 light_color, bool is
 
 		if (roughness > half(0.0)) {
 #if defined(SPECULAR_SCHLICK_GGX)
-			half cNdotH = clamp(A + dot(N, H), half(0.0), half(1.0));
+			half cNdotH = clamp(dot(N, H), half(0.0), half(1.0));
+			half spec_NdotL = max(dot(N, L_seen), half(0.0));
+			float slope2 = sized ? sphere_light_slope2(seen_size, float(cLdotH), float(cNdotH)) : 0.0;
 #endif
 			// Apply specular light.
 			// FIXME: roughness == 0 should not disable specular light entirely
@@ -270,15 +347,16 @@ void light_compute(hvec3 N, hvec3 L, hvec3 V, half A, hvec3 light_color, bool is
 			half alpha_ggx = roughness * roughness;
 #if defined(LIGHT_ANISOTROPY_USED)
 			half aspect = sqrt(half(1.0) - anisotropy * half(0.9));
-			half ax = alpha_ggx / aspect;
-			half ay = alpha_ggx * aspect;
+			// Blurred by the light's size.
+			half ax = half(sqrt(float(alpha_ggx / aspect) * float(alpha_ggx / aspect) + slope2));
+			half ay = half(sqrt(float(alpha_ggx * aspect) * float(alpha_ggx * aspect) + slope2));
 			half XdotH = dot(T, H);
 			half YdotH = dot(B, H);
 			half D = D_GGX_anisotropic(cNdotH, ax, ay, XdotH, YdotH);
-			half G = V_GGX_anisotropic(ax, ay, dot(T, V), dot(T, L), dot(B, V), dot(B, L), cNdotV, cNdotL);
+			half G = V_GGX_anisotropic(ax, ay, dot(T, V), dot(T, L_seen), dot(B, V), dot(B, L_seen), cNdotV, spec_NdotL);
 #else // LIGHT_ANISOTROPY_USED
-			half D = D_GGX(cNdotH, alpha_ggx, N, H);
-			half G = V_GGX(cNdotL, cNdotV, alpha_ggx);
+			half D = sized ? D_GGX_sphere(alpha_ggx, N, H, slope2, seen_size) : D_GGX(cNdotH, alpha_ggx, N, H);
+			half G = V_GGX(spec_NdotL, cNdotV, alpha_ggx);
 #endif // LIGHT_ANISOTROPY_USED
 	   // F
 #if !defined(LIGHT_CLEARCOAT_USED)
@@ -288,7 +366,7 @@ void light_compute(hvec3 N, hvec3 L, hvec3 V, half A, hvec3 light_color, bool is
 			// https://google.github.io/filament/Filament.html#lighting/occlusion/specularocclusion
 			half f90 = clamp(dot(f0, hvec3(50.0 * 0.33)), metallic, half(1.0));
 			hvec3 F = f0 + (f90 - f0) * cLdotH5;
-			hvec3 specular_brdf_NL = energy_compensation * cNdotL * D * F * G;
+			hvec3 specular_brdf_NL = energy_compensation * seen * spec_NdotL * D * F * G;
 			specular_light += specular_brdf_NL * light_color * attenuation * cc_attenuation * specular_amount;
 #endif
 		}
@@ -488,12 +566,10 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	float light_length = length(light_rel_vec);
 	half omni_attenuation = get_omni_attenuation(light_length, omni_lights.data[idx].inv_radius, omni_lights.data[idx].attenuation);
 
-	// Compute size.
+	// The sine of its angular radius.
 	half size = half(0.0);
 	if (sc_use_light_soft_shadows() && omni_lights.data[idx].size > 0.0) {
-		half t = half(omni_lights.data[idx].size / max(0.001, light_length));
-		size = half(1.0) / sqrt(half(1.0) + t * t);
-		size = max(half(1.0) - size, half(0.0));
+		size = half(min(omni_lights.data[idx].size / max(0.001, light_length), 1.0));
 	}
 
 	half shadow = half(1.0);
@@ -803,12 +879,10 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	float spot_rim = max(1e-4, (1.0 - scos) / (1.0 - cone_angle));
 	spot_attenuation *= half(1.0 - pow(spot_rim, spot_lights.data[idx].cone_attenuation));
 
-	// Compute size.
+	// The sine of its angular radius.
 	half size = half(0.0);
 	if (sc_use_light_soft_shadows() && spot_lights.data[idx].size > 0.0) {
-		half t = half(spot_lights.data[idx].size / max(0.001, light_length));
-		size = half(1.0) / sqrt(half(1.0) + t * t);
-		size = max(half(1.0) - size, half(0.0));
+		size = half(min(spot_lights.data[idx].size / max(0.001, light_length), 1.0));
 	}
 
 	half shadow = half(1.0);
