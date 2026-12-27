@@ -63,6 +63,7 @@ class PXTGI3D : public Node3D {
 	static constexpr int DEBUG_SHADOW_MASK = 7; // the traced shadows (every light's multiplied), drawn as GI Only is
 	bool gi_only_drawn = false; // the viewport shows its GI buffer for the GI Only debug mode
 	int debug_view = 0;
+	bool measure_passes = false;
 	// The cache view's overlay (an internal child, drawn over everything).
 	MeshInstance3D *debug_mesh = nullptr; // in the editor
 	Ref<ImmediateMesh> debug_lines;
@@ -348,6 +349,8 @@ public:
 	float get_traced_mesh_full_distance() const { return traced_mesh_full_distance; }
 	void set_debug(int p_value) { debug = p_value; }
 	int get_debug() const { return debug; }
+	void set_measure_passes(bool p_value) { measure_passes = p_value; }
+	bool get_measure_passes() const { return measure_passes; }
 	void set_debug_view(int p_value);
 	int get_debug_view() const { return debug_view; }
 	void reset_history(bool p_cache = false);

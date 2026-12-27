@@ -60,14 +60,17 @@ public:
 	RID reflect_accum[2]; // half size: accumulated, ping-ponged
 	RID reflect_depth[2];
 	RID reflect_filtered[2]; // half size: the accumulated reflections after each filter pass (for the resolve only)
+	RID reflect_reach; // half size: how far this frame's reflection rays went
+	RID reflect_fog; // quarter size: the fog along them, and how far away their surfaces are
+	RID reflect_fog_depth;
 	// The same for the front layer (RB_SCOPE_FRONT_LAYER): the nearest lit see-through surface.
 	RID front_reflect_trace;
 	RID front_reflect_accum[2];
 	RID front_reflect_depth[2];
 	RID front_reflect_filtered[2];
-	RID reflect_reach; // half size: how far this frame's reflection rays went (the front layer's, once its turn comes)
-	RID reflect_fog; // quarter size: the fog along them, and how far away their surfaces are
-	RID reflect_fog_depth;
+	RID front_reflect_reach;
+	RID front_reflect_fog;
+	RID front_reflect_fog_depth;
 	RID unlit[2]; // frame size: which pixels showed an unlit material (1), written by the resolve; ping-ponged
 	RID reference_sum; // the GI buffer's size: PXTGI3D path_traced_reference's paths summed (light, first rays that hit)
 	// Frames rendered (whose turn it is to be traced), and each pixel's frames since its light (in accum) was traced;
@@ -254,6 +257,7 @@ public:
 		bool mesh_walk = false;
 		// The debug views (PXTGI3D::debug_view): 0 off, 2 the radiance cache's cells around the camera, 3 the stats.
 		int debug_view = 0;
+		bool measure_passes = false; // PXTGI3D measure_passes: the passes run one by one, each timed
 		// Bumped by PXTGI3D::reset_history (a camera cut): every view drops its history; cache_reset also empties the
 		// radiance cache.
 		uint32_t history_serial = 0;
@@ -284,6 +288,17 @@ private:
 	static uint32_t debug_stats[STAT_COUNT];
 	static uint64_t debug_stat_serial;
 
+	// When a pass runs: a stage's passes all at once, after the stages before. In the filters' the chains go side by side:
+	// the GI's, the reflections', the volume's and the fog's.
+	enum Stage {
+		STAGE_CACHE, // the cache's rays, the shadows', the fog's sun map; the GI's held pixels
+		STAGE_BRIGHT, // the bright list
+		STAGE_TRACE, // the volume's, the GI's and the reflections' rays; the shadows' sums
+		STAGE_FILTER, // six: the filters, and the fog's marches in the second
+		STAGE_RESOLVE = STAGE_FILTER + 6,
+		STAGE_REFERENCE,
+		STAGE_COUNT,
+	};
 	enum Pass {
 		PASS_ATROUS,
 		PASS_REFLECT,
@@ -355,7 +370,21 @@ private:
 	void _read_debug_cells(RenderingDevice *p_rd, const Vector3 &p_camera);
 
 	bool _ensure(RenderingDevice *p_rd);
-	void _dispatch(RenderingDevice *p_rd, int p_pass, const Vector<RD::Uniform> &p_uniforms, const Size2i &p_size, const void *p_push, uint32_t p_push_size, const char *p_name = nullptr); // p_name: its timestamp's, the pass's unless given
+	// The frame's passes, collected by _dispatch, then run by stage. The passes of a stage run at the same time: none may
+	// use what another one of them writes (the cache's cells excepted: their passes claim and read them atomically).
+	struct Dispatch {
+		int stage = 0;
+		int pass = 0;
+		const char *name = nullptr;
+		Vector<RD::Uniform> uniforms;
+		Size2i groups;
+		uint8_t push[128] = {};
+		uint32_t push_size = 0;
+	};
+	LocalVector<Dispatch> dispatches;
+
+	void _dispatch(int p_stage, int p_pass, const Vector<RD::Uniform> &p_uniforms, const Size2i &p_size, const void *p_push, uint32_t p_push_size, const char *p_name = nullptr); // p_name: its timestamp's, the pass's unless given
+	void _run_dispatches(RenderingDevice *p_rd, bool p_one_by_one); // p_one_by_one: each pass alone, with a timestamp
 	void _render(int p_callback_type, const RenderData *p_render_data);
 
 protected:

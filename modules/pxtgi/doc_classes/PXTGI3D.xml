@@ -63,6 +63,9 @@
 		<member name="max_distance" type="float" setter="set_max_distance" getter="get_max_distance" default="8.0">
 			How far reflection rays follow what is on screen (three times this, in meters) before continuing against the traced scene.
 		</member>
+		<member name="measure_passes" type="bool" setter="set_measure_passes" getter="get_measure_passes" default="false">
+			If [code]true[/code], PXTGI's passes run one after another, each with a GPU timestamp of its own (named [code]PXTGI[/code] and the pass, see [method RenderingDevice.capture_timestamp]), to compare what each costs. The frame is slower for it: otherwise the passes that don't need each other run at the same time, with a timestamp for each such group, named after its passes.
+		</member>
 		<member name="multi_bounce" type="bool" setter="set_multi_bounce" getter="get_multi_bounce" default="true">
 			If [code]true[/code], light bounces more than once: surfaces lit by bounce light pass some of it on, filling dark corners and enclosed spaces. If [code]false[/code], one bounce only, which is darker. It is usually no cheaper: with it on, the light at off-screen surfaces is kept in a radiance cache and refreshed a little each frame; with it off, every ray that leaves the screen lights what it hits from scratch, with a shadow ray to the sun and to every omni and spot light. The more lights, the more leaving it on saves (about half the cost in a level with many lights); only with few lights and a lot of moving clutter (a collapsing pile) is turning it off slightly cheaper.
 		</member>

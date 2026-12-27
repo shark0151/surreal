@@ -5724,7 +5724,7 @@ void PhysXGIView::free_data() {
 	if (rd == nullptr) {
 		return;
 	}
-	for (RID *r : { &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &filtered[0], &filtered[1], &guide, &fill_reach, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &front_reflect_trace, &front_reflect_accum[0], &front_reflect_accum[1], &front_reflect_depth[0], &front_reflect_depth[1], &front_reflect_filtered[0], &front_reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &shadow_raw, &shadow_sums, &shadow_guide[0], &shadow_guide[1], &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1], &pt_older[0], &pt_older[1], &volume_probes, &volume_pasts, &volume_light[0], &volume_light[1], &volume_light[2], &volume_direction[0], &volume_direction[1], &volume_direction[2], &volume_shadow[0], &volume_shadow[1], &volume_shadow[2], &volume_reach[0], &volume_reach[1], &volume_reach[2], &volume_filtered[0], &volume_filtered[1], &volume_filtered[2], &volume_filtered[3], &volume_filtered[4], &volume_filtered[5], &fog_raw, &fog_screen[0], &fog_screen[1], &fog_depth[0], &fog_depth[1], &fog_map_raw, &fog_map, &sun_map, &reflect_reach, &reflect_fog, &reflect_fog_depth }) {
+	for (RID *r : { &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &filtered[0], &filtered[1], &guide, &fill_reach, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &front_reflect_trace, &front_reflect_accum[0], &front_reflect_accum[1], &front_reflect_depth[0], &front_reflect_depth[1], &front_reflect_filtered[0], &front_reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &shadow_raw, &shadow_sums, &shadow_guide[0], &shadow_guide[1], &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1], &pt_older[0], &pt_older[1], &volume_probes, &volume_pasts, &volume_light[0], &volume_light[1], &volume_light[2], &volume_direction[0], &volume_direction[1], &volume_direction[2], &volume_shadow[0], &volume_shadow[1], &volume_shadow[2], &volume_reach[0], &volume_reach[1], &volume_reach[2], &volume_filtered[0], &volume_filtered[1], &volume_filtered[2], &volume_filtered[3], &volume_filtered[4], &volume_filtered[5], &fog_raw, &fog_screen[0], &fog_screen[1], &fog_depth[0], &fog_depth[1], &fog_map_raw, &fog_map, &sun_map, &reflect_reach, &reflect_fog, &reflect_fog_depth, &front_reflect_reach, &front_reflect_fog, &front_reflect_fog_depth }) {
 		if (r->is_valid()) {
 			rd->free_rid(*r);
 			*r = RID();
@@ -5788,6 +5788,7 @@ void PhysXGIView::ensure(RenderingDevice *p_rd, const Size2i &p_frame, int p_tra
 	}
 	tf.format = RD::DATA_FORMAT_R16_SFLOAT;
 	reflect_reach = p_rd->texture_create(tf, RD::TextureView());
+	front_reflect_reach = p_rd->texture_create(tf, RD::TextureView());
 	tf.format = RD::DATA_FORMAT_R32G32B32A32_SFLOAT; // a history: full floats, as above
 	for (int i = 0; i < 2; i++) {
 		reflect_accum[i] = p_rd->texture_create(tf, RD::TextureView());
@@ -5797,8 +5798,10 @@ void PhysXGIView::ensure(RenderingDevice *p_rd, const Size2i &p_frame, int p_tra
 	tf.height = (reflect_size.y + 1) / 2;
 	tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
 	reflect_fog = p_rd->texture_create(tf, RD::TextureView());
+	front_reflect_fog = p_rd->texture_create(tf, RD::TextureView());
 	tf.format = RD::DATA_FORMAT_R32_SFLOAT;
 	reflect_fog_depth = p_rd->texture_create(tf, RD::TextureView());
+	front_reflect_fog_depth = p_rd->texture_create(tf, RD::TextureView());
 	tf.format = RD::DATA_FORMAT_R8_UNORM;
 	tf.width = p_frame.x;
 	tf.height = p_frame.y;
@@ -5854,25 +5857,69 @@ void PhysXGIView::ensure_volume(RenderingDevice *p_rd) {
 
 const Size2i PT_SPLIT = Size2i(4, 2); // PASS_PT_TRACE's SPLIT
 
-void PhysXGIEffect::_dispatch(RenderingDevice *p_rd, int p_pass, const Vector<RD::Uniform> &p_uniforms, const Size2i &p_size, const void *p_push, uint32_t p_push_size, const char *p_name) {
-	Vector<RD::Uniform> uniforms = p_uniforms;
-	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 9, data_buffer));
-	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 60, Vector<RID>({ nearest_sampler, prev_fog[0] })));
-	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 61, Vector<RID>({ nearest_sampler, prev_fog[1] })));
-	const bool walk_meshes = mesh_walk && mesh_walk_pipelines[p_pass].is_valid();
-	const RID set = p_rd->uniform_set_create(uniforms, walk_meshes ? mesh_walk_shaders[p_pass] : shaders[p_pass], 0);
-	ERR_FAIL_COND(!set.is_valid());
-	// GPU timestamps per pass (the visual profiler shows them).
-	p_rd->capture_timestamp(String("PXTGI ") + (p_name != nullptr ? p_name : PASS_NAMES[p_pass]));
-	const RD::ComputeListID list = p_rd->compute_list_begin();
-	p_rd->compute_list_bind_compute_pipeline(list, walk_meshes ? mesh_walk_pipelines[p_pass] : pipelines[p_pass]);
-	p_rd->compute_list_bind_uniform_set(list, set, 0);
+void PhysXGIEffect::_dispatch(int p_stage, int p_pass, const Vector<RD::Uniform> &p_uniforms, const Size2i &p_size, const void *p_push, uint32_t p_push_size, const char *p_name) {
+	Dispatch d;
+	d.stage = p_stage;
+	d.pass = p_pass;
+	d.name = p_name != nullptr ? p_name : PASS_NAMES[p_pass];
+	d.uniforms = p_uniforms;
+	d.uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 9, data_buffer));
+	d.uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 60, Vector<RID>({ nearest_sampler, prev_fog[0] })));
+	d.uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 61, Vector<RID>({ nearest_sampler, prev_fog[1] })));
+	d.groups = (p_size + Size2i(7, 7)) / 8;
+	ERR_FAIL_COND(p_push_size > sizeof(d.push));
+	d.push_size = p_push_size;
 	if (p_push_size > 0) {
-		p_rd->compute_list_set_push_constant(list, p_push, p_push_size);
+		memcpy(d.push, p_push, p_push_size);
 	}
-	p_rd->compute_list_dispatch(list, (p_size.x + 7) / 8, (p_size.y + 7) / 8, 1);
-	p_rd->compute_list_end();
-	p_rd->free_rid(set);
+	dispatches.push_back(d);
+}
+
+void PhysXGIEffect::_run_dispatches(RenderingDevice *p_rd, bool p_one_by_one) {
+	LocalVector<RID> sets;
+	for (int stage = 0; stage < STAGE_COUNT; stage++) {
+		LocalVector<const Dispatch *> members;
+		String name;
+		for (const Dispatch &d : dispatches) {
+			if (d.stage == stage) {
+				members.push_back(&d);
+				if (!name.contains(String(" ") + d.name)) { // the front layer's go by the same names
+					name += (name.is_empty() ? "PXTGI " : " + ") + String(d.name);
+				}
+			}
+		}
+		if (members.is_empty()) {
+			continue;
+		}
+		RD::ComputeListID list = RD::INVALID_ID;
+		for (const Dispatch *d : members) {
+			const bool walk_meshes = mesh_walk && mesh_walk_pipelines[d->pass].is_valid();
+			const RID set = p_rd->uniform_set_create(d->uniforms, walk_meshes ? mesh_walk_shaders[d->pass] : shaders[d->pass], 0);
+			ERR_CONTINUE(!set.is_valid());
+			sets.push_back(set);
+			if (list == RD::INVALID_ID || p_one_by_one) {
+				if (list != RD::INVALID_ID) {
+					p_rd->compute_list_end();
+				}
+				// GPU timestamps (the visual profiler shows them): a stage's, or each pass's.
+				p_rd->capture_timestamp(p_one_by_one ? String("PXTGI ") + d->name : name);
+				list = p_rd->compute_list_begin();
+			}
+			p_rd->compute_list_bind_compute_pipeline(list, walk_meshes ? mesh_walk_pipelines[d->pass] : pipelines[d->pass]);
+			p_rd->compute_list_bind_uniform_set(list, set, 0);
+			if (d->push_size > 0) {
+				p_rd->compute_list_set_push_constant(list, d->push, d->push_size);
+			}
+			p_rd->compute_list_dispatch(list, d->groups.x, d->groups.y, 1);
+		}
+		if (list != RD::INVALID_ID) {
+			p_rd->compute_list_end();
+		}
+	}
+	for (const RID &set : sets) {
+		p_rd->free_rid(set);
+	}
+	dispatches.clear();
 }
 
 void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data) {
@@ -6408,7 +6455,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	bool fog_marches = false;
 	float fog_sky_affect = 1.0f;
 	// The fog along the reflection rays of a region of texels, put over the light they found.
-	auto fog_reflections = [&](const RID &p_light, const RID &p_depth, const RID &p_normal, const Rect2i &p_region) {
+	auto fog_reflections = [&](const RID &p_light, const RID &p_depth, const RID &p_normal, const Rect2i &p_region, const RID &p_reach, const RID &p_fog, const RID &p_fog_depth) {
 		if (!fog_marches) {
 			return;
 		}
@@ -6418,21 +6465,21 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		march.size[2] = -2;
 		march.size[3] = from.x | (from.y << 16);
 		Vector<RD::Uniform> uniforms = fog_uniforms;
-		uniforms.append_array({ sampled(0, nearest_sampler, p_depth), sampled(1, nearest_sampler, p_normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 30, v.reflect_fog), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 31, v.reflect_fog_depth), sampled(35, nearest_sampler, v.reflect_reach) });
-		_dispatch(rd, PASS_FOG, uniforms, (p_region.get_end() + Point2i(1, 1)) / 2 - from, &march, sizeof(march), "reflect fog march");
+		uniforms.append_array({ sampled(0, nearest_sampler, p_depth), sampled(1, nearest_sampler, p_normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 30, p_fog), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 31, p_fog_depth), sampled(35, nearest_sampler, p_reach) });
+		_dispatch(STAGE_FILTER + 1, PASS_FOG, uniforms, (p_region.get_end() + Point2i(1, 1)) / 2 - from, &march, sizeof(march), "reflect fog march");
 		struct {
 			int32_t region[4];
 			float fog[4];
 		} put = { { p_region.position.x, p_region.position.y, p_region.get_end().x, p_region.get_end().y }, { march.fog[0], march.fog[2], fog_sky_affect, 0.0f } };
-		_dispatch(rd, PASS_REFLECT_FOG, { sampled(0, nearest_sampler, p_depth), sampled(1, nearest_sampler, v.reflect_fog), sampled(2, nearest_sampler, v.reflect_fog_depth), sampled(3, nearest_sampler, v.reflect_reach), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, p_light) }, p_region.size, &put, sizeof(put));
+		_dispatch(STAGE_FILTER + 2, PASS_REFLECT_FOG, { sampled(0, nearest_sampler, p_depth), sampled(1, nearest_sampler, p_fog), sampled(2, nearest_sampler, p_fog_depth), sampled(3, nearest_sampler, p_reach), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, p_light) }, p_region.size, &put, sizeof(put));
 	};
 
 	if (s.multi_bounce && s.primitive_count > 0) {
 		const int32_t screen[4] = { velocity.is_valid() ? 1 : 0, 0, 0, 0 };
-		_dispatch(rd, PASS_CACHE, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, bright_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]) }, Size2i(CACHE_ROW, CACHE_SLOTS / CACHE_ROW), screen, sizeof(screen));
+		_dispatch(STAGE_CACHE, PASS_CACHE, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, bright_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]) }, Size2i(CACHE_ROW, CACHE_SLOTS / CACHE_ROW), screen, sizeof(screen));
 	}
 	// The bright list summed (empty without the cache pass).
-	_dispatch(rd, PASS_BRIGHT, { RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, bright_cells) }, Size2i(1, 1), nullptr, 0);
+	_dispatch(STAGE_BRIGHT, PASS_BRIGHT, { RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, bright_cells) }, Size2i(1, 1), nullptr, 0);
 	{
 		// The GI volume around the camera, for the transparent surfaces and the fog: levels of 0.5, 2 and 8 m.
 		v.ensure_volume(rd);
@@ -6482,7 +6529,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 40 + i, v.volume_reach[i]));
 		}
 		const int probes = PhysXGIView::VOLUME_LEVELS * PhysXGIView::VOLUME_SIZE[0] * PhysXGIView::VOLUME_SIZE[1] * PhysXGIView::VOLUME_SIZE[2];
-		_dispatch(rd, PASS_VOLUME, uniforms, Size2i(512, probes / 512), &volume, sizeof(volume));
+		_dispatch(STAGE_TRACE, PASS_VOLUME, uniforms, Size2i(512, probes / 512), &volume, sizeof(volume));
 		Vector<RD::Uniform> filter_uniforms;
 		for (int i = 0; i < PhysXGIView::VOLUME_LEVELS; i++) {
 			filter_uniforms.push_back(sampled(40 + i, nearest_sampler, v.volume_light[i]));
@@ -6491,7 +6538,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			filter_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 50 + i, v.volume_filtered[i]));
 			filter_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 53 + i, v.volume_filtered[PhysXGIView::VOLUME_LEVELS + i]));
 		}
-		_dispatch(rd, PASS_VOLUME_FILTER, filter_uniforms, Size2i(512, probes / 512), volume.base, sizeof(volume.base));
+		_dispatch(STAGE_FILTER, PASS_VOLUME_FILTER, filter_uniforms, Size2i(512, probes / 512), volume.base, sizeof(volume.base));
 
 		// The volumetric fog (COMPOSITOR_EFFECT_FLAG_PROVIDES_FOG): marched per screen texel, then evened out; and the
 		// map, for the transparent surfaces.
@@ -6588,7 +6635,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 				sun_uniforms.push_back(sampled(34, nearest_sampler, depth));
 				march.size[0] = march.size[1] = sun_size;
 				march.size[2] = -1;
-				_dispatch(rd, PASS_FOG, sun_uniforms, Size2i(sun_size, sun_size), &march, sizeof(march));
+				_dispatch(STAGE_CACHE, PASS_FOG, sun_uniforms, Size2i(sun_size, sun_size), &march, sizeof(march), "fog sun map");
 				march.size[0] = fog_size.x;
 				march.size[1] = fog_size.y;
 				march.size[2] = 0;
@@ -6598,22 +6645,22 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			fog_uniforms.push_back(sampled(34, nearest_sampler, sun_map ? v.sun_map : depth));
 			Vector<RD::Uniform> march_uniforms = fog_uniforms;
 			march_uniforms.append_array(screen_uniforms);
-			_dispatch(rd, PASS_FOG, march_uniforms, fog_size, &march, sizeof(march));
+			_dispatch(STAGE_FILTER + 1, PASS_FOG, march_uniforms, fog_size, &march, sizeof(march));
 			march.size[0] = map_size.x;
 			march.size[1] = map_size.y;
 			march.size[2] = PhysXGIView::FOG_MAP_SLICES;
 			march.size[3] = map_scale;
 			// The map pass's groups hold four columns of 16 threads, two slices each.
 			static_assert(PhysXGIView::FOG_MAP_SLICES == 32);
-			_dispatch(rd, PASS_FOG, march_uniforms, Size2i((map_size.x + 3) / 4 * 8, map_size.y * 8), &march, sizeof(march));
+			_dispatch(STAGE_FILTER + 1, PASS_FOG, march_uniforms, Size2i((map_size.x + 3) / 4 * 8, map_size.y * 8), &march, sizeof(march), "fog map");
 			struct {
 				int32_t size[4];
 				float fog[4];
 			} map_blur = { { map_size.x, map_size.y, PhysXGIView::FOG_MAP_SLICES, 0 }, { density, march.fog[1], length, spread } };
 			// Its groups are 8 x 8 columns and 4 slices, the slices' groups counted along y too.
-			_dispatch(rd, PASS_FOG_MAP_BLUR, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, v.fog_map_raw), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, v.fog_map) }, Size2i(map_size.x, (map_size.y + 7) / 8 * (PhysXGIView::FOG_MAP_SLICES / 4) * 8), &map_blur, sizeof(map_blur));
+			_dispatch(STAGE_FILTER + 2, PASS_FOG_MAP_BLUR, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, v.fog_map_raw), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, v.fog_map) }, Size2i(map_size.x, (map_size.y + 7) / 8 * (PhysXGIView::FOG_MAP_SLICES / 4) * 8), &map_blur, sizeof(map_blur));
 			const int32_t blur[4] = { fog_size.x, fog_size.y, 0, 0 };
-			_dispatch(rd, PASS_FOG_BLUR, { sampled(0, nearest_sampler, v.fog_raw), sampled(1, nearest_sampler, v.fog_depth[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, v.fog_screen[v.current]) }, fog_size, blur, sizeof(blur));
+			_dispatch(STAGE_FILTER + 2, PASS_FOG_BLUR, { sampled(0, nearest_sampler, v.fog_raw), sampled(1, nearest_sampler, v.fog_depth[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, v.fog_screen[v.current]) }, fog_size, blur, sizeof(blur));
 			v.fog_drawn[v.current] = true;
 			v.fog_scale = scale;
 			RenderSceneBuffersRD::ProvidedFog &fog = buffers->provided_fog;
@@ -6647,31 +6694,26 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			pt[4] = pt[5] = 1;
 			pt[6] = pt[7] = 0;
 		}
-		_dispatch(rd, PASS_PT_HOLD, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.accum_depth[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.pt_age[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, v.pt_nee[v.current]), sampled(7, nearest_sampler, v.accum[prev]), sampled(8, nearest_sampler, v.accum_depth[prev]), sampled(10, nearest_sampler, v.pt_age[prev]), sampled(11, nearest_sampler, v.pt_nee[prev]), sampled(12, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(13, nearest_sampler, v.pt_older[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 14, v.pt_older[v.current]) }, v.trace_size, pt, sizeof(pt));
-		_dispatch(rd, PASS_PT_TRACE, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 18, v.pt_age[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 19, v.pt_nee[v.current]), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, bright_cells) }, Size2i((v.trace_size.x + pt[4] - 1) / pt[4], (v.trace_size.y + pt[5] - 1) / pt[5]) * PT_SPLIT, pt, sizeof(pt));
+		_dispatch(STAGE_CACHE, PASS_PT_HOLD, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.accum_depth[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.pt_age[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, v.pt_nee[v.current]), sampled(7, nearest_sampler, v.accum[prev]), sampled(8, nearest_sampler, v.accum_depth[prev]), sampled(10, nearest_sampler, v.pt_age[prev]), sampled(11, nearest_sampler, v.pt_nee[prev]), sampled(12, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(13, nearest_sampler, v.pt_older[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 14, v.pt_older[v.current]) }, v.trace_size, pt, sizeof(pt));
+		_dispatch(STAGE_TRACE, PASS_PT_TRACE, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 18, v.pt_age[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 19, v.pt_nee[v.current]), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, bright_cells) }, Size2i((v.trace_size.x + pt[4] - 1) / pt[4], (v.trace_size.y + pt[5] - 1) / pt[5]) * PT_SPLIT, pt, sizeof(pt));
 		// A pixel whose rays found a small bright spot can't stand out of its neighbors. y: the filter's reach per meter
 		// of hit distance.
 		const int32_t cap[4] = { (int32_t)Math::round(250.0f * s.filter_width), pt[1], share, 0 };
-		_dispatch(rd, PASS_CAP, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, nearest_sampler, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.filtered[1]), sampled(4, nearest_sampler, v.pt_age[v.current]), sampled(5, nearest_sampler, v.pt_nee[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, v.guide), sampled(7, nearest_sampler, v.pt_older[v.current]) }, v.trace_size, cap, sizeof(cap));
+		_dispatch(STAGE_FILTER, PASS_CAP, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, nearest_sampler, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.filtered[1]), sampled(4, nearest_sampler, v.pt_age[v.current]), sampled(5, nearest_sampler, v.pt_nee[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, v.guide), sampled(7, nearest_sampler, v.pt_older[v.current]) }, v.trace_size, cap, sizeof(cap));
 		// The spatial filter: a pass along contacts, then four passes, the taps 1 to 8 pixels apart (a fifth smooths little
 		// more and blurs contacts). Off, one still fills the pixels without light.
 		light_in = v.filtered[1];
 		int parity = 0;
 		if (s.filter_width > 0.0f) {
-			_dispatch(rd, PASS_ALONG, { sampled(0, nearest_sampler, light_in), sampled(1, nearest_sampler, v.pt_nee[v.current]), sampled(2, nearest_sampler, v.guide), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.filtered[0]) }, v.trace_size, nullptr, 0);
+			_dispatch(STAGE_FILTER + 1, PASS_ALONG, { sampled(0, nearest_sampler, light_in), sampled(1, nearest_sampler, v.pt_nee[v.current]), sampled(2, nearest_sampler, v.guide), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.filtered[0]) }, v.trace_size, nullptr, 0);
 			light_in = v.filtered[0];
 			parity = 1;
 		}
 		for (int i = 0; i < (s.filter_width > 0.0f ? 4 : 1); i++) {
 			const int32_t step[8] = { 1 << i, 0, 0, 0, pt[4], pt[5], pt[6], pt[7] };
-			_dispatch(rd, PASS_ATROUS, { sampled(0, nearest_sampler, light_in), sampled(2, nearest_sampler, v.guide), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.filtered[(i + parity) & 1]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.fill_reach) }, v.trace_size, step, sizeof(step));
+			_dispatch(STAGE_FILTER + 2 + i, PASS_ATROUS, { sampled(0, nearest_sampler, light_in), sampled(2, nearest_sampler, v.guide), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.filtered[(i + parity) & 1]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.fill_reach) }, v.trace_size, step, sizeof(step));
 			light_in = v.filtered[(i + parity) & 1];
 		}
-	}
-	// The debug views: read back here (stalling for the GPU: only while one is on). The cache's cells only now and then.
-	if (s.debug_view == 2 && frame - debug_cells_read >= 15) {
-		debug_cells_read = frame;
-		_read_debug_cells(rd, cam_transform.origin);
 	}
 
 	RID reflections = v.reflect_accum[v.current]; // what the resolve reads: the accumulated reflections, filtered
@@ -6681,15 +6723,15 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		v.have_reflect_history = false;
 	} else {
 		const int32_t reflect_params[4] = { v.reflect_size.x, v.reflect_size.y, 0, 0 };
-		_dispatch(rd, PASS_REFLECT, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.reflect_trace), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 15, v.reflect_reach), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(12, linear_sampler, probe_atlas), sampled(13, nearest_sampler, depth), sampled(14, nearest_sampler, normal) }, v.reflect_size, reflect_params, sizeof(reflect_params));
-		fog_reflections(v.reflect_trace, depth, normal, Rect2i(Point2i(), v.reflect_size));
+		_dispatch(STAGE_TRACE, PASS_REFLECT, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.reflect_trace), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 15, v.reflect_reach), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(12, linear_sampler, probe_atlas), sampled(13, nearest_sampler, depth), sampled(14, nearest_sampler, normal) }, v.reflect_size, reflect_params, sizeof(reflect_params));
+		fog_reflections(v.reflect_trace, depth, normal, Rect2i(Point2i(), v.reflect_size), v.reflect_reach, v.reflect_fog, v.reflect_fog_depth);
 		const int32_t temporal_params[12] = { v.reflect_size.x, v.reflect_size.y, v.have_history && v.have_reflect_history ? 1 : 0, velocity.is_valid() ? 1 : 0, 0, 0, 0, 0, 0, 0, v.reflect_size.x, v.reflect_size.y };
 		v.have_reflect_history = true;
-		_dispatch(rd, PASS_REFLECT_TEMPORAL, { sampled(0, nearest_sampler, v.reflect_trace), sampled(1, linear_sampler, v.reflect_accum[prev]), sampled(2, nearest_sampler, v.reflect_depth[prev]), sampled(3, nearest_sampler, depth), sampled(4, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.reflect_accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, v.reflect_depth[v.current]), sampled(14, nearest_sampler, velocity.is_valid() ? velocity : depth) }, v.reflect_size, temporal_params, sizeof(temporal_params));
+		_dispatch(STAGE_FILTER + 3, PASS_REFLECT_TEMPORAL, { sampled(0, nearest_sampler, v.reflect_trace), sampled(1, linear_sampler, v.reflect_accum[prev]), sampled(2, nearest_sampler, v.reflect_depth[prev]), sampled(3, nearest_sampler, depth), sampled(4, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.reflect_accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, v.reflect_depth[v.current]), sampled(14, nearest_sampler, velocity.is_valid() ? velocity : depth) }, v.reflect_size, temporal_params, sizeof(temporal_params));
 		// Two filter passes, the taps 1 and 2 texels apart, into their own textures (the history stays unfiltered).
 		for (int i = 0; i < 2; i++) {
 			int32_t step[8] = { 1 << i, 0, v.reflect_size.x, v.reflect_size.y, 0, 0, 0, 0 };
-			_dispatch(rd, PASS_REFLECT_FILTER, { sampled(0, nearest_sampler, reflections), sampled(1, nearest_sampler, v.reflect_depth[v.current]), sampled(2, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.reflect_filtered[i]) }, v.reflect_size, step, sizeof(step));
+			_dispatch(STAGE_FILTER + 4 + i, PASS_REFLECT_FILTER, { sampled(0, nearest_sampler, reflections), sampled(1, nearest_sampler, v.reflect_depth[v.current]), sampled(2, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.reflect_filtered[i]) }, v.reflect_size, step, sizeof(step));
 			reflections = v.reflect_filtered[i];
 		}
 	}
@@ -6795,7 +6837,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			v.shadow_layer_lights.clear();
 		}
 		const int32_t shown[4] = { out_size.x, out_size.y, s.reference ? 1 : 0, 0 };
-		_dispatch(rd, PASS_SHADOW, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, v.shadow_raw), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, mask), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, ambient), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map) }, size, shown, sizeof(shown));
+		_dispatch(STAGE_CACHE, PASS_SHADOW, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, v.shadow_raw), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, mask), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, ambient), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map) }, size, shown, sizeof(shown));
 		if (soft_count > 0) {
 			// A layer's history is its light's if it was last frame's layer for it, and summed the same way.
 			if (v.shadow_reference != s.reference) {
@@ -6811,14 +6853,14 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			// While the view moves, about 9 frames averaged, as each has other pixels' samples; a still view's repeat every 4.
 			const int32_t tail = (int32_t)Math::round(1000.0f * CLAMP(5.5f - (float)v.still_frames * 3.0f / 32.0f, 1.0f, 4.0f));
 			const int32_t filter[8] = { kept, velocity.is_valid() ? 1 : 0, shadow_reference_frames, 0, out_size.x, out_size.y, shadow_reference_adds ? 1 : 0, tail };
-			_dispatch(rd, PASS_SHADOW_PREFILTER, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, nearest_sampler, v.shadow_raw), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.shadow_sums), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.shadow_guide[v.current]) }, (size + Size2i(1, 1)) / 2, nullptr, 0); // 16x16 groups
-			_dispatch(rd, PASS_SHADOW_FILTER, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, nearest_sampler, v.shadow_raw), sampled(7, nearest_sampler, v.shadow_sums), sampled(10, nearest_sampler, v.shadow_guide[v.current]), sampled(11, nearest_sampler, v.shadow_guide[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, mask), sampled(4, nearest_sampler, v.shadow_history[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.shadow_history[v.current]), sampled(6, nearest_sampler, velocity.is_valid() ? velocity : depth), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, ambient) }, size, filter, sizeof(filter));
+			_dispatch(STAGE_TRACE, PASS_SHADOW_PREFILTER, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, nearest_sampler, v.shadow_raw), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.shadow_sums), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.shadow_guide[v.current]) }, (size + Size2i(1, 1)) / 2, nullptr, 0); // 16x16 groups
+			_dispatch(STAGE_FILTER, PASS_SHADOW_FILTER, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, nearest_sampler, v.shadow_raw), sampled(7, nearest_sampler, v.shadow_sums), sampled(10, nearest_sampler, v.shadow_guide[v.current]), sampled(11, nearest_sampler, v.shadow_guide[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, mask), sampled(4, nearest_sampler, v.shadow_history[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.shadow_history[v.current]), sampled(6, nearest_sampler, velocity.is_valid() ? velocity : depth), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, ambient) }, size, filter, sizeof(filter));
 		}
 		v.shadow_layer_lights = soft_lights;
 	}
 
 	int32_t out[8] = { out_size.x, out_size.y, v.reflect_size.x, v.reflect_size.y, 0, 0, 0, 0 };
-	_dispatch(rd, PASS_RESOLVE, { sampled(0, nearest_sampler, light_in), sampled(1, nearest_sampler, v.guide), sampled(2, nearest_sampler, depth), sampled(3, nearest_sampler, normal), sampled(6, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, ambient), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, reflection), sampled(7, nearest_sampler, reflections), sampled(8, nearest_sampler, v.reflect_depth[v.current]), sampled(12, mip_sampler, probe_atlas), sampled(13, nearest_sampler, shadow_mask), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, v.unlit[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer) }, out_size, out, sizeof(out));
+	_dispatch(STAGE_RESOLVE, PASS_RESOLVE, { sampled(0, nearest_sampler, light_in), sampled(1, nearest_sampler, v.guide), sampled(2, nearest_sampler, depth), sampled(3, nearest_sampler, normal), sampled(6, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, ambient), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, reflection), sampled(7, nearest_sampler, reflections), sampled(8, nearest_sampler, v.reflect_depth[v.current]), sampled(12, mip_sampler, probe_atlas), sampled(13, nearest_sampler, shadow_mask), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, v.unlit[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer) }, out_size, out, sizeof(out));
 
 	// The front layer (RB_SCOPE_FRONT_LAYER): the nearest lit see-through surface's reflection, traced as the opaque
 	// surfaces' are, for the transparent pass. Asked for by making its reflection texture; Godot draws it from then on.
@@ -6847,30 +6889,37 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		const Point2i o0 = (rect.position * out_size / size - Point2i(1, 1)).max(Point2i());
 		const Point2i o1 = (rect.get_end() * out_size / size + Point2i(2, 2)).min(out_size);
 		const int32_t front_params[4] = { v.reflect_size.x, v.reflect_size.y, region.position.x, region.position.y };
-		_dispatch(rd, PASS_REFLECT, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.front_reflect_trace), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 15, v.reflect_reach), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(12, linear_sampler, probe_atlas), sampled(13, nearest_sampler, front_depth), sampled(14, nearest_sampler, front_normal) }, region.size, front_params, sizeof(front_params));
-		fog_reflections(v.front_reflect_trace, front_depth, front_normal, region);
+		_dispatch(STAGE_TRACE, PASS_REFLECT, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.front_reflect_trace), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 15, v.front_reflect_reach), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), sampled(12, linear_sampler, probe_atlas), sampled(13, nearest_sampler, front_depth), sampled(14, nearest_sampler, front_normal) }, region.size, front_params, sizeof(front_params));
+		fog_reflections(v.front_reflect_trace, front_depth, front_normal, region, v.front_reflect_reach, v.front_reflect_fog, v.front_reflect_fog_depth);
 		// Reprojected by the camera alone: the motion vectors are the opaque surfaces' behind.
 		const Rect2i was = v.front_region;
 		const int32_t temporal_params[12] = { v.reflect_size.x, v.reflect_size.y, v.have_history && v.have_front_history ? 1 : 0, 0, region.position.x, region.position.y, 0, 0, was.position.x, was.position.y, was.get_end().x, was.get_end().y };
 		v.have_front_history = true;
 		v.front_region = region;
-		_dispatch(rd, PASS_REFLECT_TEMPORAL, { sampled(0, nearest_sampler, v.front_reflect_trace), sampled(1, linear_sampler, v.front_reflect_accum[prev]), sampled(2, nearest_sampler, v.front_reflect_depth[prev]), sampled(3, nearest_sampler, front_depth), sampled(4, nearest_sampler, front_normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.front_reflect_accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, v.front_reflect_depth[v.current]), sampled(14, nearest_sampler, depth) }, region.size, temporal_params, sizeof(temporal_params));
+		_dispatch(STAGE_FILTER + 3, PASS_REFLECT_TEMPORAL, { sampled(0, nearest_sampler, v.front_reflect_trace), sampled(1, linear_sampler, v.front_reflect_accum[prev]), sampled(2, nearest_sampler, v.front_reflect_depth[prev]), sampled(3, nearest_sampler, front_depth), sampled(4, nearest_sampler, front_normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.front_reflect_accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, v.front_reflect_depth[v.current]), sampled(14, nearest_sampler, depth) }, region.size, temporal_params, sizeof(temporal_params));
 		RID front_reflections = v.front_reflect_accum[v.current];
 		for (int i = 0; i < 2; i++) {
 			int32_t step[8] = { 1 << i, 0, v.reflect_size.x, v.reflect_size.y, region.position.x, region.position.y, 0, 0 };
-			_dispatch(rd, PASS_REFLECT_FILTER, { sampled(0, nearest_sampler, front_reflections), sampled(1, nearest_sampler, v.front_reflect_depth[v.current]), sampled(2, nearest_sampler, front_normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.front_reflect_filtered[i]) }, region.size, step, sizeof(step));
+			_dispatch(STAGE_FILTER + 4 + i, PASS_REFLECT_FILTER, { sampled(0, nearest_sampler, front_reflections), sampled(1, nearest_sampler, v.front_reflect_depth[v.current]), sampled(2, nearest_sampler, front_normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.front_reflect_filtered[i]) }, region.size, step, sizeof(step));
 			front_reflections = v.front_reflect_filtered[i];
 		}
 		const int32_t front_out[8] = { out_size.x, out_size.y, v.reflect_size.x, v.reflect_size.y, 1, o0.x, o0.y, 0 };
-		_dispatch(rd, PASS_RESOLVE, { sampled(0, nearest_sampler, light_in), sampled(1, nearest_sampler, v.guide), sampled(2, nearest_sampler, front_depth), sampled(3, nearest_sampler, front_normal), sampled(6, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, ambient), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, front_reflection), sampled(7, nearest_sampler, front_reflections), sampled(8, nearest_sampler, v.front_reflect_depth[v.current]), sampled(12, mip_sampler, probe_atlas), sampled(13, nearest_sampler, shadow_mask), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, v.unlit[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer) }, o1 - o0, front_out, sizeof(front_out));
+		_dispatch(STAGE_RESOLVE, PASS_RESOLVE, { sampled(0, nearest_sampler, light_in), sampled(1, nearest_sampler, v.guide), sampled(2, nearest_sampler, front_depth), sampled(3, nearest_sampler, front_normal), sampled(6, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, ambient), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, front_reflection), sampled(7, nearest_sampler, front_reflections), sampled(8, nearest_sampler, v.front_reflect_depth[v.current]), sampled(12, mip_sampler, probe_atlas), sampled(13, nearest_sampler, shadow_mask), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, v.unlit[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer) }, o1 - o0, front_out, sizeof(front_out));
 	}
 	if (s.reference) {
 		const int32_t ref[4] = { (int32_t)v.reference_samples, reference_add, out_size.x, out_size.y };
-		_dispatch(rd, PASS_REFERENCE, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, ambient), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, v.reference_sum), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map) }, out_size, ref, sizeof(ref));
+		_dispatch(STAGE_REFERENCE, PASS_REFERENCE, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, ambient), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, node_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, v.reference_sum), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map) }, out_size, ref, sizeof(ref));
 		v.reference_samples += reference_add;
 		if (reference_add > 0) {
 			unsettle(2); // the editor keeps drawing until the sum is done
 		}
+	}
+	_run_dispatches(rd, s.measure_passes);
+
+	// The debug views: read back here (stalling for the GPU: only while one is on). The cache's cells only now and then.
+	if (s.debug_view == 2 && frame - debug_cells_read >= 15) {
+		debug_cells_read = frame;
+		_read_debug_cells(rd, cam_transform.origin);
 	}
 	if (s.debug_view == 3) {
 		const Vector<uint8_t> bytes = rd->buffer_get_data(stats_buffer);

@@ -2807,6 +2807,7 @@ void PXTGI3D::_publish() {
 	}
 	s.debug = debug == DEBUG_GI_ONLY ? 0 : debug;
 	s.debug_view = debug_view;
+	s.measure_passes = measure_passes;
 	s.history_serial = history_serial;
 	s.cache_reset = cache_reset;
 	s.multi_bounce = multi_bounce;
@@ -3288,6 +3289,8 @@ void PXTGI3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_debug"), &PXTGI3D::get_debug);
 	ClassDB::bind_method(D_METHOD("set_debug_view", "view"), &PXTGI3D::set_debug_view);
 	ClassDB::bind_method(D_METHOD("get_debug_view"), &PXTGI3D::get_debug_view);
+	ClassDB::bind_method(D_METHOD("set_measure_passes", "enabled"), &PXTGI3D::set_measure_passes);
+	ClassDB::bind_method(D_METHOD("get_measure_passes"), &PXTGI3D::get_measure_passes);
 	ClassDB::bind_method(D_METHOD("reset_history", "cache"), &PXTGI3D::reset_history, DEFVAL(false));
 	ClassDB::bind_method(D_METHOD("get_debug_stats"), &PXTGI3D::get_debug_stats);
 	ADD_GROUP("GI", "");
@@ -3317,6 +3320,7 @@ void PXTGI3D::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "path_traced_reference"), "set_path_traced_reference", "get_path_traced_reference");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "debug", PROPERTY_HINT_ENUM, "Off:0,Last Frame:1,Round Trip:2,World Position:5,GI Only:6,Shadow Mask:7"), "set_debug", "get_debug");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "debug_view", PROPERTY_HINT_ENUM, "Off:0,Cache:2,Stats:3"), "set_debug_view", "get_debug_view");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "measure_passes"), "set_measure_passes", "get_measure_passes");
 }
 
 Dictionary PXTGI3D::get_debug_stats() const {
