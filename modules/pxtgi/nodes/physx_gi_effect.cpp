@@ -2898,46 +2898,45 @@ void main() {
 
 	// This pixel in trace texels, as above.
 	vec2 tc = texel_at(vec2(fp), f.sizes.zw);
-	ivec2 base = ivec2(floor(tc));
-	vec3 surface = surface_normal(depth_tex, fp, depth, p, n);
+	ivec2 mid = clamp(ivec2(floor(tc + 0.5)), ivec2(0), f.sizes.zw - 1);
+	// Without a normal map the nearest texel faces as this pixel does: no need to look at the depths around.
+	vec4 near = texelFetch(guide_tex, mid, 0);
+	bool plain = near.x > 0.0 && abs(near.x - d) < 0.02 * d && dot(oct_decode(near.yz), n) > 0.99;
+	vec3 surface = plain ? n : surface_normal(depth_tex, fp, depth, p, n);
+	// The 3 x 3 texels around, weighted by a quadratic B-spline: smooth, and each tap costs.
+	vec2 e = tc - vec2(mid);
+	mat2x3 spline = mat2x3(vec3(0.5 - e.x, 0.0, 0.5 + e.x), vec3(0.5 - e.y, 0.0, 0.5 + e.y));
+	spline = mat2x3(0.5 * spline[0] * spline[0], 0.5 * spline[1] * spline[1]);
+	spline[0].y = 0.75 - e.x * e.x;
+	spline[1].y = 0.75 - e.y * e.y;
 	vec4 sum = vec4(0.0);
-	vec4 slopes = vec4(0.0); // from the four nearest texels: it changes slowly
-	float slope_weights = 0.0;
+	vec4 slopes = vec4(0.0);
 	vec3 facing = vec3(0.0); // the texels' normals
 	float weights = 0.0;
-	for (int y = -1; y <= 2; y++) {
-		for (int x = -1; x <= 2; x++) {
-			ivec2 t = clamp(base + ivec2(x, y), ivec2(0), f.sizes.zw - 1);
-			vec4 g = texelFetch(guide_tex, t, 0);
-			float tz = g.x;
-			if (tz <= 0.0) {
-				continue;
-			}
-			vec4 light = texelFetch(accum_tex, t, 0);
-			if (light.a < 0.0) {
-				continue; // none yet: taken as a texel whose rays hit nothing, it would let the whole sky in
-			}
-			vec3 tn = oct_decode(g.yz);
-			vec2 o = vec2(t) - tc;
-			float w = exp(-0.5 * dot(o, o) - abs(tz - d) / (0.03 * d + 0.01)) * pow8(max(dot(tn, surface), 0.0));
-			sum += light * w;
-			facing += tn * w;
-			weights += w;
-			if (x >= 0 && x <= 1 && y >= 0 && y <= 1) {
-				float ws = w * (1.0 - abs(o.x)) * (1.0 - abs(o.y));
-				slopes += texelFetch(slope_tex, t, 0) * ws;
-				slope_weights += ws;
-			}
+	for (int k = 0; k < 9; k++) {
+		ivec2 o = ivec2(k % 3, k / 3);
+		ivec2 t = clamp(mid + o - 1, ivec2(0), f.sizes.zw - 1);
+		vec4 g = texelFetch(guide_tex, t, 0);
+		vec4 light = texelFetch(accum_tex, t, 0);
+		if (g.x <= 0.0 || light.a < 0.0) {
+			continue; // no surface, or no light yet: taken as one whose rays hit nothing, it would let the whole sky in
 		}
+		vec3 tn = oct_decode(g.yz);
+		float w = spline[0][o.x] * spline[1][o.y] * exp(-abs(g.x - d) / (0.03 * d + 0.01)) * pow8(max(dot(tn, surface), 0.0));
+		sum += light * w;
+		slopes += texelFetch(slope_tex, t, 0) * w;
+		facing += tn * w;
+		weights += w;
 	}
 	mat2x3 axes = slope_axes(surface);
-	slopes /= max(slope_weights, 1e-6);
+	slopes /= max(weights, 1e-6);
 	if (weights > 1e-4) {
 		// As this pixel, facing its own way, gets it.
 		sum = tilted_light(sum / weights, slopes, (n - facing / weights) * axes) * weights;
 	} else {
 		// A sliver of a surface (a face seen edge on) that no texel shares: the texels around at a similar depth,
 		// whichever way they face, rather than none (which left the sliver black).
+		ivec2 base = ivec2(floor(tc));
 		for (int y = -1; y <= 2; y++) {
 			for (int x = -1; x <= 2; x++) {
 				ivec2 t = clamp(base + ivec2(x, y), ivec2(0), f.sizes.zw - 1);
