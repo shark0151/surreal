@@ -1979,6 +1979,17 @@ bool prev_lit(vec2 pp, bool p_on_emissive) {
 }
 )";
 
+// The texels just uncovered, which PASS_PT_HOLD lists and PASS_PT_TRACE's second dispatch traces.
+const char *FRESH = R"(
+const uint FRESH_PER_GROUP = 4u; // the texels a group traces
+layout(set = 0, binding = 24, std430) restrict buffer Fresh {
+	uvec4 groups; // the dispatch's
+	uvec4 counts; // x: listed (more than there's room for, at times), y: all there were
+	uint texels[];
+}
+fresh;
+)";
+
 // Rays to the bright list's cells, weighed against cosine-weighted ones (after @BRIGHT@ and an rng()).
 const char *BRIGHT_SAMPLE = R"(
 // A point on a cell of the bright list, picked by power, then evenly over the cell's plane within it: the direction
@@ -4014,9 +4025,10 @@ layout(set = 0, binding = 21) uniform sampler2D velocity_tex;
 layout(push_constant, std430) uniform Params {
 	ivec4 pt; // x: the view's frame count, y: update_fraction, z: velocity_tex is valid, w: how much of a pixel's light its
 	          // newest trace is, the mean of those before it the rest, in thousandths (0: there is no history)
-	ivec4 tile; // xy: the tile's size, zw: the pixel in each tile traced this frame
+	ivec4 tile; // xy: the tile's size (0: the pixels of the fresh list instead), zw: the pixel in each tile traced this frame
 }
 pc;
+@FRESH@
 #define SCREEN_VELOCITY (pc.pt.z != 0)
 #define SHORT_HITS
 #define CELLS_FOLLOW_HITS
@@ -4067,6 +4079,13 @@ void main() {
 	int thread = int(gl_LocalInvocationID.x) % SPLIT.x + int(gl_LocalInvocationID.y) % SPLIT.y * SPLIT.x;
 	uint lane = gl_LocalInvocationIndex;
 	bool inside = all(lessThan(px, f.sizes.zw));
+	if (pc.tile.x == 0) {
+		uvec2 at = gl_LocalInvocationID.xy / uvec2(SPLIT);
+		uint i = gl_WorkGroupID.x * FRESH_PER_GROUP + at.y * (gl_WorkGroupSize.x / uint(SPLIT.x)) + at.x;
+		inside = i < min(fresh.counts.x, uint(fresh.texels.length()));
+		uint texel = inside ? fresh.texels[i] : 0u;
+		px = ivec2(texel & 0xffffu, texel >> 16u);
+	}
 	ivec2 fp = frame_pixel(px, f.sizes.zw);
 	float depth = inside ? texelFetch(depth_tex, fp, 0).r : 0.0;
 	const int RAYS = clamp(int(f.cache.w) / (light_restart() ? max(pc.pt.y, 1) : 1), 1, 128);
@@ -4407,11 +4426,31 @@ layout(set = 0, binding = 15) uniform sampler2D prev_slope;
 layout(set = 0, binding = 16) uniform sampler2D prev_older_slope;
 layout(rgba16f, set = 0, binding = 17) uniform restrict writeonly image2D slope_out;
 layout(rgba16f, set = 0, binding = 18) uniform restrict writeonly image2D older_slope_out;
+@FRESH@
+layout(set = 0, binding = 25, std430) restrict readonly buffer FreshBefore { // last frame's, its head
+	uvec4 groups;
+	uvec4 counts;
+}
+fresh_before;
 layout(push_constant, std430) uniform Params {
 	ivec4 pt; // as PASS_PT_TRACE's
 	ivec4 tile;
 }
 pc;
+
+// A texel without light whose turn it isn't: PASS_PT_TRACE's second dispatch traces it, or as many as the list holds,
+// spread evenly over them (by how many there were last frame).
+void list_fresh(ivec2 px) {
+	atomicAdd(fresh.counts.y, 1u);
+	float spread = fract(dot(vec2(px), vec2(0.7548776662, 0.5698402910)) + float(pc.pt.x & 1023) * 0.6180339887);
+	if (spread * float(fresh_before.counts.y) < 1.2 * float(fresh.texels.length())) {
+		uint i = atomicAdd(fresh.counts.x, 1u);
+		if (i < uint(fresh.texels.length())) {
+			fresh.texels[i] = uint(px.x) | (uint(px.y) << 16u);
+			atomicMax(fresh.groups.x, i / FRESH_PER_GROUP + 1u);
+		}
+	}
+}
 
 void main() {
 	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
@@ -4533,6 +4572,9 @@ void main() {
 	imageStore(slope_out, px, slope);
 	imageStore(nee_out, px, nee);
 	imageStore(age_out, px, vec4((age + glow) / 255.0));
+	if (age >= 255.0) {
+		list_fresh(px);
+	}
 }
 )",
 	// PASS_VOLUME: the GI volume the transparent surfaces and the volumetric fog take (RenderSceneBuffersRD::gi_volume):
@@ -5967,7 +6009,7 @@ bool PhysXGIEffect::_ensure(RenderingDevice *p_rd) {
 			if (variant == 1) {
 				defines += "#define MESH_WALK\n";
 			}
-			const String source = String(SHADERS[i]).replace("@WORLD@", WORLD).replace("@COMMON@", defines + String(sun_planets_inc_shader_glsl) + COMMON).replace("@PLANET_FOG@", planet_fog_inc_shader_glsl).replace("@ROWS@", itos(GROUP_ROWS[i])).replace("@SUN_MAP_SIZE@", itos(SUN_MAP_SIZE)).replace("@BRIGHT@", BRIGHT).replace("@BRIGHT_SAMPLE@", BRIGHT_SAMPLE).replace("@SCREEN@", SCREEN);
+			const String source = String(SHADERS[i]).replace("@WORLD@", WORLD).replace("@COMMON@", defines + String(sun_planets_inc_shader_glsl) + COMMON).replace("@PLANET_FOG@", planet_fog_inc_shader_glsl).replace("@ROWS@", itos(GROUP_ROWS[i])).replace("@SUN_MAP_SIZE@", itos(SUN_MAP_SIZE)).replace("@BRIGHT@", BRIGHT).replace("@FRESH@", FRESH).replace("@BRIGHT_SAMPLE@", BRIGHT_SAMPLE).replace("@SCREEN@", SCREEN);
 			if (file->parse_versions_from_text(source) != OK) {
 				// A compile error comes back as a parse error: its first lines say where.
 				const String err = file->get_spirv().is_valid() ? file->get_spirv()->get_stage_compile_error(RD::SHADER_STAGE_COMPUTE).get_slicec('\n', 0) + " " + file->get_spirv()->get_stage_compile_error(RD::SHADER_STAGE_COMPUTE).get_slicec('\n', 1) : file->get_base_error();
@@ -6026,7 +6068,7 @@ void PhysXGIView::free_data() {
 	if (rd == nullptr) {
 		return;
 	}
-	for (RID *r : { &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &filtered[0], &filtered[1], &guide, &fill_reach, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &front_reflect_trace, &front_reflect_accum[0], &front_reflect_accum[1], &front_reflect_depth[0], &front_reflect_depth[1], &front_reflect_filtered[0], &front_reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &reference_reflect_sum, &shadow_raw, &shadow_sums, &shadow_guide[0], &shadow_guide[1], &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1], &pt_older[0], &pt_older[1], &pt_slope[0], &pt_slope[1], &pt_older_slope[0], &pt_older_slope[1], &filtered_slope[0], &filtered_slope[1], &volume_probes, &volume_pasts, &volume_light[0], &volume_light[1], &volume_light[2], &volume_direction[0], &volume_direction[1], &volume_direction[2], &volume_shadow[0], &volume_shadow[1], &volume_shadow[2], &volume_reach[0], &volume_reach[1], &volume_reach[2], &volume_filtered[0], &volume_filtered[1], &volume_filtered[2], &volume_filtered[3], &volume_filtered[4], &volume_filtered[5], &fog_raw, &fog_screen[0], &fog_screen[1], &fog_depth[0], &fog_depth[1], &fog_map_raw, &fog_map, &sun_map, &reflect_reach, &reflect_fog, &reflect_fog_depth, &front_reflect_reach, &front_reflect_fog, &front_reflect_fog_depth }) {
+	for (RID *r : { &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &filtered[0], &filtered[1], &guide, &fill_reach, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &front_reflect_trace, &front_reflect_accum[0], &front_reflect_accum[1], &front_reflect_depth[0], &front_reflect_depth[1], &front_reflect_filtered[0], &front_reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &reference_reflect_sum, &shadow_raw, &shadow_sums, &shadow_guide[0], &shadow_guide[1], &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1], &pt_older[0], &pt_older[1], &pt_slope[0], &pt_slope[1], &pt_older_slope[0], &pt_older_slope[1], &filtered_slope[0], &filtered_slope[1], &volume_probes, &volume_pasts, &volume_light[0], &volume_light[1], &volume_light[2], &volume_direction[0], &volume_direction[1], &volume_direction[2], &volume_shadow[0], &volume_shadow[1], &volume_shadow[2], &volume_reach[0], &volume_reach[1], &volume_reach[2], &volume_filtered[0], &volume_filtered[1], &volume_filtered[2], &volume_filtered[3], &volume_filtered[4], &volume_filtered[5], &fresh, &fresh_head, &fog_raw, &fog_screen[0], &fog_screen[1], &fog_depth[0], &fog_depth[1], &fog_map_raw, &fog_map, &sun_map, &reflect_reach, &reflect_fog, &reflect_fog_depth, &front_reflect_reach, &front_reflect_fog, &front_reflect_fog_depth }) {
 		if (r->is_valid()) {
 			rd->free_rid(*r);
 			*r = RID();
@@ -6063,6 +6105,16 @@ void PhysXGIView::ensure(RenderingDevice *p_rd, const Size2i &p_frame, int p_tra
 		filtered_slope[i] = p_rd->texture_create(tf, RD::TextureView());
 	}
 	guide = p_rd->texture_create(tf, RD::TextureView());
+	{
+		Vector<uint8_t> head;
+		head.resize(8 * sizeof(uint32_t));
+		head.fill(0);
+		fresh_head = p_rd->storage_buffer_create(head.size(), head, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+		// A group traces four of them, and a dispatch has at most 65535.
+		const int texels = CLAMP(trace_size.x * trace_size.y / FRESH_SHARE, 4, 4 * 65535);
+		fresh = p_rd->storage_buffer_create((8 + texels) * sizeof(uint32_t));
+		p_rd->buffer_clear(fresh, 0, (8 + texels) * sizeof(uint32_t));
+	}
 	tf.format = RD::DATA_FORMAT_R32G32B32A32_SFLOAT; // the share that hit is smooth here: half floats would show steps
 	for (int i = 0; i < 2; i++) {
 		filtered[i] = p_rd->texture_create(tf, RD::TextureView());
@@ -6199,6 +6251,11 @@ void PhysXGIEffect::_run_dispatches(RenderingDevice *p_rd, bool p_one_by_one) {
 		if (members.is_empty()) {
 			continue;
 		}
+		for (const Dispatch *d : members) {
+			if (d->args.is_valid()) {
+				p_rd->buffer_copy(d->args_from, d->args, 0, 0, 8 * sizeof(uint32_t));
+			}
+		}
 		RD::ComputeListID list = RD::INVALID_ID;
 		for (const Dispatch *d : members) {
 			const bool walk_meshes = mesh_walk && mesh_walk_pipelines[d->pass].is_valid();
@@ -6218,7 +6275,11 @@ void PhysXGIEffect::_run_dispatches(RenderingDevice *p_rd, bool p_one_by_one) {
 			if (d->push_size > 0) {
 				p_rd->compute_list_set_push_constant(list, d->push, d->push_size);
 			}
-			p_rd->compute_list_dispatch(list, d->groups.x, d->groups.y, 1);
+			if (d->args.is_valid()) {
+				p_rd->compute_list_dispatch_indirect(list, d->args, 0);
+			} else {
+				p_rd->compute_list_dispatch(list, d->groups.x, d->groups.y, 1);
+			}
 		}
 		if (list != RD::INVALID_ID) {
 			p_rd->compute_list_end();
@@ -7080,8 +7141,19 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			pt[4] = pt[5] = 1;
 			pt[6] = pt[7] = 0;
 		}
-		_dispatch(STAGE_CACHE, PASS_PT_HOLD, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.accum_depth[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.pt_age[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, v.pt_nee[v.current]), sampled(7, nearest_sampler, v.accum[prev]), sampled(8, nearest_sampler, v.accum_depth[prev]), sampled(10, nearest_sampler, v.pt_age[prev]), sampled(11, nearest_sampler, v.pt_nee[prev]), sampled(12, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(13, nearest_sampler, v.pt_older[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 14, v.pt_older[v.current]), sampled(15, nearest_sampler, v.pt_slope[prev]), sampled(16, nearest_sampler, v.pt_older_slope[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 17, v.pt_slope[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 18, v.pt_older_slope[v.current]) }, v.trace_size, pt, sizeof(pt));
-		_dispatch(STAGE_TRACE, PASS_PT_TRACE, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 18, v.pt_age[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 19, v.pt_nee[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 23, v.pt_slope[v.current]), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, bright_cells) }, Size2i((v.trace_size.x + pt[4] - 1) / pt[4], (v.trace_size.y + pt[5] - 1) / pt[5]) * PT_SPLIT, pt, sizeof(pt));
+		_dispatch(STAGE_CACHE, PASS_PT_HOLD, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.accum_depth[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.pt_age[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, v.pt_nee[v.current]), sampled(7, nearest_sampler, v.accum[prev]), sampled(8, nearest_sampler, v.accum_depth[prev]), sampled(10, nearest_sampler, v.pt_age[prev]), sampled(11, nearest_sampler, v.pt_nee[prev]), sampled(12, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(13, nearest_sampler, v.pt_older[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 14, v.pt_older[v.current]), sampled(15, nearest_sampler, v.pt_slope[prev]), sampled(16, nearest_sampler, v.pt_older_slope[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 17, v.pt_slope[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 18, v.pt_older_slope[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 24, v.fresh), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 25, v.fresh_head) }, v.trace_size, pt, sizeof(pt));
+		const Vector<RD::Uniform> trace_uniforms = { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 18, v.pt_age[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 19, v.pt_nee[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 23, v.pt_slope[v.current]), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, bright_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 24, v.fresh) };
+		_dispatch(STAGE_TRACE, PASS_PT_TRACE, trace_uniforms, Size2i((v.trace_size.x + pt[4] - 1) / pt[4], (v.trace_size.y + pt[5] - 1) / pt[5]) * PT_SPLIT, pt, sizeof(pt));
+		if (pt[4] * pt[5] > 1) {
+			// And the texels PASS_PT_HOLD found just uncovered, which would wait for their turn dark or smeared.
+			const uint32_t none[8] = { 0, 1, 1, 0, 0, 0, 0, 0 };
+			rd->buffer_update(v.fresh, 0, sizeof(none), none);
+			const int32_t listed[8] = { pt[0], pt[1], pt[2], pt[3], 0, 0, 0, 0 };
+			_dispatch(STAGE_TRACE, PASS_PT_TRACE, trace_uniforms, Size2i(), listed, sizeof(listed), "pt trace fresh");
+			Dispatch &d = dispatches[dispatches.size() - 1];
+			d.args_from = v.fresh;
+			d.args = v.fresh_head;
+		}
 		// A pixel whose rays found a small bright spot can't stand out of its neighbors. y: the filter's reach per meter
 		// of hit distance.
 		const int32_t cap[4] = { (int32_t)Math::round(250.0f * s.filter_width), pt[1], share, 0 };

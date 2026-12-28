@@ -85,6 +85,11 @@ public:
 	RID pt_slope[2];
 	RID pt_older_slope[2];
 	RID filtered_slope[2];
+	// The texels uncovered this frame, listed to be traced at once: at most one in FRESH_SHARE. Its head (the groups to
+	// dispatch, how many there are) copied to fresh_head.
+	static constexpr int FRESH_SHARE = 32;
+	RID fresh;
+	RID fresh_head;
 	RID shadow_raw; // frame size, a layer per soft light: the shadow pass's samples
 	RID shadow_sums; // frame size, a layer per soft light: the samples summed over the 7x7 pixels around
 	RID shadow_guide[2]; // frame size: each pixel's depth and normal, packed for the shadow filter's taps and its history
@@ -385,6 +390,8 @@ private:
 		const char *name = nullptr;
 		Vector<RD::Uniform> uniforms;
 		Size2i groups;
+		RID args; // or how many a pass before wrote: this buffer's start, copied from args_from's before the stage
+		RID args_from;
 		uint8_t push[128] = {};
 		uint32_t push_size = 0;
 	};
