@@ -213,6 +213,30 @@ void Box3DBody3D::_lock_inertia(Basis &r_inertia) const {
 	r_inertia = rotation.transposed() * inverse_inertia.inverse() * rotation;
 }
 
+void Box3DBody3D::_undo_locked_rotation() {
+	// Even an enormous inertia yields a little. Left in, that adds up: gravity slowly tips over a body locked upright.
+	const Quaternion after = to_godot(b3Body_GetRotation(body_id));
+	const Quaternion turn = after * rotation_before_step.inverse();
+	const Vector3 free_axes = _get_free_rotation_axes();
+	const bool one_free_axis = free_axes.x + free_axes.y + free_axes.z == 1;
+	const Vector3 axis = one_free_axis ? free_axes : Vector3(1, 1, 1) - free_axes;
+
+	// The part of the turn around that axis.
+	Quaternion twist(turn.x * axis.x, turn.y * axis.y, turn.z * axis.z, turn.w);
+	if (twist.length_squared() < CMP_EPSILON2) {
+		return;
+	}
+	twist.normalize();
+
+	const Quaternion rotation = ((one_free_axis ? twist : turn * twist.inverse()) * rotation_before_step).normalized();
+	if (rotation == after) {
+		return;
+	}
+	const Vector3 center = to_godot(b3Body_GetWorldCenter(body_id));
+	const Vector3 local_center = to_godot(b3Body_GetLocalCenter(body_id));
+	b3Body_SetTransform(body_id, to_box3d_pos(center - rotation.xform(local_center)), to_box3d(rotation));
+}
+
 bool Box3DBody3D::_needs_pre_step() const {
 	if (!in_space()) {
 		return false;
@@ -223,9 +247,7 @@ bool Box3DBody3D::_needs_pre_step() const {
 	if (!is_rigid()) {
 		return false;
 	}
-	const Vector3 free_axes = _get_free_rotation_axes();
-	const bool rotates_around_two_axes = free_axes.x + free_axes.y + free_axes.z == 2;
-	return rotates_around_two_axes || (!custom_integrator && (!uses_world_gravity || constant_force != Vector3() || constant_torque != Vector3()));
+	return _has_partial_angular_lock() || (!custom_integrator && (!uses_world_gravity || constant_force != Vector3() || constant_torque != Vector3()));
 }
 
 void Box3DBody3D::_update_pre_step() {
@@ -938,7 +960,12 @@ void Box3DBody3D::pre_step(float p_step) {
 	}
 
 	if (_has_partial_angular_lock()) {
-		_update_mass_properties();
+		rotation_before_step = to_godot(b3Body_GetRotation(body_id));
+		has_rotation_before_step = true;
+		const Vector3 free_axes = _get_free_rotation_axes();
+		if (free_axes.x + free_axes.y + free_axes.z == 2) {
+			_update_mass_properties();
+		}
 	}
 
 	if (!custom_integrator) {
@@ -961,10 +988,16 @@ void Box3DBody3D::post_step(const b3BodyMoveEvent &p_event) {
 			const b3WorldTransform target = to_box3d_world(kinematic_target);
 			b3Body_SetTransform(body_id, target.p, target.q);
 		}
-	} else if (!p_event.fellAsleep && _has_partial_angular_lock()) {
-		const Vector3 angular_velocity = get_angular_velocity();
-		b3Body_SetAngularVelocity(body_id, to_box3d(angular_velocity * _get_free_rotation_axes()));
+	} else if (_has_partial_angular_lock()) {
+		if (has_rotation_before_step) {
+			_undo_locked_rotation();
+		}
+		if (!p_event.fellAsleep) {
+			const Vector3 angular_velocity = get_angular_velocity();
+			b3Body_SetAngularVelocity(body_id, to_box3d(angular_velocity * _get_free_rotation_axes()));
+		}
 	}
+	has_rotation_before_step = false;
 
 	if (_should_call_queries() && !call_queries_element.in_list()) {
 		space->add_call_queries_body(&call_queries_element);

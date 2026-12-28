@@ -69,6 +69,7 @@ private:
 	Variant custom_integration_userdata;
 
 	Transform3D kinematic_target;
+	Quaternion rotation_before_step;
 
 	Vector3 detached_linear_velocity;
 	Vector3 detached_angular_velocity;
@@ -113,6 +114,7 @@ private:
 	bool custom_center_of_mass = false;
 	bool custom_integrator = false;
 	bool has_kinematic_target = false;
+	bool has_rotation_before_step = false;
 	bool uses_world_gravity = true;
 	bool has_point_gravity = false;
 
@@ -128,6 +130,7 @@ private:
 
 	Vector3 _get_free_rotation_axes() const;
 	bool _has_partial_angular_lock() const;
+	void _undo_locked_rotation();
 	void _lock_inertia(Basis &r_inertia) const;
 
 	bool _needs_pre_step() const;
