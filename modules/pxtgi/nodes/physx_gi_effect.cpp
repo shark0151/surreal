@@ -2426,7 +2426,7 @@ void main() {
 	float rough = clamp(decode_roughness(texelFetch(normal_tex, fp, 0).w), 0.0, 1.0);
 	// Past the roughness cutoff nothing is traced, nor read.
 	if (rough > f.reflect.y) {
-		imageStore(accum, px, vec4(0.0));
+		imageStore(accum, px, vec4(0.0, 0.0, 0.0, -1.0));
 		imageStore(accum_depth, px, vec4(-p.z));
 		return;
 	}
@@ -2448,7 +2448,7 @@ void main() {
 			float taken = 0.0;
 			for (int k = 0; k < 4; k++) {
 				ivec2 q = first + ivec2(k & 1, k >> 1);
-				if (any(lessThan(q, pc.prev_region.xy)) || any(greaterThanEqual(q, pc.prev_region.zw)) || abs(texelFetch(prev_depth_tex, q, 0).r - expected) >= 0.05 * expected) {
+				if (any(lessThan(q, pc.prev_region.xy)) || any(greaterThanEqual(q, pc.prev_region.zw)) || abs(texelFetch(prev_depth_tex, q, 0).r - expected) >= 0.05 * expected || texelFetch(prev_accum, q, 0).a < 0.0) {
 					continue;
 				}
 				float w = ((k & 1) != 0 ? ft.x : 1.0 - ft.x) * ((k >> 1) != 0 ? ft.y : 1.0 - ft.y);
@@ -3050,7 +3050,7 @@ void main() {
 				continue;
 			}
 			float zq = texelFetch(reflect_depth_tex, q, 0).r;
-			if (zq <= 0.0) {
+			if (zq <= 0.0 || texelFetch(light_in, q, 0).a < 0.0) {
 				continue;
 			}
 			vec2 fq = vec2(frame_pixel(q, size));
