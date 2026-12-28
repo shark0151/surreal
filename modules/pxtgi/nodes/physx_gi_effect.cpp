@@ -5043,7 +5043,7 @@ float equal_share(float p_share, float p_far, float p_altitude, float p_rise) {
 		return depth / thick * p_far;
 	}
 	float above = exp(-p_altitude / f.fog.layer.y) - depth * p_rise / (f.fog.layer.x * f.fog.layer.y);
-	return clamp((-f.fog.layer.y * log(above) - p_altitude) / p_rise, 0.0, p_far);
+	return clamp((-f.fog.layer.y * log(max(above, 1e-30)) - p_altitude) / p_rise, 0.0, p_far);
 }
 
 // The map's slice k's far end: its depth.
