@@ -3947,25 +3947,22 @@ void main() {
 			glow_sampled = true;
 			int own = int(f.reflect.z) > 0 ? emissive_at(x) : -1; // the emissive this pixel lies on
 			tb = across(xn);
-			// The cosine rays' two angles step along an R2 sequence by ray, from an offset per pixel: in each 4x4 block, a
-			// cell each of the 4x4 grid over the angles (jittered, the block's grid shifted), so the block's rays cover the
-			// hemisphere evenly, as do each 2x2 of it and the pixels a frame traces. The same rays every trace: nothing
+			// The cosine rays' two angles step along an R2 sequence by ray and a lattice by pixel, searched for the least error
+			// after the filter's passes (all pixels, or those a frame traces): wherever the filter averages, the rays cover
+			// the hemisphere evenly. Chance offsets leave blotches as wide as the filter. The same rays every trace: nothing
 			// averages traces over frames, so new ones would only turn a still view's error into crawl.
-			const uint CELL[16] = uint[](0u, 6u, 7u, 1u, 9u, 15u, 14u, 8u, 10u, 12u, 13u, 11u, 3u, 5u, 4u, 2u);
 			uint pixel_hash = hash_u(uint(px.x) | (uint(px.y) << 16u));
-			uint block_hash = hash_u(uint(px.x >> 2) | (uint(px.y >> 2) << 16u) | 0x80008000u);
-			uint cell = CELL[(px.y & 3) * 4 + (px.x & 3)];
-			vec2 jitter = vec2(float(hash_u(pixel_hash ^ 0x68e31da4u) & 0xffffu), float(hash_u(pixel_hash ^ 0xb5297a4du) & 0xffffu)) / 65536.0;
-			vec2 shift = vec2(float(block_hash & 0xffffu), float(block_hash >> 16u)) / 65536.0;
-			vec2 noise = fract(shift + (vec2(float(cell & 3u), float(cell >> 2u)) + jitter) * 0.25);
+			uvec2 lattice = uint(px.x) * uvec2(3555884912u, 2046805873u) + uint(px.y) * uvec2(833766020u, 1557594187u);
 			rng_state = pixel_hash ^ 0x632be5abu ^ hash_u(uint(thread));
 			float bright_share = bright.count > 0u && bright.total > 0.0 && f.cache.z != 0u ? 0.25 : 0.0;
 			uint bright_phase = (pixel_hash >> 8u) & 3u; // which of the pixel's rays go to the bright list: every fourth
-			cosine_rays -= bright_share > 0.0 ? (int(bright_phase) + RAYS + 3) / 4 - (int(bright_phase) + 3) / 4 : 0;
+			const int bright_before = (int(bright_phase) + 3) / 4;
+			cosine_rays -= bright_share > 0.0 ? (int(bright_phase) + RAYS + 3) / 4 - bright_before : 0;
 			for (int r = thread; r < RAYS; r += THREADS) {
-				float u = fract(noise.x + float(r) * 0.7548776662);
-				float phi = 6.2831853 * fract(noise.y + float(r) * 0.5698402910);
-				vec3 dir = normalize(tb[0] * (sqrt(u) * cos(phi)) + tb[1] * (sqrt(u) * sin(phi)) + xn * sqrt(max(0.0, 1.0 - u)));
+				int nth = bright_share > 0.0 ? r - (int(bright_phase) + r + 3) / 4 + bright_before : r; // of the cosine rays
+				vec2 xi = vec2((lattice + uint(nth) * STEP_R2) >> 8u) / 16777216.0;
+				float phi = 6.2831853 * xi.y;
+				vec3 dir = normalize(tb[0] * (sqrt(xi.x) * cos(phi)) + tb[1] * (sqrt(xi.x) * sin(phi)) + xn * sqrt(1.0 - xi.x));
 				int bright_slot = -1;
 				if (bright_share > 0.0 && (bright_phase + uint(r)) % 4u == 0u && (!bright_sample(x, dir, bright_slot) || dot(dir, xn) <= 0.0)) {
 					continue; // found nothing
@@ -4106,11 +4103,11 @@ void main() {
 	imageStore(age_out, px, vec4(glow ? 128.0 / 255.0 : 0.0));
 }
 )",
-	// PASS_CAP: each pixel's light per hit at most CAP_TIMES the median of its 8 neighbors' on its surface (or a quarter
-	// of their mean, if more): a pixel whose rays found a small bright spot can't flash out of what's around it, also
-	// where most around found little and a few found a lot (whose spread would let it through), while ordinary noise
-	// passes. Not one whose rays saw an emitter's glow. Also writes the guide for the spatial filter (PASS_ATROUS),
-	// and turns the slopes' axes to view space, as the guide's normals.
+	// PASS_CAP: each pixel's light per hit at most CAP_TIMES the mean of its 8 neighbors' on its surface: a pixel whose
+	// rays found a small bright spot can't flash out of what's around it. A window that only one pixel in a few finds is no
+	// such spot: capped, a room it lights gets darker the fewer the rays. Not one whose rays saw an emitter's glow. Also
+	// writes the guide for the spatial filter (PASS_ATROUS), and turns the slopes' axes to view space, as the guide's
+	// normals.
 	R"(
 #[compute]
 #version 450
@@ -4184,15 +4181,12 @@ void main() {
 		test = brightness(light) > 3.0 * around / max(lit, 1.0);
 	}
 	if (test) {
-		// Single samples: a loose cap keeps their light.
-		const float CAP_TIMES = 8.0;
+		const float CAP_TIMES = 32.0;
 		vec3 p = view_from_pixel(vec2(fp), depth, f.proj_info, f.clip.x, f.clip.y);
 		vec3 n = normalize(texelFetch(normal_tex, fp, 0).xyz * 2.0 - 1.0);
 		float tolerance = 0.02 + 0.01 * -p.z;
-		float around[8]; // the neighbors' luminance, sorted as they come
 		int count = 0;
 		float sum = 0.0;
-		float sum2 = 0.0;
 		for (int k = 0; k < 9; k++) {
 			ivec2 q = px + ivec2(k % 3 - 1, k / 3 - 1);
 			if (k == 4 || any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, f.sizes.zw))) {
@@ -4207,19 +4201,12 @@ void main() {
 			vec3 qn = normalize(texelFetch(normal_tex, qp, 0).xyz * 2.0 - 1.0);
 			float y = brightness(light_at(q));
 			if (abs(dot(n, qv - p)) < tolerance && dot(n, qn) > 0.9 && y >= 0.0) {
-				int at = count;
-				while (at > 0 && around[at - 1] > y) {
-					around[at] = around[at - 1];
-					at--;
-				}
-				around[at] = y;
 				count++;
 				sum += y;
-				sum2 += y * y;
 			}
 		}
 		if (count >= 3) {
-			float cap = CAP_TIMES * max(around[(count - 1) / 2], 0.25 * sum / float(count));
+			float cap = CAP_TIMES * sum / float(count);
 			float own = brightness(light);
 			if (own > cap) {
 				light.rgb *= cap / own;
