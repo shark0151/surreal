@@ -4244,7 +4244,8 @@ void main() {
 		test = brightness(light) > 3.0 * around / max(lit, 1.0);
 	}
 	if (test) {
-		const float CAP_TIMES = 32.0;
+		// The fewer the rays, the more a lone hit stands out: 32 times at 16 rays.
+		float CAP_TIMES = 32.0 * max(sqrt(16.0 / f.cache.w), 1.0);
 		vec3 p = view_from_pixel(vec2(fp), depth, f.proj_info, f.clip.x, f.clip.y);
 		vec3 n = surface_normal(depth_tex, fp, depth, p, normalize(texelFetch(normal_tex, fp, 0).xyz * 2.0 - 1.0));
 		float tolerance = 0.02 + 0.01 * -p.z;
