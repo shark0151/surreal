@@ -2281,6 +2281,9 @@ void main() {
 	float premul_alpha = 1.0;
 #endif // PREMUL_ALPHA_USED
 	vec4 fog = vec4(0.0);
+#ifdef SEEN_THROUGH_USED
+	vec4 seen_through = vec4(0.0);
+#endif
 #if defined(CUSTOM_RADIANCE_USED)
 	vec4 custom_radiance = vec4(0.0);
 #endif
@@ -2465,6 +2468,9 @@ void main() {
 	// Convert colors to linear
 	albedo = srgb_to_linear(albedo);
 	emission = srgb_to_linear(emission);
+#ifdef SEEN_THROUGH_USED
+	seen_through.rgb = srgb_to_linear(seen_through.rgb);
+#endif
 
 #ifdef USE_DECALS
 
@@ -2993,8 +2999,23 @@ void main() {
 	fog.xy = unpackHalf2x16(fog_rg);
 	fog.zw = unpackHalf2x16(fog_ba);
 
-	frag_color.rgb = mix(frag_color.rgb, fog.rgb, fog.a);
+	// What shows from behind has its fog on it already: the fog in front covers the rest alone.
+#if defined(BLEND_ADD_USED)
+	float fog_share = 0.0;
+#elif defined(BLEND_PREMUL_ALPHA_USED)
+	float fog_share = alpha;
+#else
+	float fog_share = 1.0;
+#endif
+#ifdef SEEN_THROUGH_USED
+	fog_share = max(fog_share - float(seen_through.a), 0.0);
+#endif
+	frag_color.rgb = frag_color.rgb * (1.0 - fog.a) + fog.rgb * (fog.a * fog_share);
 #endif // !FOG_DISABLED
+
+#ifdef SEEN_THROUGH_USED
+	frag_color.rgb += seen_through.rgb;
+#endif
 
 	// Tonemap before writing as we are writing to an sRGB framebuffer
 	frag_color.rgb *= exposure;

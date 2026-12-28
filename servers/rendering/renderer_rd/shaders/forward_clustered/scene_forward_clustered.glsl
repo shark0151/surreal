@@ -1317,6 +1317,9 @@ void fragment_shader(in SceneData scene_data) {
 	vec2 anisotropy_flow = vec2(1.0, 0.0);
 	vec3 energy_compensation = vec3(1.0);
 	vec4 fog = vec4(0.0, 0.0, 0.0, 1.0);
+#ifdef SEEN_THROUGH_USED
+	vec4 seen_through = vec4(0.0);
+#endif
 #if defined(CUSTOM_RADIANCE_USED)
 	vec4 custom_radiance = vec4(0.0);
 #endif
@@ -3384,8 +3387,23 @@ void fragment_shader(in SceneData scene_data) {
 #endif //USE_NO_SHADING
 
 #ifndef FOG_DISABLED
-	frag_color.rgb = frag_color.rgb * fog_through + fog.rgb;
+	// What shows from behind has its fog on it already: the fog in front covers the rest alone.
+#if defined(BLEND_ADD_USED)
+	float fog_share = 0.0;
+#elif defined(BLEND_PREMUL_ALPHA_USED)
+	float fog_share = alpha;
+#else
+	float fog_share = 1.0;
+#endif
+#ifdef SEEN_THROUGH_USED
+	fog_share = max(fog_share - float(seen_through.a), 0.0);
+#endif
+	frag_color.rgb = frag_color.rgb * fog_through + fog.rgb * fog_share;
 #endif //!FOG_DISABLED
+
+#ifdef SEEN_THROUGH_USED
+	frag_color.rgb += seen_through.rgb;
+#endif
 
 #if defined(PREMUL_ALPHA_USED) && !defined(MODE_RENDER_DEPTH)
 	frag_color.rgb *= premul_alpha;

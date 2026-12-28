@@ -1132,6 +1132,9 @@ void main() {
 	float premul_alpha_highp = 1.0;
 #endif
 	vec4 fog_highp = vec4(0.0);
+#ifdef SEEN_THROUGH_USED
+	vec4 seen_through = vec4(0.0);
+#endif
 #if defined(CUSTOM_RADIANCE_USED)
 	vec4 custom_radiance_highp = vec4(0.0);
 #endif
@@ -2418,8 +2421,23 @@ void main() {
 
 #ifndef FOG_DISABLED
 	// Draw "fixed" fog before volumetric fog to ensure volumetric fog can appear in front of the sky.
-	out_color.rgb = mix(out_color.rgb, fog.rgb, fog.a);
+	// What shows from behind has its fog on it already: the fog in front covers the rest alone.
+#if defined(BLEND_ADD_USED)
+	half fog_share = half(0.0);
+#elif defined(BLEND_PREMUL_ALPHA_USED)
+	half fog_share = alpha;
+#else
+	half fog_share = half(1.0);
+#endif
+#ifdef SEEN_THROUGH_USED
+	fog_share = max(fog_share - half(seen_through.a), half(0.0));
+#endif
+	out_color.rgb = out_color.rgb * (half(1.0) - fog.a) + fog.rgb * (fog.a * fog_share);
 #endif // !FOG_DISABLED
+
+#ifdef SEEN_THROUGH_USED
+	out_color.rgb += hvec3(seen_through.rgb);
+#endif
 
 	// On mobile we use a UNORM buffer with 10bpp which results in a range from 0.0 - 1.0 resulting in HDR breaking
 	// We divide by sc_luminance_multiplier to support a range from 0.0 - 2.0 both increasing precision on bright and darker images
