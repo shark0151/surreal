@@ -233,7 +233,7 @@ public:
 		bool multi_bounce = true; // off-screen hits light from the radiance cache
 		int light_change_age = 1 << 20; // frames since the light sources changed (0: this frame): the GI follows quickly for a while
 		int reflection_mode = 2; // 0: Godot's own, 1: screen space, 2: screen space then the collision shapes, 3: and the probes
-		float reflection_cutoff = 0.5f; // rougher surfaces keep Godot's reflection (probes, sky)
+		float reflection_cutoff = 0.5f; // rougher surfaces reflect the bounce light around them
 		bool fog_traced = true; // off: the scene's shaders draw a planet's fog themselves, without shadows in it
 		int fog_scale = 4; // a fog screen texel's side in pixels
 		int fog_steps = 8; // the most steps a fog screen texel's ray is marched in

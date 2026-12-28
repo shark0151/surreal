@@ -2165,7 +2165,7 @@ void main() {
 	// PASS_REFLECT: one reflection ray per texel at half size, the view mirrored about a normal drawn from the surface's
 	// roughness (GGX), so a mirror's rays stay together and a rough surface's spread. Marched against the depth buffer,
 	// then (traced mode) the collision shapes; stores the light found and whether anything was. Surfaces rougher than
-	// the cutoff, and rays that find nothing, are left to Godot's own reflection (probes, sky).
+	// the cutoff take the bounce light instead (PASS_RESOLVE); rays that find nothing leave it to Godot's (probes, sky).
 	R"(
 #[compute]
 #version 450
@@ -2607,7 +2607,8 @@ void main() {
 	// PASS_RESOLVE: up to Godot's GI buffer size, each pixel taking the accumulated texels around it that lie on the
 	// same surface (close in depth, facing the same way). Written as Godot's ambient buffer: rgb the light the hits
 	// saw, alpha the fraction that hit, which the surface shader mixes over its own ambient light, then multiplies by
-	// the albedo. The reflection buffer is left to Godot (alpha 0).
+	// the albedo. The reflection buffer takes the traced reflections and, on surfaces too rough for them, that same light
+	// (a broad reflection sees about what a diffuse bounce does); what saw nothing is left to Godot's reflection (sky).
 	R"(
 #[compute]
 #version 450
@@ -2721,6 +2722,8 @@ void main() {
 	// surface; alpha is how many of their rays found something, the rest left to Godot's reflection (probes, sky).
 	vec4 reflection = vec4(0.0);
 	float rough = clamp(decode_roughness(nr.w), 0.0, 1.0);
+	// How much of the reflection the rays and the probes leave open: all of it on a surface too rough to be traced.
+	float untraced = int(f.reflect.x) != 0 ? 1.0 : 0.0;
 	// Only surfaces smooth enough to have taken reflection rays gather them.
 	if (int(f.reflect.x) != 0 && rough <= f.reflect.y) {
 		// This pixel in reflection texels.
@@ -2774,6 +2777,7 @@ void main() {
 			// switch between two different reflections.
 			float fade = smoothstep(0.0, 1.0, (f.reflect.y - rough) / max(0.25 * f.reflect.y, 1e-3));
 			reflection = vec4(r.a > 1e-3 ? r.rgb / r.a : vec3(0.0), r.a * fade);
+			untraced = 1.0 - fade;
 		}
 	}
 	// Traced + probes: inside a probe's box, what the rays leave (misses, the cutoff's fade, rougher surfaces) is the
@@ -2789,6 +2793,7 @@ void main() {
 				float a = reflection.a;
 				float alpha = a + (1.0 - a) * weight;
 				reflection = vec4((reflection.rgb * a + from_probe * (1.0 - a) * weight) / alpha, alpha);
+				untraced *= 1.0 - weight;
 			}
 		}
 	}
@@ -2796,6 +2801,7 @@ void main() {
 	// reaching), and their reflection where the lobe is left to Godot's sky, which doesn't hold them (the rays and
 	// probes see them): added over the sky with a small alpha, as the ambient light's is.
 	vec3 emitted = vec3(0.0);
+	vec3 glint = vec3(0.0);
 	if (!front && int(f.reflect.z) > 0 && (reaching > 0.0 || max(max(emissive_shadow.x, emissive_shadow.y), max(emissive_shadow.z, emissive_shadow.w)) > 0.0)) {
 		vec3 xw = (f.view_to_world * vec4(p + n * (0.001 + 0.0003 * d), 1.0)).xyz;
 		vec3 nw = normalize(mat3(f.view_to_world) * n);
@@ -2805,7 +2811,6 @@ void main() {
 		a2 *= a2;
 		float sharpness = reflection.a < 0.999 ? clamp(0.5 / (a2 * max(dot(n, -view), 0.05)), 0.1, 1e5) : 0.0;
 		float norm = sharpness > 0.0 ? lobe_norm(sharpness) : 0.0;
-		vec3 glint = vec3(0.0);
 		for (int i = 0; i < int(f.reflect.z); i++) {
 			float shadow = i < int(f.shadow_lights.w) ? emissive_shadow[min(i, 3)] : reaching;
 			if (shadow > 0.0) {
@@ -2817,18 +2822,16 @@ void main() {
 			}
 		}
 		glint *= (1.0 - reflection.a) * f.misc.z;
-		float peak = max(glint.r, max(glint.g, glint.b));
-		if (peak > 0.0) {
-			float alpha = max(reflection.a, max(1e-3, peak / 30000.0));
-			reflection = vec4((reflection.rgb * reflection.a + glint) / alpha, alpha);
-		}
 	}
-	imageStore(reflection_buffer, px, round_hits(reflection));
 	if (front) {
+		imageStore(reflection_buffer, px, round_hits(reflection));
 		return;
 	}
 
 	int debug = int(f.misc.w);
+	if (debug != 0 && debug != 6) {
+		imageStore(reflection_buffer, px, round_hits(reflection)); // most of these views end early
+	}
 	if (debug == 7 && f.shadow_lights.x > 0) {
 		return; // the shadow passes show the mask
 	}
@@ -2906,6 +2909,23 @@ void main() {
 		imageStore(ambient_buffer, px, vec4(vec3(gi.a), 1.0));
 		return;
 	}
+	// A rough surface's reflection: Godot's own is the sky with nothing in the way, a pale film over everything indoors.
+	// The light this spot's rays found stands in for it, the sky showing only by the share of them that got out, both
+	// leaning to the side the reflection looks. (The light from one direction changes one and a half times as fast as the
+	// light a surface facing it gathers; a rougher surface gathers more broadly.)
+	vec3 reflected_light = reflection.rgb * reflection.a + glint;
+	float covered = reflection.a;
+	if (untraced > 0.0) {
+		vec3 r = normalize(mix(reflect(normalize(p), n), n, rough * rough)) * mix(1.5, 1.0, rough);
+		vec4 broad = turned_light(gi, slopes, r * axes);
+		reflected_light += broad.rgb * f.misc.z * untraced;
+		covered += broad.a * untraced;
+	}
+	float brightest = max(reflected_light.r, max(reflected_light.g, reflected_light.b));
+	if (brightest > 0.0) {
+		covered = max(covered, max(1e-3, brightest / 30000.0));
+	}
+	imageStore(reflection_buffer, px, round_hits(vec4(covered > 0.0 ? reflected_light / covered : vec3(0.0), covered)));
 	gi.rgb += emitted;
 	// rgb is premultiplied by the fraction of rays that hit (alpha), so the surface shader's mix with its own ambient
 	// light gives ambient * (1 - alpha) + rgb; light from the emissive samples alone (no ray hit) keeps a small alpha,
