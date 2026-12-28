@@ -147,14 +147,16 @@ void Shape3D::_update_shape() {
 }
 
 void Shape3D::_validate_property(PropertyInfo &p_property) const {
-	if (p_property.name == "custom_solver_bias" && GLOBAL_GET(PhysicsServer3DManager::setting_property_name) == PhysicsServer3DManager::JOLT_PHYSICS_NAME) {
-		// This property is not used by Jolt Physics. Hide it from the editor to avoid confusion.
+	const String physics_engine = GLOBAL_GET(PhysicsServer3DManager::setting_property_name);
+
+	if (p_property.name == "custom_solver_bias" && (physics_engine == PhysicsServer3DManager::JOLT_PHYSICS_NAME || physics_engine == PhysicsServer3DManager::BOX3D_PHYSICS_NAME)) {
+		// This property is not used by Jolt Physics and Box3D. Hide it from the editor to avoid confusion.
 		// Third-party physics engines may make use of this property, so we leave it visible for those.
 		p_property.usage = PROPERTY_USAGE_STORAGE;
 	}
 
-	if (p_property.name == "margin" && GLOBAL_GET(PhysicsServer3DManager::setting_property_name) == PhysicsServer3DManager::GODOT_PHYSICS_3D_NAME) {
-		// This property is not used by GodotPhysics3D. Hide it from the editor to avoid confusion.
+	if (p_property.name == "margin" && (physics_engine == PhysicsServer3DManager::GODOT_PHYSICS_3D_NAME || physics_engine == PhysicsServer3DManager::BOX3D_PHYSICS_NAME)) {
+		// This property is not used by GodotPhysics3D and Box3D. Hide it from the editor to avoid confusion.
 		// Third-party physics engines may make use of this property, so we leave it visible for those.
 		p_property.usage = PROPERTY_USAGE_STORAGE;
 	}

@@ -1,0 +1,58 @@
+#!/usr/bin/env python
+from misc.utility.scons_hints import *
+
+from methods import using_clang
+
+Import("env")
+Import("env_modules")
+
+env_box3d = env_modules.Clone()
+
+# Thirdparty source files
+
+thirdparty_dir = "#thirdparty/box3d/"
+
+env_box3d.Prepend(CPPPATH=[thirdparty_dir + "include"])
+
+# Every space owns a world, and the editor opens many of them.
+env_box3d.Append(CPPDEFINES=[("B3_MAX_WORLDS", 1024)])
+
+if env.dev_build:
+    env_box3d.Append(CPPDEFINES=["B3_ENABLE_ASSERT"])
+
+if env["precision"] == "double":
+    env_box3d.Append(CPPDEFINES=["BOX3D_DOUBLE_PRECISION"])
+
+if env["platform"] == "web" and env["wasm_simd"]:
+    env_box3d.Append(CCFLAGS=["-msse2", "-msimd128"])
+
+env_thirdparty = env_box3d.Clone()
+env_thirdparty.disable_warnings()
+
+# Box3D is only deterministic across compilers without contracted multiply-adds.
+if not env.msvc:
+    env_thirdparty.Append(CCFLAGS=["-ffp-contract=off"])
+
+thirdparty_obj = []
+
+if env.msvc and not using_clang(env) and env["arch"] == "x86_64":
+    # The eight wide solver is picked at run time, but MSVC only compiles it with AVX2 on.
+    env_avx2 = env_thirdparty.Clone()
+    env_avx2.Append(CCFLAGS=["/arch:AVX2"])
+    wide_source = env.File(thirdparty_dir + "src/wide8.c")
+    sources = [f for f in env.Glob(thirdparty_dir + "src/*.c") if f.name != "wide8.c"]
+    env_thirdparty.add_source_files(thirdparty_obj, sources)
+    env_avx2.add_source_files(thirdparty_obj, [wide_source])
+else:
+    env_thirdparty.add_source_files(thirdparty_obj, thirdparty_dir + "src/*.c")
+
+env.modules_sources += thirdparty_obj
+
+# Godot source files
+
+module_obj = []
+env_box3d.add_source_files(module_obj, "*.cpp")
+env.modules_sources += module_obj
+
+# Needed to force rebuilding the module files when the thirdparty library is updated.
+env.Depends(module_obj, thirdparty_obj)

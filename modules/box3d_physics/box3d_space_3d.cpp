@@ -1,0 +1,330 @@
+/**************************************************************************/
+/*  box3d_space_3d.cpp                                                    */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
+#include "box3d_space_3d.h"
+
+#include "box3d_area_3d.h"
+#include "box3d_body_3d.h"
+#include "box3d_joint_3d.h"
+#include "box3d_physics_direct_space_state_3d.h"
+#include "box3d_project_settings.h"
+
+#include "core/object/worker_thread_pool.h"
+
+constexpr double SPACE_DEFAULT_CONTACT_RECYCLE_RADIUS = 0.01;
+constexpr double SPACE_DEFAULT_CONTACT_MAX_SEPARATION = 0.05;
+constexpr double SPACE_DEFAULT_CONTACT_MAX_ALLOWED_PENETRATION = 0.01;
+constexpr double SPACE_DEFAULT_CONTACT_DEFAULT_BIAS = 0.8;
+constexpr double SPACE_DEFAULT_SLEEP_THRESHOLD_LINEAR = 0.1;
+constexpr double SPACE_DEFAULT_SLEEP_THRESHOLD_ANGULAR = 8.0 * Math::PI / 180;
+constexpr double SPACE_DEFAULT_TIME_TO_SLEEP = 0.5;
+constexpr double SPACE_DEFAULT_SOLVER_ITERATIONS = 8;
+
+constexpr uint32_t CONTACT_BATCH_SIZE = 64;
+
+static float mix_friction(float p_friction_a, uint64_t p_material_a, float p_friction_b, uint64_t p_material_b) {
+	const float friction_a = (p_material_a & Box3DSpace3D::MATERIAL_ROUGH) != 0 ? -p_friction_a : p_friction_a;
+	const float friction_b = (p_material_b & Box3DSpace3D::MATERIAL_ROUGH) != 0 ? -p_friction_b : p_friction_b;
+	return Math::abs(MIN(friction_a, friction_b));
+}
+
+static float mix_restitution(float p_restitution_a, uint64_t p_material_a, float p_restitution_b, uint64_t p_material_b) {
+	const float restitution_a = (p_material_a & Box3DSpace3D::MATERIAL_ABSORBENT) != 0 ? -p_restitution_a : p_restitution_a;
+	const float restitution_b = (p_material_b & Box3DSpace3D::MATERIAL_ABSORBENT) != 0 ? -p_restitution_b : p_restitution_b;
+	return CLAMP(restitution_a + restitution_b, 0.0f, 1.0f);
+}
+
+static bool filter_pair(b3ShapeId p_shape_a, b3ShapeId p_shape_b, void *p_context) {
+	const Box3DBody3D *body_a = Box3DShapeInstance::from_id(p_shape_a)->object->as_body();
+	const Box3DBody3D *body_b = Box3DShapeInstance::from_id(p_shape_b)->object->as_body();
+	return body_a != nullptr && body_b != nullptr && body_a->can_interact_with(*body_b);
+}
+
+static void *enqueue_task(b3TaskCallback *p_task, void *p_task_context, void *p_user_context, b3TaskType p_type) {
+	const WorkerThreadPool::TaskID id = WorkerThreadPool::get_singleton()->add_native_task(p_task, p_task_context, true, SNAME("Box3D"));
+	// Box3D takes null for a task that has already been run.
+	return reinterpret_cast<void *>((intptr_t)id + 1);
+}
+
+static void finish_task(void *p_user_task, void *p_user_context) {
+	WorkerThreadPool::get_singleton()->wait_for_task_completion(reinterpret_cast<intptr_t>(p_user_task) - 1);
+}
+
+static int get_worker_count() {
+#ifdef THREADS_ENABLED
+	if (Box3DProjectSettings::worker_threads > 0) {
+		return MIN(Box3DProjectSettings::worker_threads, B3_MAX_WORKERS);
+	}
+	return CLAMP(WorkerThreadPool::get_singleton()->get_thread_count() / 2, 1, 8);
+#else
+	return 1;
+#endif
+}
+
+Box3DSpace3D::Box3DSpace3D() {
+	b3WorldDef def = b3DefaultWorldDef();
+	def.gravity = b3Vec3_zero;
+	def.restitutionThreshold = Box3DProjectSettings::bounce_velocity_threshold;
+	def.contactHertz = Box3DProjectSettings::contact_hertz;
+	def.contactDampingRatio = Box3DProjectSettings::contact_damping_ratio;
+	def.contactSpeed = Box3DProjectSettings::contact_push_speed;
+	def.maximumLinearSpeed = Box3DProjectSettings::max_linear_velocity;
+	def.enableSleep = Box3DProjectSettings::sleep_allowed;
+	def.frictionCallback = mix_friction;
+	def.restitutionCallback = mix_restitution;
+	def.workerCount = get_worker_count();
+	def.enqueueTask = enqueue_task;
+	def.finishTask = finish_task;
+	world_id = b3CreateWorld(&def);
+	ERR_FAIL_COND_MSG(B3_IS_NULL(world_id), "Failed to create a Box3D world. There may be too many physics spaces.");
+
+	b3World_SetCustomFilterCallback(world_id, filter_pair, nullptr);
+}
+
+Box3DSpace3D::~Box3DSpace3D() {
+	if (direct_state != nullptr) {
+		memdelete(direct_state);
+	}
+	if (B3_IS_NON_NULL(world_id)) {
+		b3DestroyWorld(world_id);
+	}
+}
+
+b3BodyId Box3DSpace3D::get_anchor_body_id() {
+	if (B3_IS_NULL(anchor_body_id)) {
+		const b3BodyDef def = b3DefaultBodyDef();
+		anchor_body_id = b3CreateBody(world_id, &def);
+	}
+	return anchor_body_id;
+}
+
+double Box3DSpace3D::get_param(PS3DE::SpaceParameter p_param) const {
+	switch (p_param) {
+		case PS3DE::SPACE_PARAM_CONTACT_RECYCLE_RADIUS: {
+			return SPACE_DEFAULT_CONTACT_RECYCLE_RADIUS;
+		}
+		case PS3DE::SPACE_PARAM_CONTACT_MAX_SEPARATION: {
+			return SPACE_DEFAULT_CONTACT_MAX_SEPARATION;
+		}
+		case PS3DE::SPACE_PARAM_CONTACT_MAX_ALLOWED_PENETRATION: {
+			return SPACE_DEFAULT_CONTACT_MAX_ALLOWED_PENETRATION;
+		}
+		case PS3DE::SPACE_PARAM_CONTACT_DEFAULT_BIAS: {
+			return SPACE_DEFAULT_CONTACT_DEFAULT_BIAS;
+		}
+		case PS3DE::SPACE_PARAM_BODY_LINEAR_VELOCITY_SLEEP_THRESHOLD: {
+			return SPACE_DEFAULT_SLEEP_THRESHOLD_LINEAR;
+		}
+		case PS3DE::SPACE_PARAM_BODY_ANGULAR_VELOCITY_SLEEP_THRESHOLD: {
+			return SPACE_DEFAULT_SLEEP_THRESHOLD_ANGULAR;
+		}
+		case PS3DE::SPACE_PARAM_BODY_TIME_TO_SLEEP: {
+			return SPACE_DEFAULT_TIME_TO_SLEEP;
+		}
+		case PS3DE::SPACE_PARAM_SOLVER_ITERATIONS: {
+			return SPACE_DEFAULT_SOLVER_ITERATIONS;
+		}
+		default: {
+			ERR_FAIL_V_MSG(0.0, vformat("Unhandled space parameter: '%d'. This should not happen. Please report this.", p_param));
+		}
+	}
+}
+
+void Box3DSpace3D::set_param(PS3DE::SpaceParameter p_param, double p_value) {
+	WARN_PRINT("Space-specific solver parameters are not supported when using Box3D. Any such value will be ignored. Use the project settings instead.");
+}
+
+Box3DPhysicsDirectSpaceState3D *Box3DSpace3D::get_direct_state() {
+	if (direct_state == nullptr) {
+		direct_state = memnew(Box3DPhysicsDirectSpaceState3D(this));
+	}
+	return direct_state;
+}
+
+void Box3DSpace3D::default_area_changed() {
+	b3World_SetGravity(world_id, default_area->is_point_gravity() ? b3Vec3_zero : to_box3d(default_area->compute_gravity(Vector3())));
+	for (SelfList<Box3DBody3D> *E = bodies.first(); E != nullptr; E = E->next()) {
+		E->self()->default_area_changed();
+	}
+}
+
+void Box3DSpace3D::body_removed(Box3DBody3D *p_body) {
+	for (Box3DArea3D *area : areas) {
+		area->object_removed(p_body);
+	}
+}
+
+void Box3DSpace3D::add_area(Box3DArea3D *p_area) {
+	areas.push_back(p_area);
+	if (p_area == default_area) {
+		default_area_changed();
+	}
+}
+
+void Box3DSpace3D::remove_area(Box3DArea3D *p_area) {
+	areas.erase(p_area);
+	for (Box3DArea3D *area : areas) {
+		area->object_removed(p_area);
+	}
+}
+
+void Box3DSpace3D::commit_shapes() {
+	while (dirty_objects.first() != nullptr) {
+		dirty_objects.first()->self()->commit_shapes();
+	}
+}
+
+b3QueryFilter Box3DSpace3D::make_query_filter(uint32_t p_collision_mask) {
+	// Matches the layer in the lower half of the shape's category, and again in the upper half of its mask.
+	b3QueryFilter filter = b3DefaultQueryFilter();
+	filter.categoryBits = (uint64_t)p_collision_mask << 32;
+	filter.maskBits = p_collision_mask;
+	return filter;
+}
+
+void Box3DSpace3D::query_aabb(const b3AABB &p_aabb, uint32_t p_collision_mask, LocalVector<Box3DShapeInstance *> &r_instances) const {
+	if (p_collision_mask == 0) {
+		return;
+	}
+
+	const auto collect = [](b3ShapeId p_shape_id, void *p_context) -> bool {
+		static_cast<LocalVector<Box3DShapeInstance *> *>(p_context)->push_back(Box3DShapeInstance::from_id(p_shape_id));
+		return true;
+	};
+	b3World_OverlapAABB(world_id, p_aabb, make_query_filter(p_collision_mask), collect, &r_instances);
+}
+
+void Box3DSpace3D::_update_contacts_batch(uint32_t p_batch, void *p_userdata) {
+	LocalVector<b3ContactData> buffer;
+	const uint32_t end = MIN((p_batch + 1) * CONTACT_BATCH_SIZE, contact_bodies.size());
+	for (uint32_t i = p_batch * CONTACT_BATCH_SIZE; i < end; i++) {
+		contact_bodies[i]->update_contacts(buffer);
+	}
+}
+
+void Box3DSpace3D::_update_contacts() {
+	const int batch_count = Math::division_round_up(contact_bodies.size(), CONTACT_BATCH_SIZE);
+	const int task_count = MIN(batch_count, get_worker_count());
+	if (task_count > 1) {
+		const WorkerThreadPool::GroupID group = WorkerThreadPool::get_singleton()->add_template_group_task(this, &Box3DSpace3D::_update_contacts_batch, (void *)nullptr, batch_count, task_count, true, SNAME("Box3DContacts"));
+		WorkerThreadPool::get_singleton()->wait_for_group_task_completion(group);
+	} else {
+		for (int i = 0; i < batch_count; i++) {
+			_update_contacts_batch(i, nullptr);
+		}
+	}
+	contact_bodies.clear();
+}
+
+void Box3DSpace3D::step(float p_step) {
+	stepping = true;
+	last_step = p_step;
+
+	commit_shapes();
+
+	while (dirty_joints.first() != nullptr) {
+		dirty_joints.first()->self()->commit();
+	}
+
+	for (SelfList<Box3DBody3D> *E = pre_step_bodies.first(); E != nullptr;) {
+		// Bodies may remove themselves.
+		SelfList<Box3DBody3D> *next = E->next();
+		E->self()->pre_step(p_step);
+		E = next;
+	}
+
+	b3World_Step(world_id, p_step, Box3DProjectSettings::substeps);
+
+	const b3BodyEvents events = b3World_GetBodyEvents(world_id);
+	for (int i = 0; i < events.moveCount; i++) {
+		const b3BodyMoveEvent &event = events.moveEvents[i];
+		Box3DBody3D *body = static_cast<Box3DCollisionObject3D *>(event.userData)->as_body();
+		body->post_step(event);
+		if (body->reports_contacts()) {
+			contact_bodies.push_back(body);
+		}
+	}
+	_update_contacts();
+
+#ifdef DEBUG_ENABLED
+	_update_debug_contacts(events);
+#endif
+
+	for (Box3DArea3D *area : areas) {
+		area->update_overlaps();
+	}
+
+	stepping = false;
+}
+
+void Box3DSpace3D::call_queries() {
+	while (call_queries_bodies.first() != nullptr) {
+		SelfList<Box3DBody3D> *element = call_queries_bodies.first();
+		element->remove_from_list();
+		element->self()->call_queries();
+	}
+
+	// Areas may be removed by the callbacks.
+	const LocalVector<Box3DArea3D *> called_areas(areas);
+	for (Box3DArea3D *area : called_areas) {
+		if (areas.has(area)) {
+			area->call_queries();
+		}
+	}
+}
+
+#ifdef DEBUG_ENABLED
+
+void Box3DSpace3D::_update_debug_contacts(const b3BodyEvents &p_events) {
+	debug_contact_count = 0;
+
+	Vector3 *contacts_ptr = debug_contacts.ptrw();
+	for (int i = 0; i < p_events.moveCount && debug_contact_count < debug_contacts.size(); i++) {
+		const b3BodyId body_id = p_events.moveEvents[i].bodyId;
+		contact_buffer.resize(b3Body_GetContactCapacity(body_id));
+		const int count = b3Body_GetContactData(body_id, contact_buffer.ptr(), contact_buffer.size());
+		for (int j = 0; j < count; j++) {
+			const Vector3 center = to_godot(b3Body_GetWorldCenter(b3Shape_GetBody(contact_buffer[j].shapeIdA)));
+			for (int k = 0; k < contact_buffer[j].manifoldCount; k++) {
+				const b3Manifold &manifold = contact_buffer[j].manifolds[k];
+				for (int l = 0; l < manifold.pointCount && debug_contact_count < debug_contacts.size(); l++) {
+					contacts_ptr[debug_contact_count++] = center + to_godot(manifold.points[l].anchorA);
+				}
+			}
+		}
+	}
+}
+
+void Box3DSpace3D::set_max_debug_contacts(int p_count) {
+	debug_contacts.resize(p_count);
+	debug_contact_count = MIN(debug_contact_count, p_count);
+}
+
+#endif

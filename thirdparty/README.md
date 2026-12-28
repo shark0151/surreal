@@ -97,6 +97,18 @@ Patches:
 - `0007-unused-value.patch` ([GH-125561](https://github.com/godotengine/godot/pull/125561))
 
 
+## box3d
+
+- Upstream: https://github.com/erincatto/box3d
+- Version: 0.1.0 (804557eb957ae77454c33f09b34a23bd4ffb0708, 2026)
+- License: MIT
+
+Files extracted from upstream source:
+
+- `include/` and `src/`, without `CMakeLists.txt`, `box3d.natvis` and `box3d.pc.in`
+- `LICENSE`
+
+
 ## brotli
 
 - Upstream: https://github.com/google/brotli
