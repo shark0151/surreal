@@ -229,6 +229,8 @@ public:
 
 	virtual void body_set_axis_velocity(RID p_body, const Vector3 &p_axis_velocity) = 0;
 
+	virtual void body_skip_step(RID p_body) {} // Only Box3D can.
+
 	virtual void body_set_axis_lock(RID p_body, PS3DE::BodyAxis p_axis, bool p_lock) = 0;
 	virtual bool body_is_axis_locked(RID p_body, PS3DE::BodyAxis p_axis) const = 0;
 

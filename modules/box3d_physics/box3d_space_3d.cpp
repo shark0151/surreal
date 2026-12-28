@@ -35,6 +35,7 @@
 #include "box3d_joint_3d.h"
 #include "box3d_physics_direct_space_state_3d.h"
 #include "box3d_project_settings.h"
+#include "box3d_skipped_step.h"
 
 #include "core/object/worker_thread_pool.h"
 
@@ -179,6 +180,13 @@ void Box3DSpace3D::body_removed(Box3DBody3D *p_body) {
 	for (Box3DArea3D *area : areas) {
 		area->object_removed(p_body);
 	}
+	skipping_bodies.erase(p_body);
+}
+
+void Box3DSpace3D::skip_step(Box3DBody3D *p_body) {
+	if (!skipping_bodies.has(p_body)) {
+		skipping_bodies.push_back(p_body);
+	}
 }
 
 void Box3DSpace3D::add_area(Box3DArea3D *p_area) {
@@ -256,11 +264,25 @@ void Box3DSpace3D::step(float p_step) {
 	for (SelfList<Box3DBody3D> *E = pre_step_bodies.first(); E != nullptr;) {
 		// Bodies may remove themselves.
 		SelfList<Box3DBody3D> *next = E->next();
-		E->self()->pre_step(p_step);
+		if (!skipping_bodies.has(E->self())) {
+			E->self()->pre_step(p_step);
+		}
 		E = next;
 	}
 
+	Box3DSkippedStep *skipped = nullptr;
+	if (!skipping_bodies.is_empty()) {
+		LocalVector<b3BodyId> ids;
+		for (const Box3DBody3D *body : skipping_bodies) {
+			ids.push_back(body->get_body_id());
+		}
+		skipped = box3d_begin_skipped_step(world_id, ids.ptr(), ids.size());
+		skipping_bodies.clear();
+	}
+
 	b3World_Step(world_id, p_step, Box3DProjectSettings::substeps);
+
+	box3d_end_skipped_step(skipped);
 
 	const b3BodyEvents events = b3World_GetBodyEvents(world_id);
 	for (int i = 0; i < events.moveCount; i++) {

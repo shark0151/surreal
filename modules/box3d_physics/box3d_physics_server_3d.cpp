@@ -828,6 +828,15 @@ void Box3DPhysicsServer3D::body_set_axis_velocity(RID p_body, const Vector3 &p_a
 	body->set_axis_velocity(p_axis_velocity);
 }
 
+void Box3DPhysicsServer3D::body_skip_step(RID p_body) {
+	Box3DBody3D *body = body_owner.get_or_null(p_body);
+	ERR_FAIL_NULL(body);
+
+	if (body->get_space() != nullptr && body->is_rigid()) {
+		body->get_space()->skip_step(body);
+	}
+}
+
 void Box3DPhysicsServer3D::body_set_axis_lock(RID p_body, PS3DE::BodyAxis p_axis, bool p_lock) {
 	Box3DBody3D *body = body_owner.get_or_null(p_body);
 	ERR_FAIL_NULL(body);

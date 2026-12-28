@@ -46,6 +46,11 @@ if env.msvc and not using_clang(env) and env["arch"] == "x86_64":
 else:
     env_thirdparty.add_source_files(thirdparty_obj, thirdparty_dir + "src/*.c")
 
+# Ours, but uses Box3D's internals.
+env_internals = env_thirdparty.Clone()
+env_internals.Prepend(CPPPATH=[thirdparty_dir + "src"])
+env_internals.add_source_files(thirdparty_obj, ["box3d_skipped_step.c"])
+
 env.modules_sources += thirdparty_obj
 
 # Godot source files

@@ -249,6 +249,8 @@ public:
 
 	FUNC2(body_set_axis_velocity, RID, const Vector3 &);
 
+	FUNC1(body_skip_step, RID);
+
 	FUNC3(body_set_axis_lock, RID, PS3DE::BodyAxis, bool);
 	FUNC2RC(bool, body_is_axis_locked, RID, PS3DE::BodyAxis);
 

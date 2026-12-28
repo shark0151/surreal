@@ -56,6 +56,8 @@ private:
 	LocalVector<Box3DArea3D *> areas;
 	LocalVector<b3ContactData> contact_buffer;
 	LocalVector<Box3DBody3D *> contact_bodies;
+	// Sit out the next step.
+	LocalVector<Box3DBody3D *> skipping_bodies;
 
 	RID rid;
 
@@ -108,6 +110,7 @@ public:
 	void add_call_queries_body(SelfList<Box3DBody3D> *p_element) { call_queries_bodies.add_last(p_element); }
 	void add_dirty_joint(SelfList<Box3DJoint3D> *p_element) { dirty_joints.add_last(p_element); }
 	void body_removed(Box3DBody3D *p_body);
+	void skip_step(Box3DBody3D *p_body);
 
 	void add_area(Box3DArea3D *p_area);
 	void remove_area(Box3DArea3D *p_area);

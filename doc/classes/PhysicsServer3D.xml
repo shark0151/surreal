@@ -689,6 +689,14 @@
 				1. [code]state[/code]: a [PhysicsDirectBodyState3D], used to retrieve the body's state.
 			</description>
 		</method>
+		<method name="body_skip_step">
+			<return type="void" />
+			<param index="0" name="body" type="RID" />
+			<description>
+				Makes a rigid body sit out the next physics step. It comes out of that step exactly as it went in: its transform, velocities, applied forces and the state of its contacts. Other bodies collide with it as if it couldn't be moved. Useful to delay some bodies against the others without disturbing them.
+				[b]Note:[/b] This is only supported by the Box3D physics engine. With others, this method does nothing.
+			</description>
+		</method>
 		<method name="body_test_motion">
 			<return type="bool" />
 			<param index="0" name="body" type="RID" />
