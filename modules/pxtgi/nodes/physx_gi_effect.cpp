@@ -3070,9 +3070,9 @@ void main() {
 	imageStore(light_out, px, round_hits(weights > 1e-6 ? sum / weights : c));
 }
 )",
-	// PASS_REFERENCE (PXTGI3D path_traced_reference): the GI buffer path traced against the collision shapes alone (no
-	// screen rays, cache, reuse or filter), summed over frames while nothing changes. A ground truth to hold the rest
-	// against, true where the shapes are the scene.
+	// PASS_REFERENCE (PXTGI3D path_traced_reference): the GI buffers, bounce light and reflections, path traced against the
+	// collision shapes alone (no screen rays, cache, reuse or filter), summed over frames while nothing changes. A ground
+	// truth to hold the rest against, true where the shapes are the scene.
 	R"(
 #[compute]
 #version 450
@@ -3081,7 +3081,9 @@ layout(local_size_x = 8, local_size_y = @ROWS@, local_size_z = 1) in;
 layout(set = 0, binding = 0) uniform sampler2D depth_tex;
 layout(set = 0, binding = 1) uniform sampler2D normal_tex;
 layout(rgba16f, set = 0, binding = 3) uniform restrict writeonly image2D ambient_buffer;
-layout(rgba32f, set = 0, binding = 8) uniform restrict image2D sum_img; // rgb: light (premultiplied, as the trace's), a: first rays that hit
+layout(rgba16f, set = 0, binding = 5) uniform restrict writeonly image2D reflection_buffer;
+layout(rgba32f, set = 0, binding = 8) uniform image2D sum_img; // rgb: light (premultiplied, as the trace's), a: first rays that hit
+layout(rgba32f, set = 0, binding = 12) uniform restrict image2D reflect_sum_img; // the reflections'
 layout(push_constant, std430) uniform Params {
 	ivec4 ref; // x: paths summed so far (0: start over), y: paths to add, zw: the GI buffer's size
 }
@@ -3166,15 +3168,44 @@ vec3 emissive_light(vec3 x, vec3 n) {
 	return dist <= 0.0 || emissive_blocked(x, n, l, dist, i) ? vec3(0.0) : e;
 }
 
-// One path from x: the light it brings back (nothing when the first ray misses: Godot's ambient light takes those) and
-// whether that first ray hit.
-vec4 path(vec3 x, vec3 n) {
-	vec3 light = emissive_light(x, n);
+// Where light seen from v (toward the eye) after one reflection comes from: by the surface's microfacets (GGX) that
+// v sees, less those whose reflected light others block, or that point into the flat surface.
+vec3 reflected_dir(vec3 v, vec3 n, vec3 flat_n, float rough) {
+	v = normalize(v + n * max(0.01 - dot(v, n), 0.0));
+	float alpha = max(rough * rough, 1e-4);
+	vec3 t = normalize(cross(n, abs(n.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
+	vec3 b = cross(n, t);
+	vec3 stretched = normalize(vec3(alpha * dot(v, t), alpha * dot(v, b), dot(v, n)));
+	vec3 t1 = stretched.z < 0.9999 ? normalize(cross(vec3(0.0, 0.0, 1.0), stretched)) : vec3(1.0, 0.0, 0.0);
+	vec3 t2 = cross(stretched, t1);
+	for (int i = 0; i < 16; i++) {
+		float r = sqrt(rng());
+		float phi = 6.2831853 * rng();
+		float p1 = r * cos(phi);
+		float s = 0.5 * (1.0 + stretched.z);
+		float p2 = (1.0 - s) * sqrt(1.0 - p1 * p1) + s * r * sin(phi);
+		vec3 h = p1 * t1 + p2 * t2 + sqrt(max(0.0, 1.0 - p1 * p1 - p2 * p2)) * stretched;
+		h = normalize(vec3(alpha * h.x, alpha * h.y, max(h.z, 1e-6)));
+		vec3 l = reflect(-v, t * h.x + b * h.y + n * h.z);
+		float nl = dot(l, n);
+		if (nl > 0.0 && dot(l, flat_n) > 0.0 && rng() < 2.0 * nl / (nl + sqrt(alpha * alpha + (1.0 - alpha * alpha) * nl * nl))) {
+			return l;
+		}
+	}
+	return reflect(-v, n);
+}
+
+// One path from x, along dir first: the light it brings back (nothing when that ray misses: Godot's ambient light and
+// reflections take those) and whether it hit. The emissives: sampled at each bounce, but a reflection's first ray sees them.
+vec4 path(vec3 x, vec3 n, vec3 dir, bool reflection) {
+	vec3 light = reflection ? vec3(0.0) : emissive_light(x, n);
 	vec3 weight = vec3(1.0);
 	float first_hit = 0.0;
 	int own = int(f.reflect.z) > 0 ? emissive_at(x) : -1;
 	for (int bounce = 0; bounce < 16; bounce++) {
-		vec3 dir = cosine_dir(n);
+		if (bounce > 0) {
+			dir = cosine_dir(n);
+		}
 		float t = 1e4;
 		vec3 hn;
 		int hit = trace_from(x, dir, t, hn, bounce == 0 ? own : -1);
@@ -3198,7 +3229,7 @@ vec4 path(vec3 x, vec3 n) {
 		bool triangle_glows = triangle.x < 0.0;
 		triangle.x = abs(triangle.x);
 		vec3 albedo = triangle.x > 0.5 ? triangle - 1.0 : prims.p[hit].albedo.rgb;
-		if (prims.p[hit].emission.rgb != vec3(0.0) && in_glow(hit, y, triangle_glows) && !sampled_emissive(hit)) {
+		if (prims.p[hit].emission.rgb != vec3(0.0) && in_glow(hit, y, triangle_glows) && ((reflection && bounce == 0) || !sampled_emissive(hit))) {
 			light += weight * prims.p[hit].emission.rgb * f.sun_color.w;
 		}
 		x = y + hn * 0.002;
@@ -3226,19 +3257,39 @@ void main() {
 	float depth = texelFetch(depth_tex, fp, 0).r;
 	if (depth <= 0.0) {
 		imageStore(sum_img, px, vec4(0.0));
+		imageStore(reflect_sum_img, px, vec4(0.0));
 		imageStore(ambient_buffer, px, to_gi_buffer(vec4(0.0)));
+		imageStore(reflection_buffer, px, to_gi_buffer(vec4(0.0)));
 		return;
 	}
 	vec3 p = view_from_pixel(vec2(fp), depth, f.proj_info, f.clip.x, f.clip.y);
-	vec3 n = normalize(texelFetch(normal_tex, fp, 0).xyz * 2.0 - 1.0);
+	vec4 nr = texelFetch(normal_tex, fp, 0);
+	vec3 n = normalize(nr.xyz * 2.0 - 1.0);
 	vec3 x = (f.view_to_world * vec4(ray_start(p, n), 1.0)).xyz;
 	vec3 xn = normalize(mat3(f.view_to_world) * n);
 	rng_state = hash_u(uint(px.x) | (uint(px.y) << 16u)) ^ hash_u(uint(pc.ref.x) * 0x9e3779b9u + 1u);
 	vec4 sum = pc.ref.x > 0 ? imageLoad(sum_img, px) : vec4(0.0);
 	for (int i = 0; i < pc.ref.y; i++) {
-		sum += path(x, xn);
+		sum += path(x, xn, cosine_dir(xn), false);
 	}
 	imageStore(sum_img, px, sum);
+	// The reflections, unless they're Godot's.
+	if (int(f.reflect.x) != 0) {
+		vec3 to_eye = normalize(f.view_to_world[3].xyz - x);
+		vec3 flat_n = mat3(f.view_to_world) * surface_normal(depth_tex, fp, depth, p, n);
+		float rough = clamp(decode_roughness(nr.w), 0.0, 1.0);
+		sum = pc.ref.x > 0 ? imageLoad(reflect_sum_img, px) : vec4(0.0);
+		for (int i = 0; i < pc.ref.y; i++) {
+			sum += path(x, xn, reflected_dir(to_eye, xn, flat_n, rough), true);
+		}
+		imageStore(reflect_sum_img, px, sum);
+		vec4 seen = sum / float(max(pc.ref.x + pc.ref.y, 1));
+		if (max(seen.r, max(seen.g, seen.b)) > 0.0) {
+			seen.a = max(seen.a, 1e-3);
+		}
+		imageStore(reflection_buffer, px, to_gi_buffer(vec4(seen.a > 0.0 ? seen.rgb / seen.a : vec3(0.0), seen.a)));
+		sum = imageLoad(sum_img, px);
+	}
 	if (int(f.misc.w) == 7 && f.shadow_lights.x > 0) {
 		return; // the shadow passes show the mask
 	}
@@ -5935,7 +5986,7 @@ void PhysXGIView::free_data() {
 	if (rd == nullptr) {
 		return;
 	}
-	for (RID *r : { &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &filtered[0], &filtered[1], &guide, &fill_reach, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &front_reflect_trace, &front_reflect_accum[0], &front_reflect_accum[1], &front_reflect_depth[0], &front_reflect_depth[1], &front_reflect_filtered[0], &front_reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &shadow_raw, &shadow_sums, &shadow_guide[0], &shadow_guide[1], &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1], &pt_older[0], &pt_older[1], &pt_slope[0], &pt_slope[1], &pt_older_slope[0], &pt_older_slope[1], &filtered_slope[0], &filtered_slope[1], &volume_probes, &volume_pasts, &volume_light[0], &volume_light[1], &volume_light[2], &volume_direction[0], &volume_direction[1], &volume_direction[2], &volume_shadow[0], &volume_shadow[1], &volume_shadow[2], &volume_reach[0], &volume_reach[1], &volume_reach[2], &volume_filtered[0], &volume_filtered[1], &volume_filtered[2], &volume_filtered[3], &volume_filtered[4], &volume_filtered[5], &fog_raw, &fog_screen[0], &fog_screen[1], &fog_depth[0], &fog_depth[1], &fog_map_raw, &fog_map, &sun_map, &reflect_reach, &reflect_fog, &reflect_fog_depth, &front_reflect_reach, &front_reflect_fog, &front_reflect_fog_depth }) {
+	for (RID *r : { &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &filtered[0], &filtered[1], &guide, &fill_reach, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &front_reflect_trace, &front_reflect_accum[0], &front_reflect_accum[1], &front_reflect_depth[0], &front_reflect_depth[1], &front_reflect_filtered[0], &front_reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &reference_reflect_sum, &shadow_raw, &shadow_sums, &shadow_guide[0], &shadow_guide[1], &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1], &pt_older[0], &pt_older[1], &pt_slope[0], &pt_slope[1], &pt_older_slope[0], &pt_older_slope[1], &filtered_slope[0], &filtered_slope[1], &volume_probes, &volume_pasts, &volume_light[0], &volume_light[1], &volume_light[2], &volume_direction[0], &volume_direction[1], &volume_direction[2], &volume_shadow[0], &volume_shadow[1], &volume_shadow[2], &volume_reach[0], &volume_reach[1], &volume_reach[2], &volume_filtered[0], &volume_filtered[1], &volume_filtered[2], &volume_filtered[3], &volume_filtered[4], &volume_filtered[5], &fog_raw, &fog_screen[0], &fog_screen[1], &fog_depth[0], &fog_depth[1], &fog_map_raw, &fog_map, &sun_map, &reflect_reach, &reflect_fog, &reflect_fog_depth, &front_reflect_reach, &front_reflect_fog, &front_reflect_fog_depth }) {
 		if (r->is_valid()) {
 			rd->free_rid(*r);
 			*r = RID();
@@ -7062,6 +7113,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		if (v.reference_sum.is_null() || v.reference_size != out_size) {
 			if (v.reference_sum.is_valid()) {
 				rd->free_rid(v.reference_sum);
+				rd->free_rid(v.reference_reflect_sum);
 			}
 			RD::TextureFormat tf;
 			tf.format = RD::DATA_FORMAT_R32G32B32A32_SFLOAT;
@@ -7069,6 +7121,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			tf.width = out_size.x;
 			tf.height = out_size.y;
 			v.reference_sum = rd->texture_create(tf, RD::TextureView());
+			v.reference_reflect_sum = rd->texture_create(tf, RD::TextureView());
 			v.reference_size = out_size;
 			v.reference_samples = 0;
 		}
@@ -7206,7 +7259,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	}
 	if (s.reference) {
 		const int32_t ref[4] = { (int32_t)v.reference_samples, reference_add, out_size.x, out_size.y };
-		_dispatch(STAGE_REFERENCE, PASS_REFERENCE, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, ambient), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, v.reference_sum), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map) }, out_size, ref, sizeof(ref));
+		_dispatch(STAGE_REFERENCE, PASS_REFERENCE, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, ambient), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, reflection), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, v.reference_sum), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 12, v.reference_reflect_sum), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map) }, out_size, ref, sizeof(ref));
 		v.reference_samples += reference_add;
 		if (reference_add > 0) {
 			unsettle(2); // the editor keeps drawing until the sum is done

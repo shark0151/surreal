@@ -73,6 +73,7 @@ public:
 	RID front_reflect_fog_depth;
 	RID unlit[2]; // frame size: which pixels showed an unlit material (1), written by the resolve; ping-ponged
 	RID reference_sum; // the GI buffer's size: PXTGI3D path_traced_reference's paths summed (light, first rays that hit)
+	RID reference_reflect_sum; // the reflections'
 	// Frames rendered (whose turn it is to be traced), and each pixel's frames since its light (in accum) was traced;
 	// ping-ponged.
 	uint32_t pt_frame = 0;
