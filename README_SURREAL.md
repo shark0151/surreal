@@ -1,9 +1,10 @@
 # Surreal Engine
 
 **Surreal is a fork of [Godot Engine](https://godotengine.org) 4.8 built around
-real-time traced lighting.** It keeps everything Godot does, editor, scripting,
-physics, export, and replaces the parts of the Forward+ renderer that need baking
-or shadow maps with **RAFAEL**, a traced global illumination system.
+real-time traced lighting.** It keeps Godot's editor, scripting and export. It
+replaces the parts of the Forward+ renderer that need baking or shadow maps with
+**RAFAEL**, a traced global illumination system, and runs physics on
+[Box3D](https://github.com/erincatto/box3d).
 
 ## RAFAEL
 
@@ -48,6 +49,10 @@ Forward+ renderer only. The full reference is in the `PXTGI3D` class docs.
   so Godot's own passes don't run.
 - Lights with traced shadows skip Godot's shadow atlas.
 - The depth pre-pass writes motion vectors for pre-opaque effects.
+
+## Physics
+
+3D physics runs on Box3D in place of Godot Physics and Jolt.
 
 ## Getting the engine
 
