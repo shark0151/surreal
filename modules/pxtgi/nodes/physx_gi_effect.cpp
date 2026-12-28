@@ -3887,6 +3887,19 @@ void main() {
 			}
 			continue;
 		}
+		if (s_kinds[s] == 4u) {
+			// Blocked all over: only how far away matters, by the 9 pixels around.
+			vec4 sum = vec4(0.0);
+			for (int j = 0; j < 9; j++) {
+				ivec2 l = lp + ivec2(j % 3 - 1, j / 3 - 1);
+				vec2 q = unpackHalf2x16(s_raw[l.y][l.x]);
+				sum += abs(s_z[l.y][l.x] - s_z[lp.y][lp.x]) < 0.05 * s_z[lp.y][lp.x] ? q.y * vec4(0.0, 1.0, q.x, q.y) : vec4(0.0);
+			}
+			if (all(lessThan(px, f.sizes.xy))) {
+				imageStore(sums_img, ivec3(px, s), 49.0 / 9.0 * sum);
+			}
+			continue;
+		}
 		if (!joins) {
 			joins = true;
 			for (int k = li; k < (SIDE - 1) * (SIDE + G); k += G * G) {
