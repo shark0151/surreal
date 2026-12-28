@@ -422,6 +422,22 @@ vec4 round_hits(vec4 c) {
 	return c;
 }
 
+// The direction of a texel's light, kept beside it: how its luminance (xy) and its hit share (zw) change as the surface's
+// normal n turns, per unit the normal moves along these two directions across it. Texels facing about the same way have
+// about the same two, so filters average their slopes as they are.
+mat2x3 slope_axes(vec3 n) {
+	// The axis is one few surfaces face: around it the two spin.
+	vec3 t = normalize(cross(n, vec3(0.36, 0.48, 0.8)) + 1e-6);
+	return mat2x3(t, cross(n, t));
+}
+
+// Light with slope s, as a surface whose normal is turn farther along the two axes would get it.
+vec4 turned_light(vec4 light, vec4 s, vec2 turn) {
+	float lum = dot(light.rgb, vec3(0.2126, 0.7152, 0.0722));
+	float scale = lum > 1e-6 ? clamp(1.0 + dot(s.xy, turn) / lum, 0.0, 3.0) : 1.0;
+	return vec4(light.rgb * scale, clamp(light.a + dot(s.zw, turn), 0.0, 1.0));
+}
+
 // Whether history texel t (linear depth z last frame) lies on the plane through world point w facing wn. Its center
 // is up to a texel away from w: on a surface seen edge-on, a depth comparison would fail there.
 bool on_history_plane(ivec2 t, float z, vec3 w, vec3 wn, float slack) {
@@ -2004,7 +2020,7 @@ const char *SHADERS[21] = {
 	// step in brightness: against the path-traced reference it kept noise and held no edge the geometry tests miss.
 	// PT's pixels too (their guide from PASS_CAP). One without light yet (a surface just uncovered) is filled by the
 	// first pass, even with the filter off, from its neighbors and the pixels traced this frame around it; the others
-	// filter it as theirs.
+	// filter it as theirs. A neighbor's light is taken as it would be facing this texel's way, so bumps aren't averaged out.
 	R"(
 #[compute]
 #version 450
@@ -2019,6 +2035,8 @@ layout(set = 0, binding = 0) uniform sampler2D light_in;
 layout(set = 0, binding = 2) uniform sampler2D guide_tex; // depth (0: no surface), view-space normal (octahedral), reach
 layout(rgba16f, set = 0, binding = 4) uniform restrict writeonly image2D light_out;
 layout(r16f, set = 0, binding = 5) uniform restrict image2D fill_reach; // a pixel filled by the first pass: its reach (-1: none)
+layout(set = 0, binding = 6) uniform sampler2D slope_in; // the light's direction (slope_axes)
+layout(rgba16f, set = 0, binding = 7) uniform restrict writeonly image2D slope_out;
 
 // A pixel without light yet, filled from its neighbors and the pixels traced this frame around it (in tiles wider than
 // 2, beyond the neighbors) on its surface; with their reach, for the later passes.
@@ -2026,6 +2044,8 @@ void fill(ivec2 px, vec3 pos, vec3 n, float tolerance, vec4 c) {
 	ivec2 base = px - (px - pc.tile.zw + pc.tile.xy) % pc.tile.xy;
 	vec2 fr = vec2(px - base) / vec2(pc.tile.xy);
 	vec4 sum = vec4(0.0);
+	vec4 slopes = vec4(0.0);
+	mat2x3 axes = slope_axes(n);
 	float weights = 0.0;
 	float reaches = 0.0;
 	for (int k = 0; k < 13; k++) {
@@ -2048,7 +2068,8 @@ void fill(ivec2 px, vec3 pos, vec3 n, float tolerance, vec4 c) {
 			continue;
 		}
 		vec3 d = view_from_linear(vec2(frame_pixel(q, f.sizes.zw)), gq.x, f.proj_info) - pos;
-		w *= exp(-abs(dot(n, d)) / tolerance) * pow32(max(dot(n, oct_decode(gq.yz)), 0.0));
+		vec3 nq = oct_decode(gq.yz);
+		w *= exp(-abs(dot(n, d)) / tolerance) * pow32(max(dot(n, nq), 0.0));
 		if (w <= 1e-4) {
 			continue;
 		}
@@ -2060,12 +2081,15 @@ void fill(ivec2 px, vec3 pos, vec3 n, float tolerance, vec4 c) {
 				continue;
 			}
 		}
-		sum += texelFetch(light_in, q, 0) * w;
+		vec4 sq = texelFetch(slope_in, q, 0);
+		sum += turned_light(texelFetch(light_in, q, 0), sq, -nq * axes) * w;
+		slopes += sq * w;
 		weights += w;
 		reaches += gq.w * w;
 	}
 	imageStore(fill_reach, px, vec4(weights > 0.0 ? reaches / weights : -1.0));
 	imageStore(light_out, px, round_hits(weights > 0.0 ? sum / weights : c));
+	imageStore(slope_out, px, weights > 0.0 ? slopes / weights : vec4(0.0));
 }
 
 void main() {
@@ -2086,6 +2110,7 @@ void main() {
 	// This pass's taps are all beyond the reach.
 	if (z <= 0.0 || (!none && float(pc.step.x) * texel > 2.5 * reach)) {
 		imageStore(light_out, px, round_hits(c));
+		imageStore(slope_out, px, texelFetch(slope_in, px, 0));
 		return;
 	}
 	vec3 pos = view_from_linear(vec2(frame_pixel(px, f.sizes.zw)), z, f.proj_info);
@@ -2097,6 +2122,9 @@ void main() {
 	}
 	vec4 sum = none ? vec4(0.0) : c * 0.25;
 	float weights = none ? 0.0 : 0.25;
+	vec4 own = texelFetch(slope_in, px, 0);
+	vec4 slopes = own * weights;
+	mat2x3 axes = slope_axes(n);
 	for (int k = 0; k < 9; k++) {
 		ivec2 o = ivec2(k % 3 - 1, k / 3 - 1);
 		ivec2 q = px + o * pc.step.x;
@@ -2111,7 +2139,8 @@ void main() {
 		vec3 d = view_from_linear(vec2(frame_pixel(q, f.sizes.zw)), gq.x, f.proj_info) - pos;
 		float r = min(reach, rq);
 		float w = (o.x == 0 || o.y == 0 ? 0.125 : 0.0625) * exp(-abs(dot(n, d)) / plane_tolerance - (none ? 0.0 : dot(d, d) / (2.0 * r * r)));
-		w *= pow32(max(dot(n, oct_decode(gq.yz)), 0.0));
+		vec3 nq = oct_decode(gq.yz);
+		w *= pow32(max(dot(n, nq), 0.0));
 		if (w <= 1e-4) {
 			continue;
 		}
@@ -2124,11 +2153,13 @@ void main() {
 				continue;
 			}
 		}
-		vec4 cq = texelFetch(light_in, q, 0);
-		sum += cq * w;
+		vec4 sq = texelFetch(slope_in, q, 0);
+		sum += turned_light(texelFetch(light_in, q, 0), sq, -nq * axes) * w;
+		slopes += sq * w;
 		weights += w;
 	}
 	imageStore(light_out, px, round_hits(weights > 0.0 ? sum / weights : c));
+	imageStore(slope_out, px, weights > 0.0 ? slopes / weights : own);
 }
 )",
 	// PASS_REFLECT: one reflection ray per texel at half size, the view mirrored about a normal drawn from the surface's
@@ -2604,6 +2635,7 @@ layout(std430, set = 0, binding = 16) restrict buffer Stats {
 }
 stats;
 layout(set = 0, binding = 12) uniform sampler2DArray probe_atlas;
+layout(set = 0, binding = 14) uniform sampler2D slope_tex; // the light's direction (slope_axes)
 layout(set = 0, binding = 13) uniform sampler2DArray shadow_mask; // the traced shadows (f.shadow_lights)
 
 // Traced + probes: the reflection a probe gives world point w along r at this roughness, as Godot's own probe
@@ -2822,6 +2854,9 @@ void main() {
 	vec2 tc = texel_at(vec2(fp), f.sizes.zw);
 	ivec2 base = ivec2(floor(tc));
 	vec4 sum = vec4(0.0);
+	vec4 slopes = vec4(0.0); // from the four nearest texels: it changes slowly
+	float slope_weights = 0.0;
+	vec3 facing = vec3(0.0); // the texels' normals
 	float weights = 0.0;
 	for (int y = -1; y <= 2; y++) {
 		for (int x = -1; x <= 2; x++) {
@@ -2835,10 +2870,21 @@ void main() {
 			vec2 o = vec2(t) - tc;
 			float w = exp(-0.5 * dot(o, o) - abs(tz - d) / (0.03 * d + 0.01)) * pow8(max(dot(tn, n), 0.0));
 			sum += texelFetch(accum_tex, t, 0) * w;
+			facing += tn * w;
 			weights += w;
+			if (x >= 0 && x <= 1 && y >= 0 && y <= 1) {
+				float ws = w * (1.0 - abs(o.x)) * (1.0 - abs(o.y));
+				slopes += texelFetch(slope_tex, t, 0) * ws;
+				slope_weights += ws;
+			}
 		}
 	}
-	if (weights <= 1e-4) {
+	mat2x3 axes = slope_axes(n);
+	slopes /= max(slope_weights, 1e-6);
+	if (weights > 1e-4) {
+		// As this pixel, facing its own way, gets it.
+		sum = turned_light(sum / weights, slopes, -facing / weights * axes) * weights;
+	} else {
 		// A sliver of a surface (a face seen edge on) that no texel shares: the texels around at a similar depth,
 		// whichever way they face, rather than none (which left the sliver black).
 		for (int y = -1; y <= 2; y++) {
@@ -3780,6 +3826,7 @@ void main() {
 	// to a cell of the bright list. The rays leave the emissives' glow out: their direct light is the traced shadows'
 	// (PASS_SHADOW's shared layer). A hit off screen closer than its cell is across traces its own direct light, taking
 	// only the bounce from the cells. nee_out: how near what the rays hit is (alpha) and on which side (rgb), for the filter.
+	// slope_out: the light's direction (slope_axes).
 	R"(
 #[compute]
 #version 450
@@ -3791,6 +3838,7 @@ layout(set = 0, binding = 2) uniform sampler2D color_tex;
 layout(rgba16f, set = 0, binding = 3) uniform restrict writeonly image2D light_out; // premultiplied, the share that hit
 layout(r8, set = 0, binding = 18) uniform restrict writeonly image2D age_out; // as PASS_PT_HOLD's
 layout(rgba16f, set = 0, binding = 19) uniform restrict writeonly image2D nee_out; // as PASS_PT_HOLD's
+layout(rgba16f, set = 0, binding = 23) uniform restrict writeonly image2D slope_out;
 layout(set = 0, binding = 21) uniform sampler2D velocity_tex;
 layout(push_constant, std430) uniform Params {
 	ivec4 pt; // x: the view's frame count, y: update_fraction, z: velocity_tex is valid, w: how much of a pixel's light its
@@ -3825,6 +3873,18 @@ shared vec4 part_pos[LANES]; // w: the short hits
 shared vec4 part_n[LANES]; // w: glow
 shared vec3 part_weight[LANES];
 shared vec3 part_bounced[LANES];
+// The light's slope and the missed rays' (slope_axes, but along the rays' own two axes), and the cosine rays' directions'
+// alone. Summed here, not in registers: those would be kept through every tree walk.
+shared vec4 part_slope[LANES];
+shared vec2 part_lean[LANES];
+
+const vec3 LUM = vec3(0.2126, 0.7152, 0.0722);
+
+// How the light from l (cosine weighted) changes as the surface turns toward each of tb; held back for light along the
+// surface, where it grows without limit.
+vec2 slope_of(vec3 l, vec3 n, mat2x3 tb) {
+	return l * tb / max(dot(l, n), 0.25);
+}
 
 uint share_of(int k) { // the lane of this pixel's thread k
 	uvec2 at = gl_LocalInvocationID.xy / uvec2(SPLIT) * uvec2(SPLIT) + uvec2(k % SPLIT.x, k / SPLIT.x);
@@ -3848,12 +3908,17 @@ void main() {
 	int cosine_rays = RAYS;
 	bool glow = false;
 	float inv_dist = 0.0; // the rays' mean 1 / hit distance (a miss: 0), for the filter's reach
+	vec3 x = vec3(0.0);
+	vec3 xn = vec3(0.0, 1.0, 0.0);
+	mat2x3 tb = mat2x3(0.0);
+	part_slope[lane] = vec4(0.0);
+	part_lean[lane] = vec2(0.0);
 	vec3 nearby = vec3(0.0); // their mean direction / hit distance: the side the near hits lie on
 	if (depth > 0.0) {
 		vec3 p = view_from_pixel(vec2(fp), depth, f.proj_info, f.clip.x, f.clip.y);
 		vec3 n = normalize(texelFetch(normal_tex, fp, 0).xyz * 2.0 - 1.0);
-		vec3 xn = normalize(mat3(f.view_to_world) * n);
-		vec3 x = (f.view_to_world * vec4(ray_start(p, n), 1.0)).xyz;
+		xn = normalize(mat3(f.view_to_world) * n);
+		x = (f.view_to_world * vec4(ray_start(p, n), 1.0)).xyz;
 		if (f.counts.x > 0 && !probe_overrides((f.view_to_world * vec4(p, 1.0)).xyz, 1)) {
 			// The frame the light sources change, every pixel traces (the held ones hold the old light), with the
 			// tile's share of the rays, and reads nothing from last frame's image.
@@ -3861,7 +3926,7 @@ void main() {
 			stale_image = light_restart();
 			glow_sampled = true;
 			int own = int(f.reflect.z) > 0 ? emissive_at(x) : -1; // the emissive this pixel lies on
-			mat2x3 tb = across(xn);
+			tb = across(xn);
 			// The cosine rays' two angles step along an R2 sequence by ray, from an offset per pixel: in each 4x4 block, a
 			// cell each of the 4x4 grid over the angles (jittered, the block's grid shifted), so the block's rays cover the
 			// hemisphere evenly, as do each 2x2 of it and the pixels a frame traces. The same rays every trace: nothing
@@ -3885,10 +3950,14 @@ void main() {
 				if (bright_share > 0.0 && (bright_phase + uint(r)) % 4u == 0u && (!bright_sample(x, dir, bright_slot) || dot(dir, xn) <= 0.0)) {
 					continue; // found nothing
 				}
+				if (bright_slot < 0) {
+					part_lean[lane] += slope_of(dir, xn, tb);
+				}
 				float t = f.ambient.w;
 				vec3 hn;
 				int hit = trace_from(x, dir, t, hn, own);
 				if (hit < 0) {
+					part_slope[lane].zw += bright_slot < 0 ? slope_of(dir, xn, tb) : vec2(0.0);
 					if (bright_slot < 0) {
 						// Godot's ambient light takes the misses' share: what a planet's fog lets through of it.
 						float through;
@@ -3915,6 +3984,7 @@ void main() {
 						}
 					}
 					light.rgb += seen * w;
+					part_slope[lane].xy += slope_of(dir, xn, tb) * (dot(seen, LUM) * w);
 				}
 			}
 		}
@@ -3927,6 +3997,8 @@ void main() {
 	barrier();
 	light = vec4(0.0);
 	vec4 near = vec4(0.0);
+	vec4 slope = vec4(0.0);
+	vec2 rays_lean = vec2(0.0);
 	shorts = 0.0;
 	glow = false;
 	rng_state = hash_u(uint(px.x) | (uint(px.y) << 16u)) ^ 0x3c6ef372u; // the same for all its threads
@@ -3934,6 +4006,8 @@ void main() {
 		uint at = share_of(k);
 		light += part_light[at];
 		near += part_near[at];
+		slope += part_slope[at];
+		rays_lean += part_lean[at];
 		glow = glow || part_n[at].w > 0.0;
 		// One of the short hits, by chance, takes the emissives' and the sky's light for all.
 		shorts += part_pos[at].w;
@@ -3947,6 +4021,11 @@ void main() {
 	// The share that hit: by the misses, not the hits' weights, whose sum strays from 1 even in a closed room.
 	light.a = traces ? 1.0 - light.a / float(max(cosine_rays, 1)) : 0.0;
 	near /= float(RAYS);
+	// Even light has no slope, but the few rays lean to a side: that much of their mean light is taken out. The hit
+	// share's is the misses' turned round: none in a closed room, whatever the rays.
+	rays_lean /= float(max(cosine_rays, 1));
+	slope.xy = slope.xy / float(RAYS) - rays_lean * dot(light.rgb, LUM);
+	slope.zw = -slope.zw / float(max(cosine_rays, 1));
 	// For a short hit, as a bounce: the emissives' light (all of them, lit as lights too: no shading of Godot's there) and
 	// the sky's, a ray each, a thread each.
 	vec3 bounced = vec3(0.0);
@@ -3990,10 +4069,18 @@ void main() {
 	if (thread != 0 || !inside) {
 		return;
 	}
-	light.rgb += part_bounced[share_of(0)] + part_bounced[share_of(1)];
-	if (any(isnan(light)) || any(isinf(light))) {
-		light = vec4(0.0);
+	bounced = part_bounced[share_of(0)] + part_bounced[share_of(1)];
+	light.rgb += bounced;
+	if (shorts > 0.0) {
+		slope.xy += slope_of(normalize(short_pos - x), xn, tb) * dot(bounced, LUM);
 	}
+	mat2x3 axes = slope_axes(xn);
+	slope = vec4((tb * slope.xy) * axes, (tb * slope.zw) * axes);
+	if (any(isnan(light)) || any(isinf(light)) || any(isnan(slope)) || any(isinf(slope))) {
+		light = vec4(0.0);
+		slope = vec4(0.0);
+	}
+	imageStore(slope_out, px, slope);
 	imageStore(light_out, px, round_hits(light));
 	imageStore(nee_out, px, near);
 	imageStore(age_out, px, vec4(glow ? 128.0 / 255.0 : 0.0));
@@ -4002,7 +4089,8 @@ void main() {
 	// PASS_CAP: each pixel's light per hit at most CAP_TIMES the median of its 8 neighbors' on its surface (or a quarter
 	// of their mean, if more): a pixel whose rays found a small bright spot can't flash out of what's around it, also
 	// where most around found little and a few found a lot (whose spread would let it through), while ordinary noise
-	// passes. Not one whose rays saw an emitter's glow. Also writes the guide for the spatial filter (PASS_ATROUS).
+	// passes. Not one whose rays saw an emitter's glow. Also writes the guide for the spatial filter (PASS_ATROUS),
+	// and turns the slopes' axes to view space, as the guide's normals.
 	R"(
 #[compute]
 #version 450
@@ -4016,6 +4104,9 @@ layout(set = 0, binding = 4) uniform sampler2D age_tex; // 128 and up: the light
 layout(set = 0, binding = 5) uniform sampler2D nee_tex; // as PASS_PT_HOLD's
 layout(rgba16f, set = 0, binding = 6) uniform restrict writeonly image2D guide_out; // depth, normal, reach
 layout(set = 0, binding = 7) uniform sampler2D older_tex; // the trace before (a < 0: none)
+layout(set = 0, binding = 8) uniform sampler2D slope_tex;
+layout(set = 0, binding = 10) uniform sampler2D older_slope_tex;
+layout(rgba16f, set = 0, binding = 11) uniform restrict writeonly image2D slope_out;
 layout(push_constant, std430) uniform Params {
 	ivec4 cap; // x: the filter's reach per meter of hit distance, in thousandths; y: update_fraction; z: PASS_PT_TRACE's pt.w
 }
@@ -4025,14 +4116,21 @@ const vec3 LUM = vec3(0.2126, 0.7152, 0.0722);
 
 // A pixel's light, faded from its trace before to its latest over the frames the latest is held: each trace swaps in
 // gradually instead of at once (a still view averages the last update_fraction frames' light).
-vec4 light_at(ivec2 q) {
+vec4 light_at(ivec2 q, out float r_latest) {
 	vec4 c = texelFetch(light_tex, q, 0);
 	float a = round(texelFetch(age_tex, q, 0).r * 255.0);
 	vec4 o = texelFetch(older_tex, q, 0);
+	r_latest = 1.0;
 	if (a >= 255.0 || o.a < 0.0) {
 		return c;
 	}
-	return mix(o, c, float(pc.cap.z) / 1000.0 * min((mod(a, 128.0) + 1.0) / float(max(pc.cap.y, 1)), 1.0));
+	r_latest = float(pc.cap.z) / 1000.0 * min((mod(a, 128.0) + 1.0) / float(max(pc.cap.y, 1)), 1.0);
+	return mix(o, c, r_latest);
+}
+
+vec4 light_at(ivec2 q) {
+	float latest;
+	return light_at(q, latest);
 }
 
 // What a pixel's light is compared by: what its rays brought back per hit (-1: none hit), so a pixel whose few hits
@@ -4046,7 +4144,9 @@ void main() {
 	if (any(greaterThanEqual(px, f.sizes.zw))) {
 		return;
 	}
-	vec4 light = light_at(px);
+	float latest;
+	vec4 light = light_at(px, latest);
+	vec4 slope = mix(texelFetch(older_slope_tex, px, 0), texelFetch(slope_tex, px, 0), latest);
 	ivec2 fp = frame_pixel(px, f.sizes.zw);
 	float depth = texelFetch(depth_tex, fp, 0).r;
 	// An emitter seen straight is light, however few of the pixels around saw it (a penumbra); only a bounce is capped.
@@ -4103,6 +4203,7 @@ void main() {
 			float own = brightness(light);
 			if (own > cap) {
 				light.rgb *= cap / own;
+				slope.xy *= cap / own;
 			}
 		}
 	}
@@ -4113,6 +4214,9 @@ void main() {
 	float reach = float(pc.cap.x) / 1000.0 * min(1.0 / max(nee.a, 0.02), 50.0);
 	imageStore(guide_out, px, depth > 0.0 ? vec4(-gp.z, oct_encode(gn), age >= 255.0 ? -1.0 : reach) : vec4(0.0));
 	imageStore(light_out, px, round_hits(light));
+	mat2x3 was = slope_axes(normalize(mat3(f.view_to_world) * gn));
+	mat2x3 axes = mat3(f.view_to_world) * slope_axes(gn);
+	imageStore(slope_out, px, depth > 0.0 ? vec4((was * slope.xy) * axes, (was * slope.zw) * axes) : vec4(0.0));
 }
 )",
 	// PASS_PT_HOLD: each pixel not traced this frame keeps the light of a recent trace, from where its surface
@@ -4137,6 +4241,11 @@ layout(set = 0, binding = 10) uniform sampler2D prev_age;
 layout(set = 0, binding = 12) uniform sampler2D velocity_tex;
 layout(set = 0, binding = 13) uniform sampler2D prev_older;
 layout(rgba16f, set = 0, binding = 14) uniform restrict writeonly image2D older_out; // a < 0: none
+// The light's direction (slope_axes) and the older light's.
+layout(set = 0, binding = 15) uniform sampler2D prev_slope;
+layout(set = 0, binding = 16) uniform sampler2D prev_older_slope;
+layout(rgba16f, set = 0, binding = 17) uniform restrict writeonly image2D slope_out;
+layout(rgba16f, set = 0, binding = 18) uniform restrict writeonly image2D older_slope_out;
 layout(push_constant, std430) uniform Params {
 	ivec4 pt; // as PASS_PT_TRACE's
 	ivec4 tile;
@@ -4154,8 +4263,10 @@ void main() {
 	if (depth <= 0.0) {
 		imageStore(surface_out, px, vec4(0.0));
 		imageStore(older_out, px, vec4(0.0, 0.0, 0.0, -1.0));
+		imageStore(older_slope_out, px, vec4(0.0));
 		if (!traced) {
 			imageStore(light_out, px, vec4(0.0));
+			imageStore(slope_out, px, vec4(0.0));
 			imageStore(nee_out, px, vec4(0.0));
 			imageStore(age_out, px, vec4(1.0));
 		}
@@ -4168,6 +4279,8 @@ void main() {
 	imageStore(surface_out, px, vec4(-p.z, pack_normal(xn), 0.0, 0.0));
 	vec4 light = vec4(0.0);
 	vec4 nee = vec4(0.0);
+	vec4 slope = vec4(0.0);
+	vec4 older_slope = vec4(0.0);
 	vec4 older = vec4(0.0, 0.0, 0.0, -1.0);
 	float age = 255.0;
 	float glow = 0.0;
@@ -4193,6 +4306,8 @@ void main() {
 			vec4 light_sum = vec4(0.0);
 			vec4 nee_sum = vec4(0.0);
 			vec4 older_sum = vec4(0.0);
+			vec4 slope_sum = vec4(0.0);
+			vec4 older_slope_sum = vec4(0.0);
 			float weights = 0.0;
 			float older_weights = 0.0;
 			for (int k = 0; k < 4; k++) {
@@ -4209,6 +4324,9 @@ void main() {
 				}
 				vec4 lt = texelFetch(prev_light, t, 0);
 				vec4 ot = texelFetch(prev_older, t, 0);
+				vec4 ls = texelFetch(prev_slope, t, 0);
+				vec4 os = traced ? mix(texelFetch(prev_older_slope, t, 0), ls, ot.a >= 0.0 ? share : 1.0) : texelFetch(prev_older_slope, t, 0);
+				slope_sum += ls * w;
 				if (traced && ot.a >= 0.0) {
 					// All the way once close: half floats would hold a closed room's hit share just short of 1.
 					ot = vec4(mix(ot.rgb, lt.rgb, share), abs(lt.a - ot.a) < 0.004 ? lt.a : mix(ot.a, lt.a, share));
@@ -4220,6 +4338,7 @@ void main() {
 				weights += w;
 				if (ot.a >= 0.0) {
 					older_sum += ot * w;
+					older_slope_sum += os * w;
 					older_weights += w;
 				}
 				if (w > nearest) {
@@ -4229,22 +4348,28 @@ void main() {
 				}
 			}
 			if (weights > 0.0) {
+				slope = slope_sum / weights;
+				slope.xy *= f.exposed.x;
 				light = light_sum / weights;
 				light.rgb *= f.exposed.x;
 				nee = nee_sum / weights;
 			}
 			// Near a body that moved lately the light changes: no fading from the trace before there (it would trail).
 			if (older_weights > 0.0 && mover_step(surface) <= 0.0) {
+				older_slope = older_slope_sum / older_weights;
+				older_slope.xy *= f.exposed.x;
 				older = older_sum / older_weights;
 				older.rgb *= f.exposed.x;
 			}
 		}
 	}
 	imageStore(older_out, px, round_hits(older));
+	imageStore(older_slope_out, px, older_slope);
 	if (traced) {
 		return;
 	}
 	imageStore(light_out, px, round_hits(light));
+	imageStore(slope_out, px, slope);
 	imageStore(nee_out, px, nee);
 	imageStore(age_out, px, vec4((age + glow) / 255.0));
 }
@@ -5177,6 +5302,8 @@ layout(set = 0, binding = 0) uniform sampler2D light_in;
 layout(set = 0, binding = 1) uniform sampler2D nee_tex; // as PASS_PT_HOLD's
 layout(set = 0, binding = 2) uniform sampler2D guide_tex; // as PASS_ATROUS's
 layout(rgba16f, set = 0, binding = 4) uniform restrict writeonly image2D light_out;
+layout(set = 0, binding = 5) uniform sampler2D slope_in; // the light's direction (slope_axes)
+layout(rgba16f, set = 0, binding = 6) uniform restrict writeonly image2D slope_out;
 
 const int TAPS = 8; // each way, a texel apart
 const float ALIKE = 0.5; // how far apart two reaches may be (log)
@@ -5188,6 +5315,7 @@ void main() {
 	}
 	vec4 c = texelFetch(light_in, px, 0);
 	vec4 g = texelFetch(guide_tex, px, 0);
+	vec4 own = texelFetch(slope_in, px, 0);
 	vec3 n = oct_decode(g.yz);
 	// Over the texels around on this surface: the side one's few rays give is off by a good deal.
 	vec4 nee = texelFetch(nee_tex, px, 0);
@@ -5204,6 +5332,7 @@ void main() {
 	float lean = length(side) / max(nee.a, 1e-6);
 	if (g.x <= 0.0 || g.w <= 0.0 || lean < 1e-3) {
 		imageStore(light_out, px, c);
+		imageStore(slope_out, px, own);
 		return;
 	}
 	float z = g.x;
@@ -5215,6 +5344,7 @@ void main() {
 	float major = max(abs(dir.x), abs(dir.y));
 	if (major < 1e-4) {
 		imageStore(light_out, px, c);
+		imageStore(slope_out, px, own);
 		return;
 	}
 	dir /= major;
@@ -5225,8 +5355,11 @@ void main() {
 	// changes evenly along the line keeps its value where the line ends (a corner).
 	vec4 sum = c;
 	float weights = 1.0;
+	vec4 slopes = own;
+	mat2x3 axes = slope_axes(n);
 	for (int k = 1; k <= TAPS; k++) {
 		vec4 pair = vec4(0.0);
+		vec4 pair_slopes = vec4(0.0);
 		float w = 1.0;
 		bool ends = false;
 		for (int way = -1; way <= 1; way += 2) {
@@ -5236,6 +5369,7 @@ void main() {
 			ivec2 base = ivec2(floor(at + 1e-3));
 			float past = max(dot(at - vec2(base), vec2(row)), 0.0);
 			vec4 light = vec4(0.0);
+			vec4 light_slopes = vec4(0.0);
 			float taken = 0.0;
 			float on = 0.0; // the share of the tap on this surface
 			for (int j = 0; j < 2; j++) {
@@ -5247,7 +5381,8 @@ void main() {
 				vec4 gq = texelFetch(guide_tex, q, 0);
 				vec3 d = view_from_linear(vec2(frame_pixel(q, f.sizes.zw)), gq.x, f.proj_info) - pos;
 				float off = abs(dot(n, d));
-				float facing = dot(n, oct_decode(gq.yz));
+				vec3 nq = oct_decode(gq.yz);
+				float facing = dot(n, nq);
 				if (gq.x <= 0.0 || off > 4.0 * plane_tolerance || dot(d, d) > 9.0 * span * span || facing < 0.9) {
 					continue;
 				}
@@ -5255,7 +5390,9 @@ void main() {
 				if (gq.w > 0.0) {
 					float ratio = log(gq.w / reach);
 					float wq = share * exp(-off / plane_tolerance - dot(d, d) / (2.0 * span * span) - ratio * ratio / (2.0 * ALIKE * ALIKE)) * pow32(facing);
-					light += texelFetch(light_in, q, 0) * wq;
+					vec4 sq = texelFetch(slope_in, q, 0);
+					light += turned_light(texelFetch(light_in, q, 0), sq, -nq * axes) * wq;
+					light_slopes += sq * wq;
 					taken += wq;
 				}
 			}
@@ -5265,14 +5402,17 @@ void main() {
 			}
 			w = min(w, taken / on);
 			pair += light / max(taken, 1e-6);
+			pair_slopes += light_slopes / max(taken, 1e-6);
 		}
 		if (ends) {
 			break;
 		}
 		sum += pair * w;
+		slopes += pair_slopes * w;
 		weights += 2.0 * w;
 	}
 	imageStore(light_out, px, round_hits(sum / weights));
+	imageStore(slope_out, px, slopes / weights);
 }
 )",
 	// PASS_FOG_MAP_BLUR: PASS_FOG's map evened out like its screen texels, slice by slice: each column blended with the
@@ -5723,7 +5863,7 @@ void PhysXGIView::free_data() {
 	if (rd == nullptr) {
 		return;
 	}
-	for (RID *r : { &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &filtered[0], &filtered[1], &guide, &fill_reach, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &front_reflect_trace, &front_reflect_accum[0], &front_reflect_accum[1], &front_reflect_depth[0], &front_reflect_depth[1], &front_reflect_filtered[0], &front_reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &shadow_raw, &shadow_sums, &shadow_guide[0], &shadow_guide[1], &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1], &pt_older[0], &pt_older[1], &volume_probes, &volume_pasts, &volume_light[0], &volume_light[1], &volume_light[2], &volume_direction[0], &volume_direction[1], &volume_direction[2], &volume_shadow[0], &volume_shadow[1], &volume_shadow[2], &volume_reach[0], &volume_reach[1], &volume_reach[2], &volume_filtered[0], &volume_filtered[1], &volume_filtered[2], &volume_filtered[3], &volume_filtered[4], &volume_filtered[5], &fog_raw, &fog_screen[0], &fog_screen[1], &fog_depth[0], &fog_depth[1], &fog_map_raw, &fog_map, &sun_map, &reflect_reach, &reflect_fog, &reflect_fog_depth, &front_reflect_reach, &front_reflect_fog, &front_reflect_fog_depth }) {
+	for (RID *r : { &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &filtered[0], &filtered[1], &guide, &fill_reach, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &front_reflect_trace, &front_reflect_accum[0], &front_reflect_accum[1], &front_reflect_depth[0], &front_reflect_depth[1], &front_reflect_filtered[0], &front_reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &shadow_raw, &shadow_sums, &shadow_guide[0], &shadow_guide[1], &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1], &pt_older[0], &pt_older[1], &pt_slope[0], &pt_slope[1], &pt_older_slope[0], &pt_older_slope[1], &filtered_slope[0], &filtered_slope[1], &volume_probes, &volume_pasts, &volume_light[0], &volume_light[1], &volume_light[2], &volume_direction[0], &volume_direction[1], &volume_direction[2], &volume_shadow[0], &volume_shadow[1], &volume_shadow[2], &volume_reach[0], &volume_reach[1], &volume_reach[2], &volume_filtered[0], &volume_filtered[1], &volume_filtered[2], &volume_filtered[3], &volume_filtered[4], &volume_filtered[5], &fog_raw, &fog_screen[0], &fog_screen[1], &fog_depth[0], &fog_depth[1], &fog_map_raw, &fog_map, &sun_map, &reflect_reach, &reflect_fog, &reflect_fog_depth, &front_reflect_reach, &front_reflect_fog, &front_reflect_fog_depth }) {
 		if (r->is_valid()) {
 			rd->free_rid(*r);
 			*r = RID();
@@ -5756,6 +5896,9 @@ void PhysXGIView::ensure(RenderingDevice *p_rd, const Size2i &p_frame, int p_tra
 		accum[i] = p_rd->texture_create(tf, RD::TextureView());
 		pt_nee[i] = p_rd->texture_create(tf, RD::TextureView());
 		pt_older[i] = p_rd->texture_create(tf, RD::TextureView());
+		pt_slope[i] = p_rd->texture_create(tf, RD::TextureView());
+		pt_older_slope[i] = p_rd->texture_create(tf, RD::TextureView());
+		filtered_slope[i] = p_rd->texture_create(tf, RD::TextureView());
 	}
 	guide = p_rd->texture_create(tf, RD::TextureView());
 	tf.format = RD::DATA_FORMAT_R16_SFLOAT;
@@ -5809,7 +5952,7 @@ void PhysXGIView::ensure(RenderingDevice *p_rd, const Size2i &p_frame, int p_tra
 	}
 	// A new texture's memory isn't cleared on every driver (Vulkan hands back what was there, D3D12 mostly zeros): start
 	// them all black, so nothing a pass reads before it's been written (a neighbor, the other history) is garbage.
-	for (const RID &r : { accum[0], accum[1], accum_depth[0], accum_depth[1], filtered[0], filtered[1], guide, reflect_trace, reflect_accum[0], reflect_accum[1], reflect_depth[0], reflect_depth[1], reflect_filtered[0], reflect_filtered[1], front_reflect_trace, front_reflect_accum[0], front_reflect_accum[1], front_reflect_depth[0], front_reflect_depth[1], front_reflect_filtered[0], front_reflect_filtered[1], unlit[0], unlit[1], pt_age[0], pt_age[1], pt_nee[0], pt_nee[1], pt_older[0], pt_older[1] }) {
+	for (const RID &r : { pt_slope[0], pt_slope[1], pt_older_slope[0], pt_older_slope[1], filtered_slope[0], filtered_slope[1], accum[0], accum[1], accum_depth[0], accum_depth[1], filtered[0], filtered[1], guide, reflect_trace, reflect_accum[0], reflect_accum[1], reflect_depth[0], reflect_depth[1], reflect_filtered[0], reflect_filtered[1], front_reflect_trace, front_reflect_accum[0], front_reflect_accum[1], front_reflect_depth[0], front_reflect_depth[1], front_reflect_filtered[0], front_reflect_filtered[1], unlit[0], unlit[1], pt_age[0], pt_age[1], pt_nee[0], pt_nee[1], pt_older[0], pt_older[1] }) {
 		if (r.is_valid()) {
 			p_rd->texture_clear(r, Color(0, 0, 0, 0), 0, 1, 0, 1);
 		}
@@ -6756,6 +6899,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	}
 	v.fog_by_formula = data.sun_planets[1] && !fog_marches;
 	RID light_in;
+	RID slope_in; // its direction
 	{
 		// A pixel of each tile traced (PASS_PT_TRACE), the others keeping their last trace's light (PASS_PT_HOLD, first),
 		// then the spatial filter.
@@ -6775,25 +6919,28 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			pt[4] = pt[5] = 1;
 			pt[6] = pt[7] = 0;
 		}
-		_dispatch(STAGE_CACHE, PASS_PT_HOLD, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.accum_depth[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.pt_age[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, v.pt_nee[v.current]), sampled(7, nearest_sampler, v.accum[prev]), sampled(8, nearest_sampler, v.accum_depth[prev]), sampled(10, nearest_sampler, v.pt_age[prev]), sampled(11, nearest_sampler, v.pt_nee[prev]), sampled(12, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(13, nearest_sampler, v.pt_older[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 14, v.pt_older[v.current]) }, v.trace_size, pt, sizeof(pt));
-		_dispatch(STAGE_TRACE, PASS_PT_TRACE, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 18, v.pt_age[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 19, v.pt_nee[v.current]), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, bright_cells) }, Size2i((v.trace_size.x + pt[4] - 1) / pt[4], (v.trace_size.y + pt[5] - 1) / pt[5]) * PT_SPLIT, pt, sizeof(pt));
+		_dispatch(STAGE_CACHE, PASS_PT_HOLD, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.accum_depth[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.pt_age[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, v.pt_nee[v.current]), sampled(7, nearest_sampler, v.accum[prev]), sampled(8, nearest_sampler, v.accum_depth[prev]), sampled(10, nearest_sampler, v.pt_age[prev]), sampled(11, nearest_sampler, v.pt_nee[prev]), sampled(12, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(13, nearest_sampler, v.pt_older[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 14, v.pt_older[v.current]), sampled(15, nearest_sampler, v.pt_slope[prev]), sampled(16, nearest_sampler, v.pt_older_slope[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 17, v.pt_slope[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 18, v.pt_older_slope[v.current]) }, v.trace_size, pt, sizeof(pt));
+		_dispatch(STAGE_TRACE, PASS_PT_TRACE, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 18, v.pt_age[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 19, v.pt_nee[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 23, v.pt_slope[v.current]), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, bright_cells) }, Size2i((v.trace_size.x + pt[4] - 1) / pt[4], (v.trace_size.y + pt[5] - 1) / pt[5]) * PT_SPLIT, pt, sizeof(pt));
 		// A pixel whose rays found a small bright spot can't stand out of its neighbors. y: the filter's reach per meter
 		// of hit distance.
 		const int32_t cap[4] = { (int32_t)Math::round(250.0f * s.filter_width), pt[1], share, 0 };
-		_dispatch(STAGE_FILTER, PASS_CAP, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, nearest_sampler, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.filtered[1]), sampled(4, nearest_sampler, v.pt_age[v.current]), sampled(5, nearest_sampler, v.pt_nee[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, v.guide), sampled(7, nearest_sampler, v.pt_older[v.current]) }, v.trace_size, cap, sizeof(cap));
+		_dispatch(STAGE_FILTER, PASS_CAP, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, nearest_sampler, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.filtered[1]), sampled(4, nearest_sampler, v.pt_age[v.current]), sampled(5, nearest_sampler, v.pt_nee[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, v.guide), sampled(7, nearest_sampler, v.pt_older[v.current]), sampled(8, nearest_sampler, v.pt_slope[v.current]), sampled(10, nearest_sampler, v.pt_older_slope[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 11, v.filtered_slope[1]) }, v.trace_size, cap, sizeof(cap));
 		// The spatial filter: a pass along contacts, then four passes, the taps 1 to 8 pixels apart (a fifth smooths little
 		// more and blurs contacts). Off, one still fills the pixels without light.
 		light_in = v.filtered[1];
+		slope_in = v.filtered_slope[1];
 		int parity = 0;
 		if (s.filter_width > 0.0f) {
-			_dispatch(STAGE_FILTER + 1, PASS_ALONG, { sampled(0, nearest_sampler, light_in), sampled(1, nearest_sampler, v.pt_nee[v.current]), sampled(2, nearest_sampler, v.guide), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.filtered[0]) }, v.trace_size, nullptr, 0);
+			_dispatch(STAGE_FILTER + 1, PASS_ALONG, { sampled(0, nearest_sampler, light_in), sampled(1, nearest_sampler, v.pt_nee[v.current]), sampled(2, nearest_sampler, v.guide), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.filtered[0]), sampled(5, nearest_sampler, slope_in), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, v.filtered_slope[0]) }, v.trace_size, nullptr, 0);
 			light_in = v.filtered[0];
+			slope_in = v.filtered_slope[0];
 			parity = 1;
 		}
 		for (int i = 0; i < (s.filter_width > 0.0f ? 4 : 1); i++) {
 			const int32_t step[8] = { 1 << i, 0, 0, 0, pt[4], pt[5], pt[6], pt[7] };
-			_dispatch(STAGE_FILTER + 2 + i, PASS_ATROUS, { sampled(0, nearest_sampler, light_in), sampled(2, nearest_sampler, v.guide), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.filtered[(i + parity) & 1]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.fill_reach) }, v.trace_size, step, sizeof(step));
+			_dispatch(STAGE_FILTER + 2 + i, PASS_ATROUS, { sampled(0, nearest_sampler, light_in), sampled(2, nearest_sampler, v.guide), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.filtered[(i + parity) & 1]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.fill_reach), sampled(6, nearest_sampler, slope_in), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, v.filtered_slope[(i + parity) & 1]) }, v.trace_size, step, sizeof(step));
 			light_in = v.filtered[(i + parity) & 1];
+			slope_in = v.filtered_slope[(i + parity) & 1];
 		}
 	}
 
@@ -6941,7 +7088,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	}
 
 	int32_t out[8] = { out_size.x, out_size.y, v.reflect_size.x, v.reflect_size.y, 0, 0, 0, 0 };
-	_dispatch(STAGE_RESOLVE, PASS_RESOLVE, { sampled(0, nearest_sampler, light_in), sampled(1, nearest_sampler, v.guide), sampled(2, nearest_sampler, depth), sampled(3, nearest_sampler, normal), sampled(6, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, ambient), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, reflection), sampled(7, nearest_sampler, reflections), sampled(8, nearest_sampler, v.reflect_depth[v.current]), sampled(12, mip_sampler, probe_atlas), sampled(13, nearest_sampler, shadow_mask), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, v.unlit[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer) }, out_size, out, sizeof(out));
+	_dispatch(STAGE_RESOLVE, PASS_RESOLVE, { sampled(0, nearest_sampler, light_in), sampled(1, nearest_sampler, v.guide), sampled(2, nearest_sampler, depth), sampled(3, nearest_sampler, normal), sampled(6, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, ambient), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, reflection), sampled(7, nearest_sampler, reflections), sampled(8, nearest_sampler, v.reflect_depth[v.current]), sampled(12, mip_sampler, probe_atlas), sampled(13, nearest_sampler, shadow_mask), sampled(14, nearest_sampler, slope_in), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, v.unlit[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer) }, out_size, out, sizeof(out));
 
 	// The front layer (RB_SCOPE_FRONT_LAYER): the nearest lit see-through surface's reflection, traced as the opaque
 	// surfaces' are, for the transparent pass. Asked for by making its reflection texture; Godot draws it from then on.
@@ -6985,7 +7132,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			front_reflections = v.front_reflect_filtered[i];
 		}
 		const int32_t front_out[8] = { out_size.x, out_size.y, v.reflect_size.x, v.reflect_size.y, 1, o0.x, o0.y, 0 };
-		_dispatch(STAGE_RESOLVE, PASS_RESOLVE, { sampled(0, nearest_sampler, light_in), sampled(1, nearest_sampler, v.guide), sampled(2, nearest_sampler, front_depth), sampled(3, nearest_sampler, front_normal), sampled(6, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, ambient), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, front_reflection), sampled(7, nearest_sampler, front_reflections), sampled(8, nearest_sampler, v.front_reflect_depth[v.current]), sampled(12, mip_sampler, probe_atlas), sampled(13, nearest_sampler, shadow_mask), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, v.unlit[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer) }, o1 - o0, front_out, sizeof(front_out));
+		_dispatch(STAGE_RESOLVE, PASS_RESOLVE, { sampled(0, nearest_sampler, light_in), sampled(1, nearest_sampler, v.guide), sampled(2, nearest_sampler, front_depth), sampled(3, nearest_sampler, front_normal), sampled(6, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, ambient), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, front_reflection), sampled(7, nearest_sampler, front_reflections), sampled(8, nearest_sampler, v.front_reflect_depth[v.current]), sampled(12, mip_sampler, probe_atlas), sampled(13, nearest_sampler, shadow_mask), sampled(14, nearest_sampler, slope_in), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, v.unlit[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer) }, o1 - o0, front_out, sizeof(front_out));
 	}
 	if (s.reference) {
 		const int32_t ref[4] = { (int32_t)v.reference_samples, reference_add, out_size.x, out_size.y };

@@ -79,6 +79,11 @@ public:
 	RID pt_age[2];
 	RID pt_nee[2]; // a: each pixel's rays' mean 1 / hit distance, traced with it
 	RID pt_older[2]; // each pixel's trace before its latest (a < 0: none), faded from; ping-ponged
+	// Trace size: the direction of accum's, pt_older's and filtered's light, how it changes as the surface turns
+	// (slope_axes in the shaders).
+	RID pt_slope[2];
+	RID pt_older_slope[2];
+	RID filtered_slope[2];
 	RID shadow_raw; // frame size, a layer per soft light: the shadow pass's samples
 	RID shadow_sums; // frame size, a layer per soft light: the samples summed over the 7x7 pixels around
 	RID shadow_guide[2]; // frame size: each pixel's depth and normal, packed for the shadow filter's taps and its history
