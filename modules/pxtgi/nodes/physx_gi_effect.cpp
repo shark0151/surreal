@@ -154,7 +154,7 @@ layout(set = 0, binding = 9, std140) uniform Frame {
 	// the sun's.
 	vec4 fog_energy[5];
 	vec4 prev_fog; // x: 1 where last frame's provided fog is bound (60, 61), 2 where the fog was drawn by formula, y: its screen texels' size in pixels
-	ivec4 fog_quality; // x: the most steps a fog screen texel's ray is marched in, y: the sun map's side (0: none)
+	ivec4 fog_quality; // x: the most steps a fog screen texel's ray is marched in, y: there is a sun map
 	vec4 tree_lo; // the shape tree's first two vec4s (see Geometry)
 	vec4 tree_step;
 	vec4 exposed; // x: the camera's exposure over last frame's, which light kept from that frame is scaled by
@@ -4889,8 +4889,8 @@ vec3 volume_at(vec3 x) {
 
 // The sun map: over a square around the camera, seen from the sun, how far toward the sun (along f.sun_direction) the
 // first thing its light meets lies. Its texels sit on a world grid, so they don't swim as the camera moves.
-#define SUN_MAP_SIZE (f.fog_quality.y) // 0: none
-const float SUN_MAP_TEXEL = 0.125;
+const int SUN_MAP_SIZE = @SUN_MAP_SIZE@;
+const float SUN_MAP_TEXEL = 0.25; // finer or smaller maps take no less time and look the same
 vec3 sun_u;
 vec3 sun_v;
 vec2 sun_corner; // the map's first texel's corner, along sun_u and sun_v
@@ -4935,7 +4935,7 @@ float sun_column_lowest(vec3 x, vec3 l) {
 // How much of the sun's light reaches world point x by the sun map (its four texels around x, each in or out); -1
 // where the map holds nothing.
 float sun_reaches(vec3 x) {
-	if (SUN_MAP_SIZE == 0) {
+	if (f.fog_quality.y == 0) {
 		return -1.0;
 	}
 	if (pc.size.z == -2) {
@@ -5626,6 +5626,7 @@ const char *PASS_NAMES[21] = { "atrous", "reflect", "reflect temporal", "cache",
 
 // The rows of each pass's 8 wide groups (@ROWS@): 4 where threads take different paths (mostly the tracing ones). AMD's
 // drivers run a group of 32 as one wave of 32 rather than half of one of 64, and fewer threads wait for the longest.
+const int SUN_MAP_SIZE = 256; // the fog's sun map, texels a side
 const int GROUP_ROWS[21] = { 4, 4, 4, 4, 4, 4, 4, 4, 8, 8, 8, 4, 8, 8, 4, 8, 4, 8, 4, 8, 8 };
 
 struct FrameData {
@@ -5874,7 +5875,7 @@ bool PhysXGIEffect::_ensure(RenderingDevice *p_rd) {
 			if (variant == 1) {
 				defines += "#define MESH_WALK\n";
 			}
-			const String source = String(SHADERS[i]).replace("@WORLD@", WORLD).replace("@COMMON@", defines + String(sun_planets_inc_shader_glsl) + COMMON).replace("@PLANET_FOG@", planet_fog_inc_shader_glsl).replace("@ROWS@", itos(GROUP_ROWS[i])).replace("@BRIGHT@", BRIGHT).replace("@BRIGHT_SAMPLE@", BRIGHT_SAMPLE).replace("@SCREEN@", SCREEN);
+			const String source = String(SHADERS[i]).replace("@WORLD@", WORLD).replace("@COMMON@", defines + String(sun_planets_inc_shader_glsl) + COMMON).replace("@PLANET_FOG@", planet_fog_inc_shader_glsl).replace("@ROWS@", itos(GROUP_ROWS[i])).replace("@SUN_MAP_SIZE@", itos(SUN_MAP_SIZE)).replace("@BRIGHT@", BRIGHT).replace("@BRIGHT_SAMPLE@", BRIGHT_SAMPLE).replace("@SCREEN@", SCREEN);
 			if (file->parse_versions_from_text(source) != OK) {
 				// A compile error comes back as a parse error: its first lines say where.
 				const String err = file->get_spirv().is_valid() ? file->get_spirv()->get_stage_compile_error(RD::SHADER_STAGE_COMPUTE).get_slicec('\n', 0) + " " + file->get_spirv()->get_stage_compile_error(RD::SHADER_STAGE_COMPUTE).get_slicec('\n', 1) : file->get_base_error();
@@ -6624,9 +6625,9 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	prev_fog[1] = had_fog ? v.fog_depth[v.current] : depth;
 	data.prev_fog[0] = had_fog ? 1.0f : 0.0f;
 	data.prev_fog[1] = v.fog_scale;
-	const bool sun_map = s.sun_color.get_luminance() > 0.0f && s.sun_fog > 0.0f && s.fog_sun_map > 0;
+	const bool sun_map = s.sun_color.get_luminance() > 0.0f && s.sun_fog > 0.0f && s.fog_sun_map;
 	data.fog_quality[0] = s.fog_steps;
-	data.fog_quality[1] = sun_map ? s.fog_sun_map : 0;
+	data.fog_quality[1] = sun_map ? 1 : 0;
 	{
 		// The planets around the sun's light, and the fog: the nearest planet's that has some, else the environment's.
 		RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
@@ -6909,26 +6910,21 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			}
 			const Vector<RD::Uniform> screen_uniforms = { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 30, v.fog_raw), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 31, v.fog_depth[v.current]), sampled(35, nearest_sampler, depth) };
 			if (sun_map) {
-				const int sun_size = s.fog_sun_map;
-				if (v.sun_map.is_null() || v.sun_map_size != sun_size) {
-					if (v.sun_map.is_valid()) {
-						rd->free_rid(v.sun_map);
-					}
+				if (v.sun_map.is_null()) {
 					RD::TextureFormat tf;
 					tf.format = RD::DATA_FORMAT_R32_SFLOAT;
 					tf.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
-					tf.width = sun_size;
-					tf.height = sun_size;
+					tf.width = SUN_MAP_SIZE;
+					tf.height = SUN_MAP_SIZE;
 					v.sun_map = rd->texture_create(tf, RD::TextureView());
-					v.sun_map_size = sun_size;
 				}
 				Vector<RD::Uniform> sun_uniforms = fog_uniforms;
 				sun_uniforms.append_array(screen_uniforms);
 				sun_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 33, v.sun_map));
 				sun_uniforms.push_back(sampled(34, nearest_sampler, depth));
-				march.size[0] = march.size[1] = sun_size;
+				march.size[0] = march.size[1] = SUN_MAP_SIZE;
 				march.size[2] = -1;
-				_dispatch(STAGE_CACHE, PASS_FOG, sun_uniforms, Size2i(sun_size, sun_size), &march, sizeof(march), "fog sun map");
+				_dispatch(STAGE_CACHE, PASS_FOG, sun_uniforms, Size2i(SUN_MAP_SIZE, SUN_MAP_SIZE), &march, sizeof(march), "fog sun map");
 				march.size[0] = fog_size.x;
 				march.size[1] = fog_size.y;
 				march.size[2] = 0;

@@ -3298,11 +3298,6 @@ void PXTGI3D::set_fog_resolution(int p_value) {
 	fog_resolution = p_value >= 8 ? 8 : (p_value >= 4 ? 4 : (p_value >= 2 ? 2 : 1));
 }
 
-// Off (0), or 256, 512 or 1024 texels a side: the nearest at or under p_value.
-void PXTGI3D::set_fog_sun_map(int p_value) {
-	fog_sun_map = p_value >= 1024 ? 1024 : (p_value >= 512 ? 512 : (p_value >= 256 ? 256 : 0));
-}
-
 void PXTGI3D::set_update_fraction(int p_value) {
 	// The fractions there are tiles for.
 	static const int fractions[] = { 1, 2, 3, 4, 6, 8, 9, 16 };
@@ -3353,8 +3348,8 @@ void PXTGI3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_traced_mesh_triangles"), &PXTGI3D::get_traced_mesh_triangles);
 	ClassDB::bind_method(D_METHOD("set_traced_mesh_full_distance", "distance"), &PXTGI3D::set_traced_mesh_full_distance);
 	ClassDB::bind_method(D_METHOD("get_traced_mesh_full_distance"), &PXTGI3D::get_traced_mesh_full_distance);
-	ClassDB::bind_method(D_METHOD("set_fog_sun_map", "size"), &PXTGI3D::set_fog_sun_map);
-	ClassDB::bind_method(D_METHOD("get_fog_sun_map"), &PXTGI3D::get_fog_sun_map);
+	ClassDB::bind_method(D_METHOD("set_fog_sun_map", "enabled"), &PXTGI3D::set_fog_sun_map);
+	ClassDB::bind_method(D_METHOD("is_fog_sun_map_enabled"), &PXTGI3D::is_fog_sun_map_enabled);
 	ClassDB::bind_method(D_METHOD("set_debug", "mode"), &PXTGI3D::set_debug);
 	ClassDB::bind_method(D_METHOD("get_debug"), &PXTGI3D::get_debug);
 	ClassDB::bind_method(D_METHOD("set_debug_view", "view"), &PXTGI3D::set_debug_view);
@@ -3386,7 +3381,7 @@ void PXTGI3D::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "fog_traced"), "set_fog_traced", "get_fog_traced");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "fog_resolution", PROPERTY_HINT_ENUM, "Full:1,Half:2,Quarter:4,Eighth:8"), "set_fog_resolution", "get_fog_resolution");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "fog_steps", PROPERTY_HINT_RANGE, "2,16,1"), "set_fog_steps", "get_fog_steps");
-	ADD_PROPERTY(PropertyInfo(Variant::INT, "fog_sun_map", PROPERTY_HINT_ENUM, "Off:0,256:256,512:512,1024:1024"), "set_fog_sun_map", "get_fog_sun_map");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "fog_sun_map"), "set_fog_sun_map", "is_fog_sun_map_enabled");
 	ADD_GROUP("Debug", "");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "path_traced_reference"), "set_path_traced_reference", "get_path_traced_reference");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "debug", PROPERTY_HINT_ENUM, "Off:0,Last Frame:1,Round Trip:2,World Position:5,GI Only:6,Shadow Mask:7"), "set_debug", "get_debug");

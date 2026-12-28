@@ -136,9 +136,8 @@ public:
 	bool fog_drawn[2] = {};
 	bool fog_by_formula = false; // last frame: a planet's fog that wasn't marched
 	// The sun map PASS_FOG traces when the sun lights the fog: over a square around the camera, how far toward the sun
-	// the first thing its light meets lies; sun_map_size texels a side.
+	// the first thing its light meets lies.
 	RID sun_map;
-	int sun_map_size = 0;
 
 	void ensure(RenderingDevice *p_rd, const Size2i &p_frame, int p_trace_shift);
 	void ensure_volume(RenderingDevice *p_rd);
@@ -235,9 +234,9 @@ public:
 		int reflection_mode = 2; // 0: Godot's own, 1: screen space, 2: screen space then the collision shapes, 3: and the probes
 		float reflection_cutoff = 0.5f; // rougher surfaces reflect the bounce light around them
 		bool fog_traced = true; // off: the scene's shaders draw a planet's fog themselves, without shadows in it
-		int fog_scale = 4; // a fog screen texel's side in pixels
-		int fog_steps = 8; // the most steps a fog screen texel's ray is marched in
-		int fog_sun_map = 512; // the sun map's side in texels (0: none, the fog traces the sun)
+		int fog_scale = 8; // a fog screen texel's side in pixels
+		int fog_steps = 5; // the most steps a fog screen texel's ray is marched in
+		bool fog_sun_map = true; // off: the fog traces the sun
 		// Reflection probes that override the GI buffers inside their box (Godot's scene shader replaces them there):
 		// world-to-local, the inner half extents where the override is whole, what they override (1 ambient, 2
 		// reflections).

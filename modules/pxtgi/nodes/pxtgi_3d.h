@@ -83,10 +83,10 @@ class PXTGI3D : public Node3D {
 	int cache_history = 32;
 	int reflection_mode = 2;
 	float reflection_cutoff = 0.5f;
-	int fog_resolution = 4;
+	int fog_resolution = 8;
 	bool fog_traced = true;
-	int fog_steps = 8;
-	int fog_sun_map = 512;
+	int fog_steps = 5;
+	bool fog_sun_map = true;
 	int traced_mesh_triangles = 12000;
 	float traced_mesh_full_distance = 5.0f;
 	ObjectID attached_world;
@@ -345,8 +345,8 @@ public:
 	bool get_fog_traced() const { return fog_traced; }
 	void set_fog_steps(int p_value) { fog_steps = CLAMP(p_value, 2, 16); }
 	int get_fog_steps() const { return fog_steps; }
-	void set_fog_sun_map(int p_value);
-	int get_fog_sun_map() const { return fog_sun_map; }
+	void set_fog_sun_map(bool p_enabled) { fog_sun_map = p_enabled; }
+	bool is_fog_sun_map_enabled() const { return fog_sun_map; }
 	void set_traced_mesh_triangles(int p_value) { traced_mesh_triangles = MAX(p_value, 100); }
 	int get_traced_mesh_triangles() const { return traced_mesh_triangles; }
 	void set_traced_mesh_full_distance(float p_value) { traced_mesh_full_distance = MAX(p_value, 0.5f); }
