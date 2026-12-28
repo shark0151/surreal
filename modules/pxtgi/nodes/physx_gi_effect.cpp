@@ -3373,7 +3373,14 @@ void main() {
 	vec3 x = (f.view_to_world * vec4(p, 1.0)).xyz;
 	vec3 xn = normalize(mat3(f.view_to_world) * n);
 	float off = 0.0001 + 0.00003 * -p.z + 0.000001 * max(max(abs(x.x), abs(x.y)), abs(x.z));
-	for (int k = 0; k < 4; k++) {
+	bool grazed = f.nee.x >= 0.0; // by a light: only then does the curve matter
+	for (int i = 0; i < count && !grazed; i++) {
+		vec4 lp = f.shadow_light_pos[i];
+		vec3 to = lp.w <= 0.0 ? lp.xyz : lp.xyz - x;
+		float facing = dot(xn, to) / max(length(to), 1e-4);
+		grazed = facing < 0.5 && facing > -0.3;
+	}
+	for (int k = 0; k < 4 && grazed; k++) {
 		ivec2 q = clamp(px + (k < 2 ? ivec2(k * 20 - 10, 0) : ivec2(0, k * 20 - 50)), ivec2(0), f.sizes.xy - 1);
 		float same = dot(normalize(texelFetch(normal_tex, q, 0).xyz * 2.0 - 1.0), n);
 		off = same > 0.9 && same < 0.99999 ? max(off, 0.001 + 0.0003 * -p.z) : off;
@@ -3776,6 +3783,7 @@ shared uint s_raw[SIDE][SIDE]; // this light's sample (half floats)
 shared vec4 s_row[SIDE][G]; // and summed along the row
 // Bit k: pixels k and k + 1 lie on one surface; along the rows, then down the G middle columns.
 shared uint s_joined[SIDE + G];
+shared uint s_kinds[8]; // a light's samples in the window: 1 lit, 2 facing away from it, 4 blocked
 
 uint pack_unit(vec3 n) {
 	uvec3 q = uvec3(round(clamp(n * 0.5 + 0.5, 0.0, 1.0) * 1023.0));
@@ -3813,6 +3821,9 @@ void main() {
 	if (li < SIDE + G) {
 		s_joined[li] = 0u;
 	}
+	if (li < 8) {
+		s_kinds[li] = 0u;
+	}
 	// The pixels, LOADS a thread: all read at once (the first light's samples too), then stored.
 	int soft = f.shadow_lights.y;
 	ivec2 at[LOADS];
@@ -3841,43 +3852,59 @@ void main() {
 		s_z[l.y][l.x] = z;
 		s_n[l.y][l.x] = pack_unit(nrm);
 	}
-	barrier();
-	for (int k = li; k < (SIDE - 1) * (SIDE + G); k += G * G) {
-		bool row = k < (SIDE - 1) * SIDE;
-		int m = row ? k : k - (SIDE - 1) * SIDE;
-		int along = row ? m % (SIDE - 1) : m / G;
-		int line = row ? m / (SIDE - 1) : m % G;
-		if (joined(row ? ivec2(along, line) : ivec2(line + 3, along), row ? ivec2(1, 0) : ivec2(0, 1))) {
-			atomicOr(s_joined[row ? line : SIDE + line], 1u << uint(along));
-		}
-	}
-	barrier();
-	// The rows: two entries a thread (G across, SIDE down).
+	bool joins = false; // s_joined is there: once a light needs it
 	uint row_same[2];
-	for (int e = 0; e < 2; e++) {
-		int k = li + G * G * e;
-		row_same[e] = k < SIDE * G ? run(s_joined[k / G], k % G + 3) : 0u;
-	}
+	uint col_same = 0u;
 	ivec2 lp = ivec2(gl_LocalInvocationID.xy) + 3;
-	uint col_same = run(s_joined[SIDE + lp.x - 3], lp.y);
 	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+	barrier();
 	if (all(lessThan(px, f.sizes.xy))) {
 		imageStore(guide_img, px, uvec4(pack_guide(s_z[lp.y][lp.x], unpack_unit(s_n[lp.y][lp.x]))));
 	}
 	for (int s = 0; s < soft; s++) {
 		barrier();
+		uint kinds = 0u;
 		for (int e = 0; e < LOADS; e++) {
 			int k = li + G * G * e;
 			if (k < SIDE * SIDE) {
 				s_raw[k / SIDE][k % SIDE] = packHalf2x16(r[e]);
+				kinds |= s_z[k / SIDE][k % SIDE] <= 0.0 ? 0u : (r[e].y <= 0.0 ? 2u : (r[e].x > 0.0 ? 4u : 1u));
 			}
 		}
+		atomicOr(s_kinds[s], kinds);
 		barrier();
 		// The next light's, read while this one's are summed.
 		if (s + 1 < soft) {
 			for (int e = 0; e < LOADS; e++) {
 				r[e] = texelFetch(raw_tex, ivec3(at[e], s + 1), 0).rg;
 			}
+		}
+		if (s_kinds[s] < 3u) {
+			// Lit all over or facing away all over, as most are: the 49 pixels' as this one's.
+			float w = unpackHalf2x16(s_raw[lp.y][lp.x]).y;
+			if (all(lessThan(px, f.sizes.xy))) {
+				imageStore(sums_img, ivec3(px, s), 49.0 * vec4(w, w, 0.0, w * w));
+			}
+			continue;
+		}
+		if (!joins) {
+			joins = true;
+			for (int k = li; k < (SIDE - 1) * (SIDE + G); k += G * G) {
+				bool row = k < (SIDE - 1) * SIDE;
+				int m = row ? k : k - (SIDE - 1) * SIDE;
+				int along = row ? m % (SIDE - 1) : m / G;
+				int line = row ? m / (SIDE - 1) : m % G;
+				if (joined(row ? ivec2(along, line) : ivec2(line + 3, along), row ? ivec2(1, 0) : ivec2(0, 1))) {
+					atomicOr(s_joined[row ? line : SIDE + line], 1u << uint(along));
+				}
+			}
+			barrier();
+			// The rows: two entries a thread (G across, SIDE down).
+			for (int e = 0; e < 2; e++) {
+				int k = li + G * G * e;
+				row_same[e] = k < SIDE * G ? run(s_joined[k / G], k % G + 3) : 0u;
+			}
+			col_same = run(s_joined[SIDE + lp.x - 3], lp.y);
 		}
 		for (int e = 0; e < 2; e++) {
 			int k = li + G * G * e;
@@ -5426,7 +5453,7 @@ layout(rgba32f, set = 0, binding = 4) uniform restrict writeonly image2D light_o
 layout(set = 0, binding = 5) uniform sampler2D slope_in; // the light's direction (slope_axes)
 layout(rgba16f, set = 0, binding = 6) uniform restrict writeonly image2D slope_out;
 
-const int TAPS = 8; // each way, a texel apart
+const int TAPS[5] = { 1, 2, 4, 6, 8 }; // texels away, each way
 const float ALIKE = 0.5; // how far apart two reaches may be (log)
 
 void main() {
@@ -5478,7 +5505,8 @@ void main() {
 	float weights = 1.0;
 	vec4 slopes = own;
 	mat2x3 axes = slope_axes(n);
-	for (int k = 1; k <= TAPS; k++) {
+	for (int i = 0; i < TAPS.length(); i++) {
+		int k = TAPS[i];
 		vec4 pair = vec4(0.0);
 		vec4 pair_slopes = vec4(0.0);
 		float w = 1.0;
