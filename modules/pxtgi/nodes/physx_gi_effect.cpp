@@ -3272,10 +3272,19 @@ void main() {
 	float all_lit = 1.0;
 	vec3 p = view_from_pixel(vec2(px), depth, f.proj_info, f.clip.x, f.clip.y);
 	vec3 n = normalize(nr.xyz * 2.0 - 1.0);
-	// The rays leave from just off the surface (see hit_primitive for the shapes they start inside).
-	vec3 o = p + n * (0.001 + 0.0003 * -p.z);
-	vec3 x = (f.view_to_world * vec4(o, 1.0)).xyz;
+	// The rays leave from just off the surface (see hit_primitive for the shapes they start inside): by what the positions'
+	// precision needs on a flat one, as a shadow's edge moves by as much (a window frame all in shade gets a sunlit line,
+	// thinner than a pixel, which shows as dashes). Farther off a curved one: its triangles are flat, and near the edge of
+	// its shade a ray would graze the next.
+	vec3 x = (f.view_to_world * vec4(p, 1.0)).xyz;
 	vec3 xn = normalize(mat3(f.view_to_world) * n);
+	float off = 0.0001 + 0.00003 * -p.z + 0.000001 * max(max(abs(x.x), abs(x.y)), abs(x.z));
+	for (int k = 0; k < 4; k++) {
+		ivec2 q = clamp(px + (k < 2 ? ivec2(k * 20 - 10, 0) : ivec2(0, k * 20 - 50)), ivec2(0), f.sizes.xy - 1);
+		float same = dot(normalize(texelFetch(normal_tex, q, 0).xyz * 2.0 - 1.0), n);
+		off = same > 0.9 && same < 0.99999 ? max(off, 0.001 + 0.0003 * -p.z) : off;
+	}
+	x += xn * off;
 	mesh_min_t = 0.005 + 0.001 * -p.z;
 	for (int i = 0; i < count; i++) {
 		vec4 lp = f.shadow_light_pos[i];
