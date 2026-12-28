@@ -259,6 +259,30 @@ vec3 view_from_pixel(vec2 px, float depth, vec4 pi, float near, float far) {
 	return p;
 }
 
+// How the depth buffer changes by a pixel along way (x), from the side of px that goes on more evenly (a plane's values
+// change evenly) and is on screen, and how uneven that side is (y).
+vec2 depth_step(sampler2D depth_tex, ivec2 px, ivec2 way, float depth) {
+	ivec2 last = f.sizes.xy - 1;
+	float a = texelFetch(depth_tex, max(px - way, ivec2(0)), 0).r;
+	float b = texelFetch(depth_tex, min(px + way, last), 0).r;
+	float a_off = abs(2.0 * a - texelFetch(depth_tex, max(px - 2 * way, ivec2(0)), 0).r - depth);
+	float b_off = abs(2.0 * b - texelFetch(depth_tex, min(px + 2 * way, last), 0).r - depth);
+	bool a_side = any(greaterThan(px + 2 * way, last)) || (a_off < b_off && all(greaterThanEqual(px, 2 * way)));
+	return a_side ? vec2(depth - a, a_off) : vec2(b - depth, b_off);
+}
+
+// The way a pixel's surface faces, without its normal map: by the depths around it. Its shaded normal n where the two are
+// close (a mesh's smooth shading over flat triangles), or where the depths don't tell (a sliver).
+vec3 surface_normal(sampler2D depth_tex, ivec2 px, float depth, vec3 p, vec3 n) {
+	vec2 step_x = depth_step(depth_tex, px, ivec2(1, 0), depth);
+	vec2 step_y = depth_step(depth_tex, px, ivec2(0, 1), depth);
+	vec3 across_x = view_from_pixel(vec2(px) + vec2(1.0, 0.0), depth + step_x.x, f.proj_info, f.clip.x, f.clip.y) - p;
+	vec3 across_y = view_from_pixel(vec2(px) + vec2(0.0, 1.0), depth + step_y.x, f.proj_info, f.clip.x, f.clip.y) - p;
+	vec3 flat_n = normalize(cross(across_y, across_x));
+	bool even = step_x.y + step_y.y < 0.02 * (abs(step_x.x) + abs(step_y.x)) + 1e-6 * depth;
+	return dot(flat_n, n) > 0.95 || !even || any(isnan(flat_n)) ? n : flat_n;
+}
+
 // Where a pixel's rays start: off the surface toward the camera, where nothing is (along the normal, where bodies meet,
 // the lowest pixels of one would start inside the other), and a little along the normal for a surface seen edge on.
 vec3 ray_start(vec3 p, vec3 n) {
@@ -444,6 +468,17 @@ vec4 turned_light(vec4 light, vec4 s, vec2 turn) {
 	float lum = dot(light.rgb, vec3(0.2126, 0.7152, 0.0722));
 	float scale = lum > 1e-6 ? clamp(1.0 + dot(s.xy, turn) / lum, 0.0, 3.0) : 1.0;
 	return vec4(light.rgb * scale, clamp(light.a + dot(s.zw, turn), 0.0, 1.0));
+}
+
+// The same for a normal map's tilt, up to edge on, over the light the flat surface gathers. Turned away, light from one
+// direction fades with the cosine, light from everywhere half as fast (the rest is the surface's own): indoors it is
+// nearly all of the first kind. Never less than a quarter: some comes back from the surface around.
+vec4 tilted_light(vec4 light, vec4 s, vec2 turn) {
+	float tilt = sqrt(max(1.0 - dot(turn, turn), 0.0));
+	float open = 0.5 + 0.5 * tilt;
+	float lum = dot(light.rgb, vec3(0.2126, 0.7152, 0.0722));
+	float scale = lum > 1e-6 ? clamp(mix(open, tilt, 0.85) + dot(s.xy, turn) / lum, 0.25, 3.0) : open;
+	return vec4(light.rgb * scale, 1.0 - clamp((1.0 - light.a) * open - dot(s.zw, turn), 0.0, 1.0));
 }
 
 // Whether history texel t (linear depth z last frame) lies on the plane through world point w facing wn. Its center
@@ -2864,6 +2899,7 @@ void main() {
 	// This pixel in trace texels, as above.
 	vec2 tc = texel_at(vec2(fp), f.sizes.zw);
 	ivec2 base = ivec2(floor(tc));
+	vec3 surface = surface_normal(depth_tex, fp, depth, p, n);
 	vec4 sum = vec4(0.0);
 	vec4 slopes = vec4(0.0); // from the four nearest texels: it changes slowly
 	float slope_weights = 0.0;
@@ -2877,10 +2913,14 @@ void main() {
 			if (tz <= 0.0) {
 				continue;
 			}
+			vec4 light = texelFetch(accum_tex, t, 0);
+			if (light.a < 0.0) {
+				continue; // none yet: taken as a texel whose rays hit nothing, it would let the whole sky in
+			}
 			vec3 tn = oct_decode(g.yz);
 			vec2 o = vec2(t) - tc;
-			float w = exp(-0.5 * dot(o, o) - abs(tz - d) / (0.03 * d + 0.01)) * pow8(max(dot(tn, n), 0.0));
-			sum += texelFetch(accum_tex, t, 0) * w;
+			float w = exp(-0.5 * dot(o, o) - abs(tz - d) / (0.03 * d + 0.01)) * pow8(max(dot(tn, surface), 0.0));
+			sum += light * w;
 			facing += tn * w;
 			weights += w;
 			if (x >= 0 && x <= 1 && y >= 0 && y <= 1) {
@@ -2890,11 +2930,11 @@ void main() {
 			}
 		}
 	}
-	mat2x3 axes = slope_axes(n);
+	mat2x3 axes = slope_axes(surface);
 	slopes /= max(slope_weights, 1e-6);
 	if (weights > 1e-4) {
 		// As this pixel, facing its own way, gets it.
-		sum = turned_light(sum / weights, slopes, -facing / weights * axes) * weights;
+		sum = tilted_light(sum / weights, slopes, (n - facing / weights) * axes) * weights;
 	} else {
 		// A sliver of a surface (a face seen edge on) that no texel shares: the texels around at a similar depth,
 		// whichever way they face, rather than none (which left the sliver black).
@@ -2905,14 +2945,18 @@ void main() {
 				if (tz <= 0.0) {
 					continue;
 				}
+				vec4 light = texelFetch(accum_tex, t, 0);
+				if (light.a < 0.0) {
+					continue;
+				}
 				vec2 o = vec2(t) - tc;
-				float w = exp(-dot(o, o) * 0.5) * exp(-abs(tz - d) / (0.1 * d + 0.05));
-				sum += texelFetch(accum_tex, t, 0) * w;
+				float w = exp(-dot(o, o) * 0.5) * max(exp(-abs(tz - d) / (0.1 * d + 0.05)), 0.001);
+				sum += light * w;
 				weights += w;
 			}
 		}
 	}
-	vec4 gi = weights > 1e-4 ? sum / weights : vec4(0.0);
+	vec4 gi = weights > 1e-6 ? sum / weights : vec4(0.0);
 	if (debug == 4) {
 		imageStore(ambient_buffer, px, vec4(vec3(gi.a), 1.0));
 		return;
@@ -2925,7 +2969,7 @@ void main() {
 	float covered = reflection.a;
 	if (untraced > 0.0) {
 		vec3 r = normalize(mix(reflect(normalize(p), n), n, rough * rough)) * mix(1.5, 1.0, rough);
-		vec4 broad = turned_light(gi, slopes, r * axes);
+		vec4 broad = turned_light(gi, slopes, (r - n * dot(r, n)) * axes);
 		reflected_light += broad.rgb * f.misc.z * untraced;
 		covered += broad.a * untraced;
 	}
@@ -3953,7 +3997,7 @@ void main() {
 	vec3 nearby = vec3(0.0); // their mean direction / hit distance: the side the near hits lie on
 	if (depth > 0.0) {
 		vec3 p = view_from_pixel(vec2(fp), depth, f.proj_info, f.clip.x, f.clip.y);
-		vec3 n = normalize(texelFetch(normal_tex, fp, 0).xyz * 2.0 - 1.0);
+		vec3 n = surface_normal(depth_tex, fp, depth, p, normalize(texelFetch(normal_tex, fp, 0).xyz * 2.0 - 1.0));
 		xn = normalize(mat3(f.view_to_world) * n);
 		x = (f.view_to_world * vec4(ray_start(p, n), 1.0)).xyz;
 		if (f.counts.x > 0 && !probe_overrides((f.view_to_world * vec4(p, 1.0)).xyz, 1)) {
@@ -3965,11 +4009,12 @@ void main() {
 			int own = int(f.reflect.z) > 0 ? emissive_at(x) : -1; // the emissive this pixel lies on
 			tb = across(xn);
 			// The cosine rays' two angles step along an R2 sequence by ray and a lattice by pixel, searched for the least error
-			// after the filter's passes (all pixels, or those a frame traces): wherever the filter averages, the rays cover
-			// the hemisphere evenly. Chance offsets leave blotches as wide as the filter. The same rays every trace: nothing
-			// averages traces over frames, so new ones would only turn a still view's error into crawl.
+			// after the filter's passes (all pixels, or those a frame traces) and no slow wave passing them, which small
+			// openings show as stripes: wherever the filter averages, the rays cover the hemisphere evenly. Chance offsets
+			// leave blotches as wide as the filter. The same rays every trace: nothing averages traces over frames, so new
+			// ones would only turn a still view's error into crawl.
 			uint pixel_hash = hash_u(uint(px.x) | (uint(px.y) << 16u));
-			uvec2 lattice = uint(px.x) * uvec2(3555884912u, 2046805873u) + uint(px.y) * uvec2(833766020u, 1557594187u);
+			uvec2 lattice = uint(px.x) * uvec2(1174563975u, 560208790u) + uint(px.y) * uvec2(312433451u, 779305283u);
 			rng_state = pixel_hash ^ 0x632be5abu ^ hash_u(uint(thread));
 			float bright_share = bright.count > 0u && bright.total > 0.0 && f.cache.z != 0u ? 0.25 : 0.0;
 			uint bright_phase = (pixel_hash >> 8u) & 3u; // which of the pixel's rays go to the bright list: every fourth
@@ -4200,7 +4245,7 @@ void main() {
 	if (test) {
 		const float CAP_TIMES = 32.0;
 		vec3 p = view_from_pixel(vec2(fp), depth, f.proj_info, f.clip.x, f.clip.y);
-		vec3 n = normalize(texelFetch(normal_tex, fp, 0).xyz * 2.0 - 1.0);
+		vec3 n = surface_normal(depth_tex, fp, depth, p, normalize(texelFetch(normal_tex, fp, 0).xyz * 2.0 - 1.0));
 		float tolerance = 0.02 + 0.01 * -p.z;
 		int count = 0;
 		float sum = 0.0;
@@ -4215,7 +4260,7 @@ void main() {
 				continue;
 			}
 			vec3 qv = view_from_pixel(vec2(qp), qd, f.proj_info, f.clip.x, f.clip.y);
-			vec3 qn = normalize(texelFetch(normal_tex, qp, 0).xyz * 2.0 - 1.0);
+			vec3 qn = surface_normal(depth_tex, qp, qd, qv, normalize(texelFetch(normal_tex, qp, 0).xyz * 2.0 - 1.0));
 			float y = brightness(light_at(q));
 			if (abs(dot(n, qv - p)) < tolerance && dot(n, qn) > 0.9 && y >= 0.0) {
 				count++;
@@ -4234,10 +4279,10 @@ void main() {
 	// The filter's guide; a pixel without light yet has reach -1 (-0 when the reach is 0 wouldn't read as negative).
 	vec4 nee = texelFetch(nee_tex, px, 0);
 	vec3 gp = view_from_pixel(vec2(fp), depth, f.proj_info, f.clip.x, f.clip.y);
-	vec3 gn = normalize(texelFetch(normal_tex, fp, 0).xyz * 2.0 - 1.0);
+	vec3 gn = surface_normal(depth_tex, fp, depth, gp, normalize(texelFetch(normal_tex, fp, 0).xyz * 2.0 - 1.0));
 	float reach = float(pc.cap.x) / 1000.0 * min(1.0 / max(nee.a, 0.02), 50.0);
 	imageStore(guide_out, px, depth > 0.0 ? vec4(-gp.z, oct_encode(gn), age >= 255.0 ? -1.0 : reach) : vec4(0.0));
-	imageStore(light_out, px, light);
+	imageStore(light_out, px, age >= 255.0 ? vec4(0.0, 0.0, 0.0, -1.0) : light); // a < 0: none yet
 	mat2x3 was = slope_axes(normalize(mat3(f.view_to_world) * gn));
 	mat2x3 axes = mat3(f.view_to_world) * slope_axes(gn);
 	imageStore(slope_out, px, depth > 0.0 ? vec4((was * slope.xy) * axes, (was * slope.zw) * axes) : vec4(0.0));
@@ -4297,7 +4342,7 @@ void main() {
 		return;
 	}
 	vec3 p = view_from_pixel(vec2(fp), depth, f.proj_info, f.clip.x, f.clip.y);
-	vec3 n = normalize(texelFetch(normal_tex, fp, 0).xyz * 2.0 - 1.0);
+	vec3 n = surface_normal(depth_tex, fp, depth, p, normalize(texelFetch(normal_tex, fp, 0).xyz * 2.0 - 1.0));
 	vec3 surface = (f.view_to_world * vec4(p, 1.0)).xyz;
 	vec3 xn = normalize(mat3(f.view_to_world) * n);
 	imageStore(surface_out, px, vec4(-p.z, pack_normal(xn), 0.0, 0.0));
