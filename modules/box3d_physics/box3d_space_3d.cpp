@@ -277,7 +277,6 @@ void Box3DSpace3D::step(float p_step) {
 			ids.push_back(body->get_body_id());
 		}
 		skipped = box3d_begin_skipped_step(world_id, ids.ptr(), ids.size());
-		skipping_bodies.clear();
 	}
 
 	b3World_Step(world_id, p_step, Box3DProjectSettings::substeps);
@@ -289,10 +288,12 @@ void Box3DSpace3D::step(float p_step) {
 		const b3BodyMoveEvent &event = events.moveEvents[i];
 		Box3DBody3D *body = static_cast<Box3DCollisionObject3D *>(event.userData)->as_body();
 		body->post_step(event);
-		if (body->reports_contacts()) {
+		// One that sat this step out still reports the contacts of the step before.
+		if (body->reports_contacts() && !skipping_bodies.has(body)) {
 			contact_bodies.push_back(body);
 		}
 	}
+	skipping_bodies.clear();
 	_update_contacts();
 
 #ifdef DEBUG_ENABLED
