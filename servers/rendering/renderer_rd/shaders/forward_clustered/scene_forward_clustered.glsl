@@ -1064,26 +1064,36 @@ vec3 over_own_light(vec3 own, vec4 gi) {
 	return mix(gi.rgb, own, gi.a < 0.0 ? max(-gi.a - 0.0001, 0.0) : 1.0 - gi.a);
 }
 
+// Fog seen as far as some depth, as it would be seen ratio times as far.
+vec4 fog_farther(vec4 fog, float ratio) {
+	float through = pow(max(fog.a, 1e-6), ratio);
+	return vec4(fog.rgb * (fog.a < 0.999 ? (1.0 - through) / (1.0 - fog.a) : ratio), through);
+}
+
 vec4 volumetric_fog_process(vec2 screen_uv, float z) {
 	if (implementation_data.volumetric_fog_screen != 0u) {
-		// The provided fog's screen texels around, those whose surface is this one (their depth near z).
+		// The provided fog's screen texels around, those whose surface is this one (its plane, taken there, is as deep).
 		vec2 p = gl_FragCoord.xy / float(implementation_data.volumetric_fog_screen) - 0.5;
 		ivec2 c = ivec2(floor(p));
 		vec2 t = p - vec2(c);
 		ivec2 most = textureSize(sampler2D(volumetric_fog_screen_texture, SAMPLER_NEAREST_CLAMP), 0) - 1;
+		// How the surface goes on around the pixel: 1 / depth is even across the screen.
+		vec2 slope = vec2(dFdx(1.0 / z), dFdy(1.0 / z)) * float(implementation_data.volumetric_fog_screen);
 		vec4 sum = vec4(0.0);
 		float weights = 0.0;
+		float depths = 0.0;
 		for (int k = 0; k < 4; k++) {
 			ivec2 o = ivec2(k & 1, k >> 1);
 			ivec2 q = clamp(c + o, ivec2(0), most);
 			float d = texelFetch(sampler2D(volumetric_fog_screen_depth, SAMPLER_NEAREST_CLAMP), q, 0).r;
 			vec2 bi = mix(1.0 - t, t, vec2(o));
-			float w = (bi.x * bi.y + 0.001) * max(1.0 - abs(d - z) / (0.1 * z + 0.05), 0.0);
+			float w = (bi.x * bi.y + 0.001) * max(1.0 - abs(d * (1.0 + z * dot(slope, vec2(q) - p)) - z) / (0.1 * z + 0.05), 0.0);
+			depths += d * w;
 			sum += texelFetch(sampler2D(volumetric_fog_screen_texture, SAMPLER_NEAREST_CLAMP), q, 0) * w;
 			weights += w;
 		}
 		if (weights > 1e-4) {
-			return sum / weights;
+			return fog_farther(sum / weights, z * weights / depths);
 		}
 		// None (an edge): those a texel further out.
 		for (int k = 0; k < 16; k++) {
@@ -1093,12 +1103,13 @@ vec4 volumetric_fog_process(vec2 screen_uv, float z) {
 			}
 			ivec2 q = clamp(c + o, ivec2(0), most);
 			float d = texelFetch(sampler2D(volumetric_fog_screen_depth, SAMPLER_NEAREST_CLAMP), q, 0).r;
-			float w = max(1.0 - abs(d - z) / (0.1 * z + 0.05), 0.0);
+			float w = max(1.0 - abs(d * (1.0 + z * dot(slope, vec2(q) - p)) - z) / (0.1 * z + 0.05), 0.0);
+			depths += d * w;
 			sum += texelFetch(sampler2D(volumetric_fog_screen_texture, SAMPLER_NEAREST_CLAMP), q, 0) * w;
 			weights += w;
 		}
 		if (weights > 1e-4) {
-			return sum / weights;
+			return fog_farther(sum / weights, z * weights / depths);
 		}
 	}
 	vec3 fog_pos = vec3(screen_uv, z * implementation_data.volumetric_fog_inv_length);
