@@ -827,16 +827,8 @@ static void b3FinalizeBodiesTask( int startIndex, int endIndex, int workerIndex,
 		}
 		else if ( island->constraintRemoveCount > 0 )
 		{
-			// Body wants to sleep but its island needs splitting first. Track the sleepiest candidate.
-			// Break sleep time ties using the island id to ensure determinism. The cross worker reduction
-			// breaks ties the same way.
-			if ( body->sleepTime > taskContext->splitSleepTime ||
-				 ( body->sleepTime == taskContext->splitSleepTime && body->islandId > taskContext->splitIslandId ) )
-			{
-				// pick the sleepiest candidate
-				taskContext->splitIslandId = body->islandId;
-				taskContext->splitSleepTime = body->sleepTime;
-			}
+			// Body wants to sleep but its island needs splitting first.
+			b3SetBit( &taskContext->splitIslandBitSet, island->localIndex );
 		}
 
 		// Update shapes AABBs
@@ -1871,17 +1863,6 @@ bool b3BeginSolve( b3World* world, b3StepContext* stepContext )
 			taskContext->hasHitEvents = false;
 		}
 
-		// Split an awake island. This modifies:
-		// - stack allocator
-		// - world island array and solver set
-		// - island indices on bodies, contacts, and joints
-		// I'm squeezing this task in here because it may be expensive and this is a safe place to put it.
-		// Note: cannot split islands in parallel with FinalizeBodies
-		if ( world->splitIslandId != B3_NULL_INDEX )
-		{
-			b3AddTask( stepContext, b3_taskIslandSplit, &b3SplitIslandTask, world );
-		}
-
 		for ( int i = 0; i < workerCount; ++i )
 		{
 			b3WorkerContext* workerContext = stepContext->workerContexts + i;
@@ -1897,7 +1878,6 @@ bool b3BeginSolve( b3World* world, b3StepContext* stepContext )
 
 void b3BeginFinalize( b3World* world, b3StepContext* stepContext )
 {
-	world->splitIslandId = B3_NULL_INDEX;
 	world->profile.constraints = b3GetMilliseconds( stepContext->constraintTicks );
 
 	stepContext->transformTicks = b3GetTicks();
@@ -1913,8 +1893,7 @@ void b3BeginFinalize( b3World* world, b3StepContext* stepContext )
 		b3TaskContext* taskContext = world->taskContexts.data + i;
 		b3Array_Clear( taskContext->sensorHits );
 		b3SetBitCountAndClear( &taskContext->awakeIslandBitSet, awakeIslandCount );
-		taskContext->splitIslandId = B3_NULL_INDEX;
-		taskContext->splitSleepTime = 0.0f;
+		b3SetBitCountAndClear( &taskContext->splitIslandBitSet, awakeIslandCount );
 	}
 
 	b3ValidateNoMoved( &world->broadPhase );
@@ -2273,49 +2252,60 @@ void b3EndBullets( b3World* world, b3StepContext* stepContext )
 		b3TracyCZoneNC( sleep_islands, "Island Sleep", b3_colorLightSlateGray, true );
 		uint64_t sleepTicks = b3GetTicks();
 
-		// Collect split island candidate for the next time step. No need to split if sleeping is disabled.
-		B3_ASSERT( world->splitIslandId == B3_NULL_INDEX );
-		float splitSleepTimer = 0.0f;
-		for ( int i = 0; i < world->workerCount; ++i )
-		{
-			b3TaskContext* taskContext = world->taskContexts.data + i;
-			if ( taskContext->splitIslandId != B3_NULL_INDEX && taskContext->splitSleepTime >= splitSleepTimer )
-			{
-				B3_ASSERT( taskContext->splitSleepTime > 0.0f );
-
-				// Tie breaking for determinism. Largest island id wins. Needed due to work stealing.
-				if ( taskContext->splitSleepTime == splitSleepTimer && taskContext->splitIslandId < world->splitIslandId )
-				{
-					continue;
-				}
-
-				world->splitIslandId = taskContext->splitIslandId;
-				splitSleepTimer = taskContext->splitSleepTime;
-			}
-		}
-
 		b3BitSet* awakeIslandBitSet = &world->taskContexts.data[0].awakeIslandBitSet;
+		b3BitSet* splitIslandBitSet = &world->taskContexts.data[0].splitIslandBitSet;
 		for ( int i = 1; i < world->workerCount; ++i )
 		{
 			b3InPlaceUnion( awakeIslandBitSet, &world->taskContexts.data[i].awakeIslandBitSet );
+			b3InPlaceUnion( splitIslandBitSet, &world->taskContexts.data[i].splitIslandBitSet );
 		}
+
+		int count = awakeSet->islandSims.count;
+		int* splitIds = b3StackAlloc( &world->stack, b3MaxInt( count, 1 ) * sizeof( int ), "split islands" );
+		int splitCount = 0;
 
 		// Need to process in reverse because this moves islands to sleeping solver sets.
-		b3IslandSim* islands = awakeSet->islandSims.data;
-		int count = awakeSet->islandSims.count;
 		for ( int islandIndex = count - 1; islandIndex >= 0; islandIndex -= 1 )
 		{
-			if ( b3GetBit( awakeIslandBitSet, islandIndex ) == true )
+			int islandId = awakeSet->islandSims.data[islandIndex].islandId;
+			if ( b3GetBit( splitIslandBitSet, islandIndex ) == true )
 			{
-				// this island is still awake
-				continue;
+				splitIds[splitCount++] = islandId;
 			}
-
-			b3IslandSim* island = islands + islandIndex;
-			int islandId = island->islandId;
-
-			b3TrySleepIsland( world, islandId );
+			else if ( b3GetBit( awakeIslandBitSet, islandIndex ) == false )
+			{
+				b3TrySleepIsland( world, islandId );
+			}
 		}
+
+		// Split all of them now. If it took turns, when a body sleeps would depend on unrelated islands.
+		if ( splitCount > 0 )
+		{
+			uint64_t splitTicks = b3GetTicks();
+			for ( int i = 0; i < splitCount; ++i )
+			{
+				b3SplitIsland( world, splitIds[i] );
+			}
+			world->profile.splitIslands = b3GetMilliseconds( splitTicks );
+
+			for ( int islandIndex = awakeSet->islandSims.count - 1; islandIndex >= 0; islandIndex -= 1 )
+			{
+				const b3Island* island = b3Array_Get( world->islands, awakeSet->islandSims.data[islandIndex].islandId );
+				int bodyIndex = 0;
+				while ( bodyIndex < island->bodies.count &&
+						world->bodies.data[island->bodies.data[bodyIndex]].sleepTime >= B3_TIME_TO_SLEEP )
+				{
+					bodyIndex += 1;
+				}
+
+				if ( bodyIndex == island->bodies.count )
+				{
+					b3TrySleepIsland( world, island->islandId );
+				}
+			}
+		}
+
+		b3StackFree( &world->stack, splitIds );
 
 		b3ValidateSolverSets( world );
 

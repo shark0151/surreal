@@ -96,6 +96,5 @@ void b3LinkJoint( b3World* world, b3Joint* joint );
 void b3UnlinkJoint( b3World* world, b3Joint* joint );
 
 void b3SplitIsland( b3World* world, int baseId );
-void b3SplitIslandTask( void* context );
 
 void b3ValidateIsland( b3World* world, int islandId );

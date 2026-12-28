@@ -129,6 +129,7 @@ void b3WakeSolverSet( b3World* world, int setIndex )
 	// Transfer touching contacts from sleeping set to constraint graph.
 	{
 		int contactCount = set->contactIndices.count;
+		b3SortContacts( world, set->contactIndices.data, contactCount );
 		for ( int i = 0; i < contactCount; ++i )
 		{
 			int contactIndex = set->contactIndices.data[i];
@@ -463,11 +464,6 @@ void b3TrySleepIsland( b3World* world, int islandId )
 
 		island->setIndex = sleepSetId;
 		island->localIndex = 0;
-	}
-
-	if ( world->splitIslandId == islandId )
-	{
-		world->splitIslandId = B3_NULL_INDEX;
 	}
 
 	b3ValidateSolverSets( world );

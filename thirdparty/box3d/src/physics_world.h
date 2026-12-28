@@ -95,9 +95,8 @@ typedef struct b3TaskContext
 	// Used to put islands to sleep
 	b3BitSet awakeIslandBitSet;
 
-	// Per worker split island candidate
-	float splitSleepTime;
-	int splitIslandId;
+	// Islands to split so that parts of them can sleep
+	b3BitSet splitIslandBitSet;
 
 	// Profiling
 	int satCallCount;
@@ -224,15 +223,6 @@ typedef struct b3World
 
 	// Id that is incremented every time step
 	uint64_t stepIndex;
-
-	// Identify islands for splitting as follows:
-	// - I want to split islands so smaller islands can sleep
-	// - when a body comes to rest and its sleep timer trips, I can look at the island and flag it for splitting
-	//   if it has removed constraints
-	// - islands that have removed constraints must be put split first because I don't want to wake bodies incorrectly
-	// - otherwise I can use the awake islands that have bodies wanting to sleep as the splitting candidates
-	// - if no bodies want to sleep then there is no reason to perform island splitting
-	int splitIslandId;
 
 	b3Vec3 gravity;
 	float hitEventThreshold;

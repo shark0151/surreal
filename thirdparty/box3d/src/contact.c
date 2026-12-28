@@ -8,6 +8,7 @@
 #include "island.h"
 #include "manifold.h"
 #include "physics_world.h"
+#include "qsort.h"
 #include "shape.h"
 #include "solver_set.h"
 #include "table.h"
@@ -967,4 +968,48 @@ bool b3UpdateContact( b3World* world, int workerIndex, b3Contact* contact, b3Sha
 	}
 
 	return touching;
+}
+
+typedef struct b3ContactOrder
+{
+	uint64_t key;
+	int contactId;
+} b3ContactOrder;
+
+void b3SortContacts( b3World* world, int* contactIds, int count )
+{
+	if ( count < 2 )
+	{
+		return;
+	}
+
+	b3ContactOrder* order = b3StackAlloc( &world->stack, count * sizeof( b3ContactOrder ), "contact order" );
+	for ( int i = 0; i < count; ++i )
+	{
+		const b3Contact* contact = b3Array_Get( world->contacts, contactIds[i] );
+		order[i].key = b3ShapePairKey( contact->shapeIdA, contact->shapeIdB, contact->childIndex );
+		order[i].contactId = contactIds[i];
+	}
+
+#define LESS( i, j ) ( order[(int)( i )].key < order[(int)( j )].key )
+#define SWAP( i, j )                                                                                                   \
+	do                                                                                                                 \
+	{                                                                                                                  \
+		b3ContactOrder tmp_ = order[(int)( i )];                                                                       \
+		order[(int)( i )] = order[(int)( j )];                                                                         \
+		order[(int)( j )] = tmp_;                                                                                      \
+	}                                                                                                                  \
+	while ( 0 )
+
+	QSORT( count, LESS, SWAP );
+
+#undef LESS
+#undef SWAP
+
+	for ( int i = 0; i < count; ++i )
+	{
+		contactIds[i] = order[i].contactId;
+	}
+
+	b3StackFree( &world->stack, order );
 }

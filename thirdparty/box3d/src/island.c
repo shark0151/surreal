@@ -48,11 +48,6 @@ b3Island* b3CreateIsland( b3World* world, int setIndex )
 
 void b3DestroyIsland( b3World* world, int islandId )
 {
-	if ( world->splitIslandId == islandId )
-	{
-		world->splitIslandId = B3_NULL_INDEX;
-	}
-
 	// assume island is empty
 	b3Island* island = b3Array_Get( world->islands, islandId );
 	b3SolverSet* set = b3GetSolverSet( world, island->setIndex );
@@ -646,29 +641,6 @@ void b3SplitIsland( b3World* world, int baseId )
 	b3StackFree( alloc, jointCounts );
 	b3StackFree( alloc, contactCounts );
 	b3StackFree( alloc, parents );
-}
-
-// Split an island because some contacts and/or joints have been removed.
-// This is called during the constraint solve while islands are not being touched. This uses union find and
-// touches a lot of memory, so it can be slow.
-// Note: contacts/joints connected to static bodies must belong to an island but don't affect island connectivity
-// Note: static bodies are never in an island
-// Note: this task interacts with some allocators without locks under the assumption that no other tasks
-// are interacting with these data structures.
-void b3SplitIslandTask( void* context )
-{
-	b3TracyCZoneNC( split, "Split Island", b3_colorOlive, true );
-
-	uint64_t ticks = b3GetTicks();
-	b3World* world = context;
-
-	B3_ASSERT( world->splitIslandId != B3_NULL_INDEX );
-
-	b3SplitIsland( world, world->splitIslandId );
-
-	world->splitIslandId = B3_NULL_INDEX;
-	world->profile.splitIslands += b3GetMilliseconds( ticks );
-	b3TracyCZoneEnd( split );
 }
 
 #if B3_ENABLE_VALIDATION

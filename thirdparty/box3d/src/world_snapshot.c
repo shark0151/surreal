@@ -498,7 +498,6 @@ static void b3SerWorldConfig( b3RecBuffer* buf, const b3World* world )
 	b3SnapW_Bytes( buf, &world->contactDampingRatio, sizeof( float ) );
 	b3SnapW_Bytes( buf, &world->contactRecycleDistance, sizeof( float ) );
 	b3SnapW_Bytes( buf, &world->stepIndex, sizeof( uint64_t ) );
-	b3SnapW_I32( buf, world->splitIslandId );
 	b3SnapW_Bytes( buf, &world->inv_h, sizeof( float ) );
 	b3SnapW_Bytes( buf, &world->inv_dt, sizeof( float ) );
 	b3SnapW_I32( buf, world->endEventArrayIndex );
@@ -526,7 +525,6 @@ static void b3DesWorldConfig( b3SnapReader* r, b3World* world )
 	b3SnapR_Bytes( r, &world->contactDampingRatio, sizeof( float ) );
 	b3SnapR_Bytes( r, &world->contactRecycleDistance, sizeof( float ) );
 	b3SnapR_Bytes( r, &world->stepIndex, sizeof( uint64_t ) );
-	world->splitIslandId = b3SnapR_I32( r );
 	b3SnapR_Bytes( r, &world->inv_h, sizeof( float ) );
 	b3SnapR_Bytes( r, &world->inv_dt, sizeof( float ) );
 	world->endEventArrayIndex = b3SnapR_I32( r );

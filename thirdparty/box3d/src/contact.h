@@ -195,6 +195,9 @@ void b3InitializeContactRegisters( void );
 void b3CreateContact( b3World* world, b3Shape* shapeA, b3Shape* shapeB, int childIndex );
 void b3DestroyContact( b3World* world, b3Contact* contact, bool wakeBodies );
 
+// Sort by shapes. Contact ids are recycled, so their order depends on unrelated bodies, and it decides the graph colors.
+void b3SortContacts( b3World* world, int* contactIds, int count );
+
 bool b3UpdateContact( b3World* world, int workerIndex, b3Contact* contact, b3Shape* shapeA, b3Vec3 localCenterA,
 					  const b3WorldTransform* transformA, b3Shape* shapeB, b3Vec3 localCenterB,
 					  const b3WorldTransform* transformB, bool isFast, const b3Arena* arena );

@@ -108,6 +108,10 @@ Files extracted from upstream source:
 - `include/` and `src/`, without `CMakeLists.txt`, `box3d.natvis` and `box3d.pc.in`
 - `LICENSE`
 
+Patches:
+
+- `0001-independent-islands.patch`: bodies that don't touch don't affect each other, not even through the order contacts are solved in or when they fall asleep. Prediction needs it: other players' surroundings run at another time on each peer.
+
 
 ## brotli
 

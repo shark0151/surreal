@@ -1,0 +1,442 @@
+diff --git a/thirdparty/box3d/src/contact.c b/thirdparty/box3d/src/contact.c
+index c0c8247481..2b16952230 100644
+--- a/thirdparty/box3d/src/contact.c
++++ b/thirdparty/box3d/src/contact.c
+@@ -8,6 +8,7 @@
+ #include "island.h"
+ #include "manifold.h"
+ #include "physics_world.h"
++#include "qsort.h"
+ #include "shape.h"
+ #include "solver_set.h"
+ #include "table.h"
+@@ -968,3 +969,47 @@ bool b3UpdateContact( b3World* world, int workerIndex, b3Contact* contact, b3Sha
+ 
+ 	return touching;
+ }
++
++typedef struct b3ContactOrder
++{
++	uint64_t key;
++	int contactId;
++} b3ContactOrder;
++
++void b3SortContacts( b3World* world, int* contactIds, int count )
++{
++	if ( count < 2 )
++	{
++		return;
++	}
++
++	b3ContactOrder* order = b3StackAlloc( &world->stack, count * sizeof( b3ContactOrder ), "contact order" );
++	for ( int i = 0; i < count; ++i )
++	{
++		const b3Contact* contact = b3Array_Get( world->contacts, contactIds[i] );
++		order[i].key = b3ShapePairKey( contact->shapeIdA, contact->shapeIdB, contact->childIndex );
++		order[i].contactId = contactIds[i];
++	}
++
++#define LESS( i, j ) ( order[(int)( i )].key < order[(int)( j )].key )
++#define SWAP( i, j )                                                                                                   \
++	do                                                                                                                 \
++	{                                                                                                                  \
++		b3ContactOrder tmp_ = order[(int)( i )];                                                                       \
++		order[(int)( i )] = order[(int)( j )];                                                                         \
++		order[(int)( j )] = tmp_;                                                                                      \
++	}                                                                                                                  \
++	while ( 0 )
++
++	QSORT( count, LESS, SWAP );
++
++#undef LESS
++#undef SWAP
++
++	for ( int i = 0; i < count; ++i )
++	{
++		contactIds[i] = order[i].contactId;
++	}
++
++	b3StackFree( &world->stack, order );
++}
+diff --git a/thirdparty/box3d/src/contact.h b/thirdparty/box3d/src/contact.h
+index e3567af988..ac16a629ec 100644
+--- a/thirdparty/box3d/src/contact.h
++++ b/thirdparty/box3d/src/contact.h
+@@ -195,6 +195,9 @@ void b3InitializeContactRegisters( void );
+ void b3CreateContact( b3World* world, b3Shape* shapeA, b3Shape* shapeB, int childIndex );
+ void b3DestroyContact( b3World* world, b3Contact* contact, bool wakeBodies );
+ 
++// Sort by shapes. Contact ids are recycled, so their order depends on unrelated bodies, and it decides the graph colors.
++void b3SortContacts( b3World* world, int* contactIds, int count );
++
+ bool b3UpdateContact( b3World* world, int workerIndex, b3Contact* contact, b3Shape* shapeA, b3Vec3 localCenterA,
+ 					  const b3WorldTransform* transformA, b3Shape* shapeB, b3Vec3 localCenterB,
+ 					  const b3WorldTransform* transformB, bool isFast, const b3Arena* arena );
+diff --git a/thirdparty/box3d/src/island.c b/thirdparty/box3d/src/island.c
+index 111b304d4b..9f11ce09c0 100644
+--- a/thirdparty/box3d/src/island.c
++++ b/thirdparty/box3d/src/island.c
+@@ -48,11 +48,6 @@ b3Island* b3CreateIsland( b3World* world, int setIndex )
+ 
+ void b3DestroyIsland( b3World* world, int islandId )
+ {
+-	if ( world->splitIslandId == islandId )
+-	{
+-		world->splitIslandId = B3_NULL_INDEX;
+-	}
+-
+ 	// assume island is empty
+ 	b3Island* island = b3Array_Get( world->islands, islandId );
+ 	b3SolverSet* set = b3GetSolverSet( world, island->setIndex );
+@@ -648,29 +643,6 @@ void b3SplitIsland( b3World* world, int baseId )
+ 	b3StackFree( alloc, parents );
+ }
+ 
+-// Split an island because some contacts and/or joints have been removed.
+-// This is called during the constraint solve while islands are not being touched. This uses union find and
+-// touches a lot of memory, so it can be slow.
+-// Note: contacts/joints connected to static bodies must belong to an island but don't affect island connectivity
+-// Note: static bodies are never in an island
+-// Note: this task interacts with some allocators without locks under the assumption that no other tasks
+-// are interacting with these data structures.
+-void b3SplitIslandTask( void* context )
+-{
+-	b3TracyCZoneNC( split, "Split Island", b3_colorOlive, true );
+-
+-	uint64_t ticks = b3GetTicks();
+-	b3World* world = context;
+-
+-	B3_ASSERT( world->splitIslandId != B3_NULL_INDEX );
+-
+-	b3SplitIsland( world, world->splitIslandId );
+-
+-	world->splitIslandId = B3_NULL_INDEX;
+-	world->profile.splitIslands += b3GetMilliseconds( ticks );
+-	b3TracyCZoneEnd( split );
+-}
+-
+ #if B3_ENABLE_VALIDATION
+ void b3ValidateIsland( b3World* world, int islandId )
+ {
+diff --git a/thirdparty/box3d/src/island.h b/thirdparty/box3d/src/island.h
+index 297c198dd2..e1392c3a12 100644
+--- a/thirdparty/box3d/src/island.h
++++ b/thirdparty/box3d/src/island.h
+@@ -96,6 +96,5 @@ void b3LinkJoint( b3World* world, b3Joint* joint );
+ void b3UnlinkJoint( b3World* world, b3Joint* joint );
+ 
+ void b3SplitIsland( b3World* world, int baseId );
+-void b3SplitIslandTask( void* context );
+ 
+ void b3ValidateIsland( b3World* world, int islandId );
+diff --git a/thirdparty/box3d/src/physics_world.c b/thirdparty/box3d/src/physics_world.c
+index 9e696a31e5..798ef9079f 100644
+--- a/thirdparty/box3d/src/physics_world.c
++++ b/thirdparty/box3d/src/physics_world.c
+@@ -182,7 +182,7 @@ static void b3CreateWorkerContexts( b3World* world )
+ 		world->taskContexts.data[i].hasHitEvents = false;
+ 		world->taskContexts.data[i].jointStateBitSet = b3CreateBitSet( 1024 );
+ 		world->taskContexts.data[i].awakeIslandBitSet = b3CreateBitSet( 256 );
+-		world->taskContexts.data[i].splitIslandId = B3_NULL_INDEX;
++		world->taskContexts.data[i].splitIslandBitSet = b3CreateBitSet( 256 );
+ 
+ 		world->sensorTaskContexts.data[i].eventBits = b3CreateBitSet( 128 );
+ 	}
+@@ -199,6 +199,7 @@ static void b3DestroyWorkerContexts( b3World* world )
+ 		b3DestroyBitSet( &world->taskContexts.data[i].hitEventBitSet );
+ 		b3DestroyBitSet( &world->taskContexts.data[i].jointStateBitSet );
+ 		b3DestroyBitSet( &world->taskContexts.data[i].awakeIslandBitSet );
++		b3DestroyBitSet( &world->taskContexts.data[i].splitIslandBitSet );
+ 
+ 		b3DestroyBitSet( &world->sensorTaskContexts.data[i].eventBits );
+ 	}
+@@ -335,7 +336,6 @@ b3WorldId b3CreateWorld( const b3WorldDef* def )
+ 	world->endEventArrayIndex = 0;
+ 
+ 	world->stepIndex = 0;
+-	world->splitIslandId = B3_NULL_INDEX;
+ 	world->gravity = def->gravity;
+ 	world->hitEventThreshold = def->hitEventThreshold;
+ 	world->restitutionThreshold = def->restitutionThreshold;
+@@ -1007,14 +1007,30 @@ static void b3EndCollide( b3StepContext* context )
+ 	const b3Shape* shapes = world->shapes.data;
+ 	uint16_t worldId = world->worldId;
+ 
+-	// Process contact state changes. Iterate over set bits
++	// Gather contact state changes. Iterate over set bits
++	int changedCapacity = b3CountSetBits( bitSet );
++	int* changedIds = b3StackAlloc( &world->stack, b3MaxInt( changedCapacity, 1 ) * sizeof( int ), "changed contacts" );
++	int changedCount = 0;
+ 	for ( uint32_t k = 0; k < bitSet->blockCount; ++k )
+ 	{
+ 		uint64_t bits = bitSet->bits[k];
+ 		while ( bits != 0 )
+ 		{
+ 			uint32_t ctz = b3CTZ64( bits );
+-			int contactId = (int)( 64 * k + ctz );
++			changedIds[changedCount++] = (int)( 64 * k + ctz );
++
++			// Clear the smallest set bit
++			bits = bits & ( bits - 1 );
++		}
++	}
++
++	b3SortContacts( world, changedIds, changedCount );
++
++	// Process contact state changes
++	{
++		for ( int changedIndex = 0; changedIndex < changedCount; ++changedIndex )
++		{
++			int contactId = changedIds[changedIndex];
+ 
+ 			b3Contact* contact = b3Array_Get( world->contacts, contactId );
+ 			B3_ASSERT( contact->setIndex == b3_awakeSet );
+@@ -1094,12 +1110,11 @@ static void b3EndCollide( b3StepContext* context )
+ 				b3RemoveContactFromGraph( world, bodyIdA, bodyIdB, colorIndex, localIndex, isMeshContact );
+ 				contact = NULL;
+ 			}
+-
+-			// Clear the smallest set bit
+-			bits = bits & ( bits - 1 );
+ 		}
+ 	}
+ 
++	b3StackFree( &world->stack, changedIds );
++
+ 	b3ValidateSolverSets( world );
+ 	b3ValidateContacts( world );
+ 
+@@ -2993,6 +3008,7 @@ static uint64_t b3GetWorldByteCount( b3World* world, bool log )
+ 		taskContextBytes += b3GetBitSetBytes( &taskContext->jointStateBitSet );
+ 		taskContextBytes += b3GetBitSetBytes( &taskContext->hitEventBitSet );
+ 		taskContextBytes += b3GetBitSetBytes( &taskContext->awakeIslandBitSet );
++		taskContextBytes += b3GetBitSetBytes( &taskContext->splitIslandBitSet );
+ 	}
+ 
+ 	int sensorTaskContextBytes = b3Array_ByteCount( world->sensorTaskContexts );
+diff --git a/thirdparty/box3d/src/physics_world.h b/thirdparty/box3d/src/physics_world.h
+index 9e46dcfe3e..b78ed3b672 100644
+--- a/thirdparty/box3d/src/physics_world.h
++++ b/thirdparty/box3d/src/physics_world.h
+@@ -95,9 +95,8 @@ typedef struct b3TaskContext
+ 	// Used to put islands to sleep
+ 	b3BitSet awakeIslandBitSet;
+ 
+-	// Per worker split island candidate
+-	float splitSleepTime;
+-	int splitIslandId;
++	// Islands to split so that parts of them can sleep
++	b3BitSet splitIslandBitSet;
+ 
+ 	// Profiling
+ 	int satCallCount;
+@@ -225,15 +224,6 @@ typedef struct b3World
+ 	// Id that is incremented every time step
+ 	uint64_t stepIndex;
+ 
+-	// Identify islands for splitting as follows:
+-	// - I want to split islands so smaller islands can sleep
+-	// - when a body comes to rest and its sleep timer trips, I can look at the island and flag it for splitting
+-	//   if it has removed constraints
+-	// - islands that have removed constraints must be put split first because I don't want to wake bodies incorrectly
+-	// - otherwise I can use the awake islands that have bodies wanting to sleep as the splitting candidates
+-	// - if no bodies want to sleep then there is no reason to perform island splitting
+-	int splitIslandId;
+-
+ 	b3Vec3 gravity;
+ 	float hitEventThreshold;
+ 	float restitutionThreshold;
+diff --git a/thirdparty/box3d/src/solver.c b/thirdparty/box3d/src/solver.c
+index 7f5306c81e..654ae7458c 100644
+--- a/thirdparty/box3d/src/solver.c
++++ b/thirdparty/box3d/src/solver.c
+@@ -827,16 +827,8 @@ static void b3FinalizeBodiesTask( int startIndex, int endIndex, int workerIndex,
+ 		}
+ 		else if ( island->constraintRemoveCount > 0 )
+ 		{
+-			// Body wants to sleep but its island needs splitting first. Track the sleepiest candidate.
+-			// Break sleep time ties using the island id to ensure determinism. The cross worker reduction
+-			// breaks ties the same way.
+-			if ( body->sleepTime > taskContext->splitSleepTime ||
+-				 ( body->sleepTime == taskContext->splitSleepTime && body->islandId > taskContext->splitIslandId ) )
+-			{
+-				// pick the sleepiest candidate
+-				taskContext->splitIslandId = body->islandId;
+-				taskContext->splitSleepTime = body->sleepTime;
+-			}
++			// Body wants to sleep but its island needs splitting first.
++			b3SetBit( &taskContext->splitIslandBitSet, island->localIndex );
+ 		}
+ 
+ 		// Update shapes AABBs
+@@ -1871,17 +1863,6 @@ bool b3BeginSolve( b3World* world, b3StepContext* stepContext )
+ 			taskContext->hasHitEvents = false;
+ 		}
+ 
+-		// Split an awake island. This modifies:
+-		// - stack allocator
+-		// - world island array and solver set
+-		// - island indices on bodies, contacts, and joints
+-		// I'm squeezing this task in here because it may be expensive and this is a safe place to put it.
+-		// Note: cannot split islands in parallel with FinalizeBodies
+-		if ( world->splitIslandId != B3_NULL_INDEX )
+-		{
+-			b3AddTask( stepContext, b3_taskIslandSplit, &b3SplitIslandTask, world );
+-		}
+-
+ 		for ( int i = 0; i < workerCount; ++i )
+ 		{
+ 			b3WorkerContext* workerContext = stepContext->workerContexts + i;
+@@ -1897,7 +1878,6 @@ bool b3BeginSolve( b3World* world, b3StepContext* stepContext )
+ 
+ void b3BeginFinalize( b3World* world, b3StepContext* stepContext )
+ {
+-	world->splitIslandId = B3_NULL_INDEX;
+ 	world->profile.constraints = b3GetMilliseconds( stepContext->constraintTicks );
+ 
+ 	stepContext->transformTicks = b3GetTicks();
+@@ -1913,8 +1893,7 @@ void b3BeginFinalize( b3World* world, b3StepContext* stepContext )
+ 		b3TaskContext* taskContext = world->taskContexts.data + i;
+ 		b3Array_Clear( taskContext->sensorHits );
+ 		b3SetBitCountAndClear( &taskContext->awakeIslandBitSet, awakeIslandCount );
+-		taskContext->splitIslandId = B3_NULL_INDEX;
+-		taskContext->splitSleepTime = 0.0f;
++		b3SetBitCountAndClear( &taskContext->splitIslandBitSet, awakeIslandCount );
+ 	}
+ 
+ 	b3ValidateNoMoved( &world->broadPhase );
+@@ -2273,50 +2252,61 @@ void b3EndBullets( b3World* world, b3StepContext* stepContext )
+ 		b3TracyCZoneNC( sleep_islands, "Island Sleep", b3_colorLightSlateGray, true );
+ 		uint64_t sleepTicks = b3GetTicks();
+ 
+-		// Collect split island candidate for the next time step. No need to split if sleeping is disabled.
+-		B3_ASSERT( world->splitIslandId == B3_NULL_INDEX );
+-		float splitSleepTimer = 0.0f;
+-		for ( int i = 0; i < world->workerCount; ++i )
+-		{
+-			b3TaskContext* taskContext = world->taskContexts.data + i;
+-			if ( taskContext->splitIslandId != B3_NULL_INDEX && taskContext->splitSleepTime >= splitSleepTimer )
+-			{
+-				B3_ASSERT( taskContext->splitSleepTime > 0.0f );
+-
+-				// Tie breaking for determinism. Largest island id wins. Needed due to work stealing.
+-				if ( taskContext->splitSleepTime == splitSleepTimer && taskContext->splitIslandId < world->splitIslandId )
+-				{
+-					continue;
+-				}
+-
+-				world->splitIslandId = taskContext->splitIslandId;
+-				splitSleepTimer = taskContext->splitSleepTime;
+-			}
+-		}
+-
+ 		b3BitSet* awakeIslandBitSet = &world->taskContexts.data[0].awakeIslandBitSet;
++		b3BitSet* splitIslandBitSet = &world->taskContexts.data[0].splitIslandBitSet;
+ 		for ( int i = 1; i < world->workerCount; ++i )
+ 		{
+ 			b3InPlaceUnion( awakeIslandBitSet, &world->taskContexts.data[i].awakeIslandBitSet );
++			b3InPlaceUnion( splitIslandBitSet, &world->taskContexts.data[i].splitIslandBitSet );
+ 		}
+ 
+-		// Need to process in reverse because this moves islands to sleeping solver sets.
+-		b3IslandSim* islands = awakeSet->islandSims.data;
+ 		int count = awakeSet->islandSims.count;
++		int* splitIds = b3StackAlloc( &world->stack, b3MaxInt( count, 1 ) * sizeof( int ), "split islands" );
++		int splitCount = 0;
++
++		// Need to process in reverse because this moves islands to sleeping solver sets.
+ 		for ( int islandIndex = count - 1; islandIndex >= 0; islandIndex -= 1 )
+ 		{
+-			if ( b3GetBit( awakeIslandBitSet, islandIndex ) == true )
++			int islandId = awakeSet->islandSims.data[islandIndex].islandId;
++			if ( b3GetBit( splitIslandBitSet, islandIndex ) == true )
+ 			{
+-				// this island is still awake
+-				continue;
++				splitIds[splitCount++] = islandId;
++			}
++			else if ( b3GetBit( awakeIslandBitSet, islandIndex ) == false )
++			{
++				b3TrySleepIsland( world, islandId );
+ 			}
++		}
+ 
+-			b3IslandSim* island = islands + islandIndex;
+-			int islandId = island->islandId;
++		// Split all of them now. If it took turns, when a body sleeps would depend on unrelated islands.
++		if ( splitCount > 0 )
++		{
++			uint64_t splitTicks = b3GetTicks();
++			for ( int i = 0; i < splitCount; ++i )
++			{
++				b3SplitIsland( world, splitIds[i] );
++			}
++			world->profile.splitIslands = b3GetMilliseconds( splitTicks );
+ 
+-			b3TrySleepIsland( world, islandId );
++			for ( int islandIndex = awakeSet->islandSims.count - 1; islandIndex >= 0; islandIndex -= 1 )
++			{
++				const b3Island* island = b3Array_Get( world->islands, awakeSet->islandSims.data[islandIndex].islandId );
++				int bodyIndex = 0;
++				while ( bodyIndex < island->bodies.count &&
++						world->bodies.data[island->bodies.data[bodyIndex]].sleepTime >= B3_TIME_TO_SLEEP )
++				{
++					bodyIndex += 1;
++				}
++
++				if ( bodyIndex == island->bodies.count )
++				{
++					b3TrySleepIsland( world, island->islandId );
++				}
++			}
+ 		}
+ 
++		b3StackFree( &world->stack, splitIds );
++
+ 		b3ValidateSolverSets( world );
+ 
+ 		world->profile.sleepIslands = b3GetMilliseconds( sleepTicks );
+diff --git a/thirdparty/box3d/src/solver_set.c b/thirdparty/box3d/src/solver_set.c
+index 442a6b9c06..e49cc03b58 100644
+--- a/thirdparty/box3d/src/solver_set.c
++++ b/thirdparty/box3d/src/solver_set.c
+@@ -129,6 +129,7 @@ void b3WakeSolverSet( b3World* world, int setIndex )
+ 	// Transfer touching contacts from sleeping set to constraint graph.
+ 	{
+ 		int contactCount = set->contactIndices.count;
++		b3SortContacts( world, set->contactIndices.data, contactCount );
+ 		for ( int i = 0; i < contactCount; ++i )
+ 		{
+ 			int contactIndex = set->contactIndices.data[i];
+@@ -465,11 +466,6 @@ void b3TrySleepIsland( b3World* world, int islandId )
+ 		island->localIndex = 0;
+ 	}
+ 
+-	if ( world->splitIslandId == islandId )
+-	{
+-		world->splitIslandId = B3_NULL_INDEX;
+-	}
+-
+ 	b3ValidateSolverSets( world );
+ }
+ 
+diff --git a/thirdparty/box3d/src/world_snapshot.c b/thirdparty/box3d/src/world_snapshot.c
+index 3afe155288..542b4151ce 100644
+--- a/thirdparty/box3d/src/world_snapshot.c
++++ b/thirdparty/box3d/src/world_snapshot.c
+@@ -498,7 +498,6 @@ static void b3SerWorldConfig( b3RecBuffer* buf, const b3World* world )
+ 	b3SnapW_Bytes( buf, &world->contactDampingRatio, sizeof( float ) );
+ 	b3SnapW_Bytes( buf, &world->contactRecycleDistance, sizeof( float ) );
+ 	b3SnapW_Bytes( buf, &world->stepIndex, sizeof( uint64_t ) );
+-	b3SnapW_I32( buf, world->splitIslandId );
+ 	b3SnapW_Bytes( buf, &world->inv_h, sizeof( float ) );
+ 	b3SnapW_Bytes( buf, &world->inv_dt, sizeof( float ) );
+ 	b3SnapW_I32( buf, world->endEventArrayIndex );
+@@ -526,7 +525,6 @@ static void b3DesWorldConfig( b3SnapReader* r, b3World* world )
+ 	b3SnapR_Bytes( r, &world->contactDampingRatio, sizeof( float ) );
+ 	b3SnapR_Bytes( r, &world->contactRecycleDistance, sizeof( float ) );
+ 	b3SnapR_Bytes( r, &world->stepIndex, sizeof( uint64_t ) );
+-	world->splitIslandId = b3SnapR_I32( r );
+ 	b3SnapR_Bytes( r, &world->inv_h, sizeof( float ) );
+ 	b3SnapR_Bytes( r, &world->inv_dt, sizeof( float ) );
+ 	world->endEventArrayIndex = b3SnapR_I32( r );

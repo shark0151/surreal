@@ -182,7 +182,7 @@ static void b3CreateWorkerContexts( b3World* world )
 		world->taskContexts.data[i].hasHitEvents = false;
 		world->taskContexts.data[i].jointStateBitSet = b3CreateBitSet( 1024 );
 		world->taskContexts.data[i].awakeIslandBitSet = b3CreateBitSet( 256 );
-		world->taskContexts.data[i].splitIslandId = B3_NULL_INDEX;
+		world->taskContexts.data[i].splitIslandBitSet = b3CreateBitSet( 256 );
 
 		world->sensorTaskContexts.data[i].eventBits = b3CreateBitSet( 128 );
 	}
@@ -199,6 +199,7 @@ static void b3DestroyWorkerContexts( b3World* world )
 		b3DestroyBitSet( &world->taskContexts.data[i].hitEventBitSet );
 		b3DestroyBitSet( &world->taskContexts.data[i].jointStateBitSet );
 		b3DestroyBitSet( &world->taskContexts.data[i].awakeIslandBitSet );
+		b3DestroyBitSet( &world->taskContexts.data[i].splitIslandBitSet );
 
 		b3DestroyBitSet( &world->sensorTaskContexts.data[i].eventBits );
 	}
@@ -335,7 +336,6 @@ b3WorldId b3CreateWorld( const b3WorldDef* def )
 	world->endEventArrayIndex = 0;
 
 	world->stepIndex = 0;
-	world->splitIslandId = B3_NULL_INDEX;
 	world->gravity = def->gravity;
 	world->hitEventThreshold = def->hitEventThreshold;
 	world->restitutionThreshold = def->restitutionThreshold;
@@ -1007,14 +1007,30 @@ static void b3EndCollide( b3StepContext* context )
 	const b3Shape* shapes = world->shapes.data;
 	uint16_t worldId = world->worldId;
 
-	// Process contact state changes. Iterate over set bits
+	// Gather contact state changes. Iterate over set bits
+	int changedCapacity = b3CountSetBits( bitSet );
+	int* changedIds = b3StackAlloc( &world->stack, b3MaxInt( changedCapacity, 1 ) * sizeof( int ), "changed contacts" );
+	int changedCount = 0;
 	for ( uint32_t k = 0; k < bitSet->blockCount; ++k )
 	{
 		uint64_t bits = bitSet->bits[k];
 		while ( bits != 0 )
 		{
 			uint32_t ctz = b3CTZ64( bits );
-			int contactId = (int)( 64 * k + ctz );
+			changedIds[changedCount++] = (int)( 64 * k + ctz );
+
+			// Clear the smallest set bit
+			bits = bits & ( bits - 1 );
+		}
+	}
+
+	b3SortContacts( world, changedIds, changedCount );
+
+	// Process contact state changes
+	{
+		for ( int changedIndex = 0; changedIndex < changedCount; ++changedIndex )
+		{
+			int contactId = changedIds[changedIndex];
 
 			b3Contact* contact = b3Array_Get( world->contacts, contactId );
 			B3_ASSERT( contact->setIndex == b3_awakeSet );
@@ -1094,11 +1110,10 @@ static void b3EndCollide( b3StepContext* context )
 				b3RemoveContactFromGraph( world, bodyIdA, bodyIdB, colorIndex, localIndex, isMeshContact );
 				contact = NULL;
 			}
-
-			// Clear the smallest set bit
-			bits = bits & ( bits - 1 );
 		}
 	}
+
+	b3StackFree( &world->stack, changedIds );
 
 	b3ValidateSolverSets( world );
 	b3ValidateContacts( world );
@@ -2993,6 +3008,7 @@ static uint64_t b3GetWorldByteCount( b3World* world, bool log )
 		taskContextBytes += b3GetBitSetBytes( &taskContext->jointStateBitSet );
 		taskContextBytes += b3GetBitSetBytes( &taskContext->hitEventBitSet );
 		taskContextBytes += b3GetBitSetBytes( &taskContext->awakeIslandBitSet );
+		taskContextBytes += b3GetBitSetBytes( &taskContext->splitIslandBitSet );
 	}
 
 	int sensorTaskContextBytes = b3Array_ByteCount( world->sensorTaskContexts );
