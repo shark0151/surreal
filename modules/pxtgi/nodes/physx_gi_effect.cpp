@@ -4036,12 +4036,13 @@ void main() {
 				vec3 hn;
 				int hit = trace_from(x, dir, t, hn, own);
 				if (hit < 0) {
-					part_slope[lane].zw += bright_slot < 0 ? slope_of(dir, xn, tb) : vec2(0.0);
 					if (bright_slot < 0) {
 						// Godot's ambient light takes the misses' share: what a planet's fog lets through of it.
 						float through;
-						light.rgb += fog_over(x, dir, through) * (float(RAYS) / float(cosine_rays));
+						vec3 fog = fog_over(x, dir, through) * (float(RAYS) / float(cosine_rays));
+						light.rgb += fog;
 						light.a += through;
+						part_slope[lane] += slope_of(dir, xn, tb).xyxy * vec2(dot(fog, LUM), through).xxyy;
 					}
 					continue;
 				}
