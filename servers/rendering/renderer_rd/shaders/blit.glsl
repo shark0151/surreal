@@ -103,7 +103,7 @@ vec3 linear_to_srgb(vec3 color) {
 // NOTE: `frag_coord` is in pixels (i.e. not normalized UV).
 // This dithering must be applied after encoding changes (linear/nonlinear) have been applied
 // as the final step before quantization from floating point to integer values.
-vec3 screen_space_dither(vec2 frag_coord) {
+vec3 screen_space_dither(vec2 frag_coord, float steps) {
 	// Iestyn's RGB dither (7 asm instructions) from Portal 2 X360, slightly modified for VR.
 	// Removed the time component to avoid passing time into this shader.
 	vec3 dither = vec3(dot(vec2(171.0, 231.0), frag_coord));
@@ -111,8 +111,18 @@ vec3 screen_space_dither(vec2 frag_coord) {
 
 	// Subtract 0.5 to avoid slightly brightening the whole viewport.
 	// Use a dither strength of 100% rather than the 37.5% suggested by the original source.
-	// Divide by 255 to align to 8-bit quantization.
-	return (dither.rgb - 0.5) / 255.0;
+	return (dither.rgb - 0.5) / steps;
+}
+
+// Light at 80 nits per unit (scRGB) as an HDR10 display takes it (ST 2084, 0 to 1), and back.
+vec3 linear_to_pq(vec3 color) {
+	vec3 p = pow(color * (80.0 / 10000.0), vec3(0.1593017578));
+	return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), vec3(78.84375));
+}
+
+vec3 pq_to_linear(vec3 pq) {
+	vec3 p = pow(pq, vec3(1.0 / 78.84375));
+	return pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), vec3(1.0 / 0.1593017578)) * (10000.0 / 80.0);
 }
 
 void main() {
@@ -170,6 +180,11 @@ void main() {
 
 		// Adjust brightness of SDR content to reference luminance.
 		color.rgb *= data.reference_multiplier;
+
+		// The display gets 10 bits of it at best, a step of which shows in a smooth shade.
+		if (data.use_debanding) {
+			color.rgb = pq_to_linear(clamp(linear_to_pq(color.rgb) + screen_space_dither(gl_FragCoord.xy, 1023.0), vec3(0.0), vec3(1.0)));
+		}
 	} else if (data.target_color_space == COLOR_SPACE_REC709_NONLINEAR_SRGB) {
 		// Negative values and values above 1.0 will be clipped by the target,
 		// so no need to clip them here.
@@ -184,7 +199,7 @@ void main() {
 			// case, GPU driver rounding error can add noise so debanding should be
 			// skipped entirely.
 			if (data.use_debanding) {
-				color.rgb += screen_space_dither(gl_FragCoord.xy);
+				color.rgb += screen_space_dither(gl_FragCoord.xy, 255.0);
 			}
 		}
 	}

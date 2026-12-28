@@ -422,6 +422,14 @@ vec4 round_hits(vec4 c) {
 	return c;
 }
 
+// Light per ray that hit and the share that hit, as Godot's GI buffers take them: a half float near 1 is too coarse a
+// share for a room under a bright sky (its steps show as bands), so what goes in is the rest, the share of Godot's own
+// light the surface keeps, negative (scene_forward_clustered.glsl, over_own_light). Past 1 (light too bright for a half
+// float, divided by it) it goes in as it is.
+vec4 to_gi_buffer(vec4 c) {
+	return vec4(c.rgb, c.a > 1.0 ? c.a : c.a - 1.0001);
+}
+
 // The direction of a texel's light, kept beside it: how its luminance (xy) and its hit share (zw) change as the surface's
 // normal n turns, per unit the normal moves along these two directions across it. Texels facing about the same way have
 // about the same two, so filters average their slopes as they are.
@@ -2033,7 +2041,7 @@ layout(push_constant, std430) uniform Params {
 pc;
 layout(set = 0, binding = 0) uniform sampler2D light_in;
 layout(set = 0, binding = 2) uniform sampler2D guide_tex; // depth (0: no surface), view-space normal (octahedral), reach
-layout(rgba16f, set = 0, binding = 4) uniform restrict writeonly image2D light_out;
+layout(rgba32f, set = 0, binding = 4) uniform restrict writeonly image2D light_out;
 layout(r16f, set = 0, binding = 5) uniform restrict image2D fill_reach; // a pixel filled by the first pass: its reach (-1: none)
 layout(set = 0, binding = 6) uniform sampler2D slope_in; // the light's direction (slope_axes)
 layout(rgba16f, set = 0, binding = 7) uniform restrict writeonly image2D slope_out;
@@ -2088,7 +2096,7 @@ void fill(ivec2 px, vec3 pos, vec3 n, float tolerance, vec4 c) {
 		reaches += gq.w * w;
 	}
 	imageStore(fill_reach, px, vec4(weights > 0.0 ? reaches / weights : -1.0));
-	imageStore(light_out, px, round_hits(weights > 0.0 ? sum / weights : c));
+	imageStore(light_out, px, weights > 0.0 ? sum / weights : c);
 	imageStore(slope_out, px, weights > 0.0 ? slopes / weights : vec4(0.0));
 }
 
@@ -2109,7 +2117,7 @@ void main() {
 	float texel = abs(f.proj_info.x) * z * float(f.sizes.x / f.sizes.z);
 	// This pass's taps are all beyond the reach.
 	if (z <= 0.0 || (!none && float(pc.step.x) * texel > 2.5 * reach)) {
-		imageStore(light_out, px, round_hits(c));
+		imageStore(light_out, px, c);
 		imageStore(slope_out, px, texelFetch(slope_in, px, 0));
 		return;
 	}
@@ -2158,7 +2166,7 @@ void main() {
 		slopes += sq * w;
 		weights += w;
 	}
-	imageStore(light_out, px, round_hits(weights > 0.0 ? sum / weights : c));
+	imageStore(light_out, px, weights > 0.0 ? sum / weights : c);
 	imageStore(slope_out, px, weights > 0.0 ? slopes / weights : own);
 }
 )",
@@ -2694,8 +2702,8 @@ void main() {
 	if (depth <= 0.0) {
 		if (!front) {
 			imageStore(unlit_out, fp, vec4(0.0));
-			imageStore(ambient_buffer, px, vec4(0.0));
-			imageStore(reflection_buffer, px, vec4(0.0));
+			imageStore(ambient_buffer, px, to_gi_buffer(vec4(0.0)));
+			imageStore(reflection_buffer, px, to_gi_buffer(vec4(0.0)));
 		}
 		return;
 	}
@@ -2824,13 +2832,13 @@ void main() {
 		glint *= (1.0 - reflection.a) * f.misc.z;
 	}
 	if (front) {
-		imageStore(reflection_buffer, px, round_hits(reflection));
+		imageStore(reflection_buffer, px, to_gi_buffer(reflection));
 		return;
 	}
 
 	int debug = int(f.misc.w);
 	if (debug != 0 && debug != 6) {
-		imageStore(reflection_buffer, px, round_hits(reflection)); // most of these views end early
+		imageStore(reflection_buffer, px, to_gi_buffer(reflection)); // most of these views end early
 	}
 	if (debug == 7 && f.shadow_lights.x > 0) {
 		return; // the shadow passes show the mask
@@ -2925,7 +2933,7 @@ void main() {
 	if (brightest > 0.0) {
 		covered = max(covered, max(1e-3, brightest / 30000.0));
 	}
-	imageStore(reflection_buffer, px, round_hits(vec4(covered > 0.0 ? reflected_light / covered : vec3(0.0), covered)));
+	imageStore(reflection_buffer, px, to_gi_buffer(vec4(covered > 0.0 ? reflected_light / covered : vec3(0.0), covered)));
 	gi.rgb += emitted;
 	// rgb is premultiplied by the fraction of rays that hit (alpha), so the surface shader's mix with its own ambient
 	// light gives ambient * (1 - alpha) + rgb; light from the emissive samples alone (no ray hit) keeps a small alpha,
@@ -2942,7 +2950,7 @@ void main() {
 			atomicAdd(stats.s[2], 1u);
 		}
 	}
-	imageStore(ambient_buffer, px, round_hits(vec4(light * f.misc.z, alpha)));
+	imageStore(ambient_buffer, px, to_gi_buffer(vec4(light * f.misc.z, alpha)));
 }
 )",
 	// PASS_REFLECT_FILTER: one pass of an edge-avoiding a-trous filter over the accumulated reflections (5x5 taps, spaced
@@ -3174,7 +3182,7 @@ void main() {
 	float depth = texelFetch(depth_tex, fp, 0).r;
 	if (depth <= 0.0) {
 		imageStore(sum_img, px, vec4(0.0));
-		imageStore(ambient_buffer, px, vec4(0.0));
+		imageStore(ambient_buffer, px, to_gi_buffer(vec4(0.0)));
 		return;
 	}
 	vec3 p = view_from_pixel(vec2(fp), depth, f.proj_info, f.clip.x, f.clip.y);
@@ -3196,7 +3204,7 @@ void main() {
 	if (alpha < 1e-3 && max(gi.r, max(gi.g, gi.b)) > 0.0) {
 		alpha = 1e-3;
 	}
-	imageStore(ambient_buffer, px, round_hits(vec4(alpha > 0.0 ? gi.rgb / alpha * f.misc.z : vec3(0.0), alpha)));
+	imageStore(ambient_buffer, px, to_gi_buffer(vec4(alpha > 0.0 ? gi.rgb / alpha * f.misc.z : vec3(0.0), alpha)));
 }
 )",
 	// PASS_SHADOW: per pixel and light, whether the light reaches the surface (1) or not (0), as a shadow map would
@@ -4116,7 +4124,7 @@ layout(local_size_x = 8, local_size_y = @ROWS@, local_size_z = 1) in;
 layout(set = 0, binding = 0) uniform sampler2D depth_tex;
 layout(set = 0, binding = 1) uniform sampler2D normal_tex;
 layout(set = 0, binding = 2) uniform sampler2D light_tex;
-layout(rgba16f, set = 0, binding = 3) uniform restrict writeonly image2D light_out;
+layout(rgba32f, set = 0, binding = 3) uniform restrict writeonly image2D light_out;
 layout(set = 0, binding = 4) uniform sampler2D age_tex; // 128 and up: the light took an emitter's glow
 layout(set = 0, binding = 5) uniform sampler2D nee_tex; // as PASS_PT_HOLD's
 layout(rgba16f, set = 0, binding = 6) uniform restrict writeonly image2D guide_out; // depth, normal, reach
@@ -4220,7 +4228,7 @@ void main() {
 	vec3 gn = normalize(texelFetch(normal_tex, fp, 0).xyz * 2.0 - 1.0);
 	float reach = float(pc.cap.x) / 1000.0 * min(1.0 / max(nee.a, 0.02), 50.0);
 	imageStore(guide_out, px, depth > 0.0 ? vec4(-gp.z, oct_encode(gn), age >= 255.0 ? -1.0 : reach) : vec4(0.0));
-	imageStore(light_out, px, round_hits(light));
+	imageStore(light_out, px, light);
 	mat2x3 was = slope_axes(normalize(mat3(f.view_to_world) * gn));
 	mat2x3 axes = mat3(f.view_to_world) * slope_axes(gn);
 	imageStore(slope_out, px, depth > 0.0 ? vec4((was * slope.xy) * axes, (was * slope.zw) * axes) : vec4(0.0));
@@ -5308,7 +5316,7 @@ layout(local_size_x = 8, local_size_y = @ROWS@, local_size_z = 1) in;
 layout(set = 0, binding = 0) uniform sampler2D light_in;
 layout(set = 0, binding = 1) uniform sampler2D nee_tex; // as PASS_PT_HOLD's
 layout(set = 0, binding = 2) uniform sampler2D guide_tex; // as PASS_ATROUS's
-layout(rgba16f, set = 0, binding = 4) uniform restrict writeonly image2D light_out;
+layout(rgba32f, set = 0, binding = 4) uniform restrict writeonly image2D light_out;
 layout(set = 0, binding = 5) uniform sampler2D slope_in; // the light's direction (slope_axes)
 layout(rgba16f, set = 0, binding = 6) uniform restrict writeonly image2D slope_out;
 
@@ -5418,7 +5426,7 @@ void main() {
 		slopes += pair_slopes * w;
 		weights += 2.0 * w;
 	}
-	imageStore(light_out, px, round_hits(sum / weights));
+	imageStore(light_out, px, sum / weights);
 	imageStore(slope_out, px, slopes / weights);
 }
 )",
@@ -5899,7 +5907,6 @@ void PhysXGIView::ensure(RenderingDevice *p_rd, const Size2i &p_frame, int p_tra
 	tf.width = trace_size.x;
 	tf.height = trace_size.y;
 	for (int i = 0; i < 2; i++) {
-		filtered[i] = p_rd->texture_create(tf, RD::TextureView());
 		accum[i] = p_rd->texture_create(tf, RD::TextureView());
 		pt_nee[i] = p_rd->texture_create(tf, RD::TextureView());
 		pt_older[i] = p_rd->texture_create(tf, RD::TextureView());
@@ -5908,6 +5915,10 @@ void PhysXGIView::ensure(RenderingDevice *p_rd, const Size2i &p_frame, int p_tra
 		filtered_slope[i] = p_rd->texture_create(tf, RD::TextureView());
 	}
 	guide = p_rd->texture_create(tf, RD::TextureView());
+	tf.format = RD::DATA_FORMAT_R32G32B32A32_SFLOAT; // the share that hit is smooth here: half floats would show steps
+	for (int i = 0; i < 2; i++) {
+		filtered[i] = p_rd->texture_create(tf, RD::TextureView());
+	}
 	tf.format = RD::DATA_FORMAT_R16_SFLOAT;
 	fill_reach = p_rd->texture_create(tf, RD::TextureView());
 	tf.format = RD::DATA_FORMAT_R8_UNORM;

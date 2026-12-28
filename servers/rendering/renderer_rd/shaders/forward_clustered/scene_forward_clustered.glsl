@@ -1058,6 +1058,12 @@ layout(location = 2) out vec2 motion_vector;
 
 #ifndef MODE_RENDER_DEPTH
 
+// A GI buffer's light over the surface's own, by its alpha. A negative one (PXTGI) is the share of its own that the
+// surface keeps, as -share - 0.0001: near 0, a half float has the precision that it lacks near 1.
+vec3 over_own_light(vec3 own, vec4 gi) {
+	return mix(gi.rgb, own, gi.a < 0.0 ? max(-gi.a - 0.0001, 0.0) : 1.0 - gi.a);
+}
+
 vec4 volumetric_fog_process(vec2 screen_uv, float z) {
 	if (implementation_data.volumetric_fog_screen != 0u) {
 		// The provided fog's screen texels around, those whose surface is this one (their depth near z).
@@ -2207,7 +2213,7 @@ void fragment_shader(in SceneData scene_data) {
 	}
 
 	if (front_layer) {
-		indirect_specular_light = mix(sky_specular_light, front_reflection.rgb, front_reflection.a);
+		indirect_specular_light = over_own_light(sky_specular_light, front_reflection);
 	}
 
 	if (!sc_use_forward_gi() && bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_GI_BUFFERS)) { //use GI buffers
@@ -2251,8 +2257,8 @@ void fragment_shader(in SceneData scene_data) {
 		vec4 buffer_reflection = textureLod(sampler2D(reflection_buffer, SAMPLER_LINEAR_CLAMP), coord, 0.0);
 #endif // USE_MULTIVIEW
 
-		ambient_light = mix(ambient_light, buffer_ambient.rgb, buffer_ambient.a);
-		indirect_specular_light = mix(indirect_specular_light, buffer_reflection.rgb, buffer_reflection.a);
+		ambient_light = over_own_light(ambient_light, buffer_ambient);
+		indirect_specular_light = over_own_light(indirect_specular_light, buffer_reflection);
 	}
 #endif // !USE_LIGHTMAP
 
