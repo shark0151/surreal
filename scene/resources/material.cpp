@@ -1796,10 +1796,14 @@ void fragment() {)";
 	vec3 ref_normal = NORMAL;
 )";
 		}
+		code += R"(
+	// Light leaves a flat pane the way it came in: only its normal map bends what's behind.
+	vec2 ref_bend = ref_normal.xy - NORMAL.xy * (1.0 - smoothstep(2e-5, 2e-4, length(fwidth(NORMAL))));
+)";
 		if (flags[FLAG_UV1_USE_TRIPLANAR]) {
-			code += "	vec2 ref_ofs = SCREEN_UV - ref_normal.xy * dot(triplanar_texture(texture_refraction, uv1_power_normal, uv1_triplanar_pos), refraction_texture_channel) * refraction;\n";
+			code += "	vec2 ref_ofs = SCREEN_UV - ref_bend * dot(triplanar_texture(texture_refraction, uv1_power_normal, uv1_triplanar_pos), refraction_texture_channel) * refraction;\n";
 		} else {
-			code += "	vec2 ref_ofs = SCREEN_UV - ref_normal.xy * dot(texture(texture_refraction, base_uv), refraction_texture_channel) * refraction;\n";
+			code += "	vec2 ref_ofs = SCREEN_UV - ref_bend * dot(texture(texture_refraction, base_uv), refraction_texture_channel) * refraction;\n";
 		}
 		code += R"(
 	float ref_amount = 1.0 - albedo.a * albedo_tex.a;
