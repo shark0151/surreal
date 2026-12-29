@@ -5010,36 +5010,41 @@ uvec3 volume_reach(int i, ivec3 t) {
 	return uvec3((i == 0 ? texelFetch(volume_reach0, t, 0) : (i == 1 ? texelFetch(volume_reach1, t, 0) : texelFetch(volume_reach2, t, 0))).rgb + 0.5);
 }
 
-// Level i at world point x: its eight probes around x blended (trilinear), each faded out past how far it sees
-// along each axis toward x (over a quarter spacing), the light's mean (rgb) and how much of it valid probes give (a).
+// Level i at world point x: its eight probes around x blended (trilinear), the light's mean (rgb) and how much of it
+// valid probes give (a). A probe stops counting at a wall between it and x along an axis, and with it the others on its
+// side: one past a corner sees none.
 vec4 volume_probes(int i, vec3 x, float spacing) {
 	vec3 q = x / spacing - 0.5;
 	vec3 c = floor(q);
 	vec3 t = q - c;
-	vec4 sum = vec4(0.0);
-	vec2 lum[8];
-	float brightest = 0.0;
+	vec3 past[8]; // how far each sees beyond x along each axis, in spacings
+	vec3 low = vec3(1.0); // how much the probes on x's lower and upper side count, along each axis
+	vec3 high = vec3(1.0);
 	for (int k = 0; k < 8; k++) {
 		vec3 o = vec3(k & 1, (k >> 1) & 1, k >> 2);
-		vec3 tri = mix(1.0 - t, t, o);
 		uvec3 r = volume_reach(i, ivec3(c + o) & (VOLUME_SIZE - 1));
-		vec3 sees = clamp((mix(vec3(r & 31u), vec3(r >> 5u), o) + 1.0) / 31.0 - abs(t - o), -0.25, 0.0) * 4.0 + 1.0;
-		float w = tri.x * tri.y * tri.z * sees.x * sees.y * sees.z;
-		vec4 l = volume_light(i, ivec3(c + o) & (VOLUME_SIZE - 1)) * w;
-		sum += l;
-		lum[k] = vec2(dot(l.rgb, vec3(0.2126, 0.7152, 0.0722)) / max(l.a, 1e-6), l.a);
-		brightest = max(brightest, lum[k].x);
+		vec3 sees = mix(vec3(r & 31u), vec3(r >> 5u), o);
+		past[k] = (sees + 1.0) / 31.0 - abs(t - o);
+		vec3 counts = mix(clamp(past[k] * 8.0, 0.0, 1.0), vec3(1.0), greaterThan(sees, vec3(30.5))); // 31: no wall
+		low = min(low, max(counts, o));
+		high = min(high, max(counts, 1.0 - o));
 	}
-	if (sum.a < 1e-6) {
+	vec4 sum = vec4(0.0);
+	float valid = 0.0;
+	for (int k = 0; k < 8; k++) {
+		vec3 o = vec3(k & 1, (k >> 1) & 1, k >> 2);
+		vec3 near = mix(1.0 - t, t, o) * (clamp(past[k], -0.25, 0.0) * 4.0 + 1.0);
+		vec3 counts = mix(low, high, o);
+		float w = near.x * near.y * near.z;
+		vec4 l = volume_light(i, ivec3(c + o) & (VOLUME_SIZE - 1)) * w;
+		valid += l.a;
+		l *= counts.x * counts.y * counts.z + 1e-4; // where none count, all do
+		sum += l;
+	}
+	if (valid < 1e-6) {
 		return vec4(0.0);
 	}
-	float least = 0.05 * brightest + 1e-6;
-	float log_sum = 0.0;
-	for (int k = 0; k < 8; k++) {
-		log_sum += lum[k].y * log(lum[k].x + least);
-	}
-	float mean = dot(sum.rgb, vec3(0.2126, 0.7152, 0.0722)) / sum.a + least;
-	return vec4(sum.rgb / sum.a * min(exp(log_sum / sum.a) / mean, 1.0), sum.a);
+	return vec4(sum.rgb / sum.a, valid);
 }
 
 // The GI volume's light at x: the finest level holding it, blended into the next over its last probes.
@@ -5327,8 +5332,8 @@ void main() {
 	float offset = (pattern(t) + 0.5) / 16.0;
 	float turn = pattern(t.yx + ivec2(1, 2)) / 16.0;
 	// A screen texel: its middle pixel's ray, up to the surface it shows (the sky: the fog's length), in steps that each
-	// add an equal share. The GI volume's light changes slowly: taken once per two steps, between them (as the map's,
-	// once per two slices).
+	// add an equal share. The GI volume's light changes slowly: two steps share one, taken between them (as two of the
+	// map's slices do); an odd step out comes first, away from the surface.
 	float far = 0.0;
 	ivec2 px = min(t * pc.size.w + pc.size.w / 2, f.sizes.xy - 1);
 	if (pc.size.z == -2) {
@@ -5374,8 +5379,9 @@ void main() {
 	float from = 0.0;
 	for (int k = 0; k < steps; k++) {
 		vec2 xi = fract(vec2(offset, turn) + float(k) * vec2(0.7548776662, 0.5698402910));
-		if ((k & 1) == 0) {
-			gi = volume_at(from_at + dir * equal_share((float(k) + (k + 1 < steps ? 0.5 : 0.0) + offset) / float(steps), far, altitude, rise));
+		bool pair = ((steps - k) & 1) == 0;
+		if (pair || k == 0) {
+			gi = volume_at(from_at + dir * equal_share((float(k) + (pair ? 0.5 : 0.0) + offset) / float(steps), far, altitude, rise));
 		}
 		float to = equal_share(float(k + 1) / float(steps), far, altitude, rise);
 		acc = fog_after(acc, fog_segment(fog_source(from_at + dir * equal_share((float(k) + offset) / float(steps), far, altitude, rise), dir, xi, gi), fog_between(altitude + rise * from, rise, to - from)));
