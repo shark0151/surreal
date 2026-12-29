@@ -49,7 +49,7 @@ else:
 # Ours, but uses Box3D's internals.
 env_internals = env_thirdparty.Clone()
 env_internals.Prepend(CPPPATH=[thirdparty_dir + "src"])
-env_internals.add_source_files(thirdparty_obj, ["box3d_skipped_step.c"])
+env_internals.add_source_files(thirdparty_obj, ["box3d_skipped_step.c", "box3d_world_states.c"])
 
 env.modules_sources += thirdparty_obj
 

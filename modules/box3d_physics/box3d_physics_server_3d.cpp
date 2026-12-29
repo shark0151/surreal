@@ -219,6 +219,43 @@ PhysicsDirectSpaceState3D *Box3DPhysicsServer3D::space_get_direct_state(RID p_sp
 	return space->get_direct_state();
 }
 
+bool Box3DPhysicsServer3D::space_save_state(RID p_space, int p_slot) {
+	Box3DSpace3D *space = space_owner.get_or_null(p_space);
+	ERR_FAIL_NULL_V(space, false);
+	ERR_FAIL_COND_V(p_slot < 0 || space->is_stepping(), false);
+
+	space->save_state(p_slot);
+	return true;
+}
+
+bool Box3DPhysicsServer3D::space_restore_state(RID p_space, int p_slot) {
+	Box3DSpace3D *space = space_owner.get_or_null(p_space);
+	ERR_FAIL_NULL_V(space, false);
+	ERR_FAIL_COND_V_MSG((on_separate_thread && !doing_sync) || flushing_queries || space->is_stepping(), false, "A space can only be restored from the main thread, during physics process notification.");
+	ERR_FAIL_COND_V(p_slot < 0, false);
+
+	return space->restore_state(p_slot);
+}
+
+bool Box3DPhysicsServer3D::space_do_states_match(RID p_space, int p_slot_a, int p_slot_b) const {
+	const Box3DSpace3D *space = space_owner.get_or_null(p_space);
+	ERR_FAIL_NULL_V(space, false);
+	ERR_FAIL_COND_V(p_slot_a < 0 || p_slot_b < 0, false);
+
+	return space->do_states_match(p_slot_a, p_slot_b);
+}
+
+void Box3DPhysicsServer3D::space_step(RID p_space, real_t p_delta) {
+	Box3DSpace3D *space = space_owner.get_or_null(p_space);
+	ERR_FAIL_NULL(space);
+	ERR_FAIL_COND_MSG((on_separate_thread && !doing_sync) || flushing_queries || space->is_stepping(), "A space can only be stepped from the main thread, during physics process notification.");
+
+	space->step((float)p_delta);
+	flushing_queries = true;
+	space->call_queries();
+	flushing_queries = false;
+}
+
 void Box3DPhysicsServer3D::space_set_debug_contacts(RID p_space, int p_max_contacts) {
 #ifdef DEBUG_ENABLED
 	Box3DSpace3D *space = space_owner.get_or_null(p_space);

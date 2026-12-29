@@ -1034,6 +1034,52 @@ void Box3DBody3D::call_queries() {
 	_call_query(state_sync_callback, Variant(), "state synchronization");
 }
 
+bool Box3DBody3D::StepState::matches(const StepState &p_other) const {
+	if (contacts.size() != p_other.contacts.size()) {
+		return false;
+	}
+	for (uint32_t i = 0; i < contacts.size(); i++) {
+		const Contact &a = contacts[i];
+		const Contact &b = p_other.contacts[i];
+		if (a.normal != b.normal || a.position != b.position || a.collider_position != b.collider_position || a.velocity != b.velocity || a.collider_velocity != b.collider_velocity || a.impulse != b.impulse || a.collider_id != b.collider_id || a.collider_rid != b.collider_rid || a.depth != b.depth || a.shape_index != b.shape_index || a.collider_shape_index != b.collider_shape_index) {
+			return false;
+		}
+	}
+	return kinematic_target == p_other.kinematic_target && linear_surface_velocity == p_other.linear_surface_velocity && angular_surface_velocity == p_other.angular_surface_velocity && constant_force == p_other.constant_force && constant_torque == p_other.constant_torque && total_gravity == p_other.total_gravity && mode == p_other.mode && friction == p_other.friction && has_kinematic_target == p_other.has_kinematic_target;
+}
+
+void Box3DBody3D::save_step_state(StepState &r_state) const {
+	r_state.contacts.resize(contact_count);
+	for (int i = 0; i < contact_count; i++) {
+		r_state.contacts[i] = contacts[i];
+	}
+	r_state.kinematic_target = kinematic_target;
+	r_state.linear_surface_velocity = linear_surface_velocity;
+	r_state.angular_surface_velocity = angular_surface_velocity;
+	r_state.constant_force = constant_force;
+	r_state.constant_torque = constant_torque;
+	r_state.total_gravity = total_gravity;
+	r_state.mode = mode;
+	r_state.friction = friction;
+	r_state.has_kinematic_target = has_kinematic_target;
+}
+
+void Box3DBody3D::restore_step_state(const StepState &p_state) {
+	contact_count = MIN(p_state.contacts.size(), contacts.size());
+	for (int i = 0; i < contact_count; i++) {
+		contacts[i] = p_state.contacts[i];
+	}
+	kinematic_target = p_state.kinematic_target;
+	linear_surface_velocity = p_state.linear_surface_velocity;
+	angular_surface_velocity = p_state.angular_surface_velocity;
+	constant_force = p_state.constant_force;
+	constant_torque = p_state.constant_torque;
+	total_gravity = p_state.total_gravity;
+	friction = p_state.friction;
+	has_kinematic_target = p_state.has_kinematic_target;
+	_update_pre_step();
+}
+
 Box3DPhysicsDirectBodyState3D *Box3DBody3D::get_direct_state() {
 	if (direct_state == nullptr) {
 		direct_state = memnew(Box3DPhysicsDirectBodyState3D(this));

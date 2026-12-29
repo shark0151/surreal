@@ -97,6 +97,11 @@ public:
 	virtual void space_set_active(RID p_space, bool p_active) override;
 	virtual bool space_is_active(RID p_space) const override;
 
+	virtual bool space_save_state(RID p_space, int p_slot) override;
+	virtual bool space_restore_state(RID p_space, int p_slot) override;
+	virtual bool space_do_states_match(RID p_space, int p_slot_a, int p_slot_b) const override;
+	virtual void space_step(RID p_space, real_t p_delta) override;
+
 	virtual void space_set_param(RID p_space, PS3DE::SpaceParameter p_param, real_t p_value) override;
 	virtual real_t space_get_param(RID p_space, PS3DE::SpaceParameter p_param) const override;
 

@@ -114,6 +114,11 @@ public:
 	FUNC2(space_set_active, RID, bool);
 	FUNC1RC(bool, space_is_active, RID);
 
+	FUNC2R(bool, space_save_state, RID, int);
+	FUNC2R(bool, space_restore_state, RID, int);
+	FUNC3RC(bool, space_do_states_match, RID, int, int);
+	FUNC2(space_step, RID, real_t);
+
 	FUNC3(space_set_param, RID, PS3DE::SpaceParameter, real_t);
 	FUNC2RC(real_t, space_get_param, RID, PS3DE::SpaceParameter);
 

@@ -36,6 +36,7 @@
 
 class Box3DJoint3D;
 class Box3DPhysicsDirectSpaceState3D;
+struct Box3DWorldStates;
 
 class Box3DSpace3D {
 public:
@@ -58,6 +59,10 @@ private:
 	LocalVector<Box3DBody3D *> contact_bodies;
 	// Sit out the next step.
 	LocalVector<Box3DBody3D *> skipping_bodies;
+
+	struct SavedState;
+	LocalVector<SavedState *> saved_states;
+	Box3DWorldStates *world_states = nullptr;
 
 	RID rid;
 
@@ -125,6 +130,11 @@ public:
 
 	void step(float p_step);
 	void call_queries();
+
+	void save_state(int p_slot);
+	// False, with nothing changed, if there's no such state or not the same bodies, shapes and joints.
+	bool restore_state(int p_slot);
+	bool do_states_match(int p_slot_a, int p_slot_b) const;
 
 #ifdef DEBUG_ENABLED
 	void set_max_debug_contacts(int p_count);

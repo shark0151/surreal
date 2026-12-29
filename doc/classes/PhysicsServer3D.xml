@@ -1412,6 +1412,16 @@
 				Creates a space. A space is a collection of parameters for the physics engine that can be assigned to an area or a body. It can be assigned to an area with [method area_set_space], or to a body with [method body_set_space].
 			</description>
 		</method>
+		<method name="space_do_states_match" qualifiers="const">
+			<return type="bool" />
+			<param index="0" name="space" type="RID" />
+			<param index="1" name="slot_a" type="int" />
+			<param index="2" name="slot_b" type="int" />
+			<description>
+				Returns whether two states saved with [method space_save_state] are the same to the last bit.
+				[b]Note:[/b] This is only supported by the Box3D physics engine. With others, this method returns [code]false[/code].
+			</description>
+		</method>
 		<method name="space_get_direct_state">
 			<return type="PhysicsDirectSpaceState3D" />
 			<param index="0" name="space" type="RID" />
@@ -1434,6 +1444,24 @@
 				Returns whether the space is active.
 			</description>
 		</method>
+		<method name="space_restore_state">
+			<return type="bool" />
+			<param index="0" name="space" type="RID" />
+			<param index="1" name="slot" type="int" />
+			<description>
+				Takes all bodies of the space back to a state saved with [method space_save_state], and calls their state synchronization callbacks. Returns [code]false[/code] and changes nothing if bodies, shapes or joints were added or removed since. Can only be called from the main thread, while processing physics.
+				[b]Note:[/b] This is only supported by the Box3D physics engine. With others, this method returns [code]false[/code].
+			</description>
+		</method>
+		<method name="space_save_state">
+			<return type="bool" />
+			<param index="0" name="space" type="RID" />
+			<param index="1" name="slot" type="int" />
+			<description>
+				Saves the state of all bodies of the space, down to that of their contacts, replacing what was in the given slot. Stepping from it again gives exactly the same result. Overlaps of areas are not part of it.
+				[b]Note:[/b] This is only supported by the Box3D physics engine. With others, this method returns [code]false[/code].
+			</description>
+		</method>
 		<method name="space_set_active">
 			<return type="void" />
 			<param index="0" name="space" type="RID" />
@@ -1449,6 +1477,15 @@
 			<param index="2" name="value" type="float" />
 			<description>
 				Sets the value for a space parameter. A list of available parameters is on the [enum SpaceParameter] constants.
+			</description>
+		</method>
+		<method name="space_step">
+			<return type="void" />
+			<param index="0" name="space" type="RID" />
+			<param index="1" name="delta" type="float" />
+			<description>
+				Runs a physics step of this space alone and calls the callbacks of its bodies, on top of the steps the engine runs. Useful to repeat steps after [method space_restore_state]. Can only be called from the main thread, while processing physics.
+				[b]Note:[/b] This is only supported by the Box3D physics engine. With others, this method does nothing.
 			</description>
 		</method>
 		<method name="sphere_shape_create">

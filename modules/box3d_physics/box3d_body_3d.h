@@ -56,6 +56,22 @@ public:
 		int collider_shape_index = 0;
 	};
 
+	// What steps read and change besides Box3D's own state of the body.
+	struct StepState {
+		LocalVector<Contact> contacts;
+		Transform3D kinematic_target;
+		Vector3 linear_surface_velocity;
+		Vector3 angular_surface_velocity;
+		Vector3 constant_force;
+		Vector3 constant_torque;
+		Vector3 total_gravity;
+		PS3DE::BodyMode mode = PS3DE::BODY_MODE_RIGID;
+		float friction = 1.0f;
+		bool has_kinematic_target = false;
+
+		bool matches(const StepState &p_other) const;
+	};
+
 private:
 	SelfList<Box3DBody3D> space_element;
 	SelfList<Box3DBody3D> pre_step_element;
@@ -242,6 +258,11 @@ public:
 	// Runs on several threads at once: it may only write to this body.
 	void update_contacts(LocalVector<b3ContactData> &r_buffer);
 	void call_queries();
+
+	void save_step_state(StepState &r_state) const;
+	void restore_step_state(const StepState &p_state);
+	// Hands the current state to the node.
+	void sync_state() { _call_query(state_sync_callback, Variant(), "state synchronization"); }
 
 	Box3DPhysicsDirectBodyState3D *get_direct_state();
 
