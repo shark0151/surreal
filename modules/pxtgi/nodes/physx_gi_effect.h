@@ -58,17 +58,19 @@ public:
 	RID fill_reach; // trace size: the reach of a pixel without light, filled by the spatial filter's first pass
 	RID reflect_trace; // half size: this frame's reflection rays (light, found)
 	RID reflect_accum[2]; // half size: accumulated, ping-ponged
-	RID reflect_depth[2];
+	RID reflect_guide[2]; // half size: the depth, normal and ray length of each
 	RID reflect_filtered[2]; // half size: the accumulated reflections after each filter pass (for the resolve only)
 	RID reflect_reach; // half size: how far this frame's reflection rays went
+	RID reflect_ray; // half size: that, and where to
 	RID reflect_fog; // quarter size: the fog along them, and how far away their surfaces are
 	RID reflect_fog_depth;
 	// The same for the front layer (RB_SCOPE_FRONT_LAYER): the nearest lit see-through surface.
 	RID front_reflect_trace;
 	RID front_reflect_accum[2];
-	RID front_reflect_depth[2];
+	RID front_reflect_guide[2];
 	RID front_reflect_filtered[2];
 	RID front_reflect_reach;
+	RID front_reflect_ray;
 	RID front_reflect_fog;
 	RID front_reflect_fog_depth;
 	RID unlit[2]; // frame size: which pixels showed an unlit material (1), written by the resolve; ping-ponged
@@ -184,6 +186,11 @@ public:
 		// the version changes.
 		Vector<float> geometry;
 		uint64_t geometry_version = 0;
+		// The traced meshes' albedo textures, a mirror's rays' (TEXTURE_SIDE square, RGBA8 with mips, sRGB): their
+		// triangles' looks name them. Uploaded when their count changes: one never changes.
+		static constexpr int TEXTURE_SIDE = 512;
+		static constexpr int MAX_TEXTURES = 64;
+		Vector<Vector<uint8_t>> mesh_textures;
 		// The traced skinned meshes' trees and triangles, placed right after the geometry and rewritten every frame (only
 		// this part is uploaded when only this version changes).
 		Vector<float> dynamic_geometry;
@@ -349,6 +356,7 @@ private:
 	bool mesh_walk = false; // this frame's
 	RID linear_sampler;
 	RID mip_sampler;
+	RID repeat_sampler; // as mip_sampler, repeating
 	RID nearest_sampler;
 	RID data_buffer; // the frame's matrices
 	// Last frame's provided fog (screen, depth), bound for every pass at 60 and 61 (any texture when there was none).
@@ -357,6 +365,8 @@ private:
 	int primitive_capacity = 0;
 	uint64_t primitives_uploaded = UINT64_MAX;
 	RID geometry_buffer;
+	RID mesh_textures;
+	int mesh_textures_held = 0;
 	uint64_t geometry_uploaded = UINT64_MAX;
 	uint64_t dynamic_uploaded = UINT64_MAX;
 	int geometry_static_floats = 0; // where the dynamic part starts in the buffer

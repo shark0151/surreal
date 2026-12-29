@@ -1324,10 +1324,12 @@ struct SurfaceRead {
 	PackedInt32Array bones;
 	PackedFloat32Array weights;
 	PackedVector2Array uvs;
+	PackedVector3Array normals;
 	LocalVector<PackedInt32Array> lods;
 	Color tint;
 	bool has_color = false;
 	Ref<Image> image; // its albedo texture's (a mip of at most 512), read over each triangle's UVs
+	ObjectID texture;
 	Vector2 uv_scale = Vector2(1, 1);
 	Vector2 uv_offset;
 	bool glows = false; // may give off light: its triangles glow with the mesh's emission when hit
@@ -1348,6 +1350,7 @@ bool read_surfaces(MeshInstance3D *p_mesh, bool p_skinned, LocalVector<SurfaceRe
 		read.glows = !p_skinned && (p_mesh->has_meta(meta_emission()) || material_may_glow(material));
 		read.vertices = arrays[Mesh::ARRAY_VERTEX];
 		read.uvs = arrays[Mesh::ARRAY_TEX_UV];
+		read.normals = arrays[Mesh::ARRAY_NORMAL];
 		if (p_skinned) {
 			read.bones = arrays[Mesh::ARRAY_BONES];
 			read.weights = arrays[Mesh::ARRAY_WEIGHTS];
@@ -1409,6 +1412,7 @@ bool read_surfaces(MeshInstance3D *p_mesh, bool p_skinned, LocalVector<SurfaceRe
 					}
 					images.insert(texture->get_instance_id(), read.image);
 				}
+				read.texture = texture->get_instance_id();
 				read.uv_scale = Vector2(base->get_uv1_scale().x, base->get_uv1_scale().y);
 				read.uv_offset = Vector2(base->get_uv1_offset().x, base->get_uv1_offset().y);
 			}
@@ -1447,6 +1451,39 @@ Color triangle_color(const SurfaceRead &p_read, int p_a, int p_b, int p_c) {
 	return color;
 }
 
+// How a mirror shows a triangle beyond its color, in 8 floats' bits: its corners' UVs (half floats), its corners' normals
+// (10 bits each way: along its first side and across it, so they turn with it as it is skinned; and whether they lean
+// against its winding), its tint and its texture's layer (255: none).
+void triangle_looks(const SurfaceRead &p_read, int p_layer, int p_a, int p_b, int p_c, float *r_out) {
+	const int corners[3] = { p_a, p_b, p_c };
+	uint32_t bits[8] = {};
+	if (p_layer >= 0) {
+		for (int k = 0; k < 3; k++) {
+			const Vector2 uv = p_read.uvs[corners[k]] * p_read.uv_scale + p_read.uv_offset;
+			bits[k] = Math::make_half_float(uv.x) | (uint32_t(Math::make_half_float(uv.y)) << 16);
+		}
+	}
+	const Vector3 e1 = p_read.vertices[p_b] - p_read.vertices[p_a];
+	Vector3 face = e1.cross(p_read.vertices[p_c] - p_read.vertices[p_a]).normalized();
+	const bool has_normals = p_read.normals.size() == p_read.vertices.size();
+	if (has_normals && face.dot(p_read.normals[p_a] + p_read.normals[p_b] + p_read.normals[p_c]) < 0.0f) {
+		face = -face;
+		bits[3] = 1u << 30;
+	}
+	const Vector3 along = e1.normalized();
+	const Vector3 across = face.cross(along);
+	for (int k = 0; k < 3; k++) {
+		const Vector3 n = has_normals ? p_read.normals[corners[k]] : face;
+		bits[3] |= uint32_t(CLAMP(int(Math::round((n.dot(along) + 1.0f) * 511.0f)), 0, 1022)) << (10 * k);
+		bits[4] |= uint32_t(CLAMP(int(Math::round((n.dot(across) + 1.0f) * 511.0f)), 0, 1022)) << (10 * k);
+	}
+	bits[5] = uint32_t(p_layer >= 0 ? p_layer : 255) << 24;
+	for (int k = 0; k < 3; k++) {
+		bits[5] |= uint32_t(CLAMP(int(Math::round(Math::sqrt(MAX(p_read.tint[k], 0.0f)) * 255.0f)), 0, 255)) << (8 * k);
+	}
+	memcpy(r_out, bits, sizeof(bits));
+}
+
 // A mesh with its surfaces' materials and which of them may glow, as a key (a mesh tinted by an override is read on
 // its own).
 uint64_t mesh_materials_key(MeshInstance3D *p_mesh, uint64_t p_seed) {
@@ -1474,6 +1511,27 @@ int pick_level(const LocalVector<int> &p_triangles, int p_current, float p_budge
 		return level;
 	};
 	return p_current < pick(p_distance / 1.1f) || p_current > pick(p_distance * 1.1f) ? pick(p_distance) : p_current;
+}
+
+// The layer a surface's albedo texture has among those the mirrors' rays read (added if new); -1: none.
+int PXTGI3D::_mesh_texture(ObjectID p_texture, const Ref<Image> &p_image) {
+	if (p_image.is_null() || p_image->is_empty()) {
+		return -1;
+	}
+	if (const int *known = mesh_texture_layers.getptr(p_texture)) {
+		return *known;
+	}
+	if (mesh_textures.size() >= PhysXGIEffect::Snapshot::MAX_TEXTURES) {
+		return -1;
+	}
+	Ref<Image> image = p_image->duplicate();
+	image->clear_mipmaps();
+	image->convert(Image::FORMAT_RGBA8);
+	image->resize(PhysXGIEffect::Snapshot::TEXTURE_SIDE, PhysXGIEffect::Snapshot::TEXTURE_SIDE, Image::INTERPOLATE_BILINEAR);
+	image->generate_mipmaps();
+	mesh_texture_layers.insert(p_texture, mesh_textures.size());
+	mesh_textures.push_back(image->get_data());
+	return mesh_textures.size() - 1;
 }
 
 // The build a skinned mesh traced as its triangles takes (made if new). 0 when it can't be traced.
@@ -1505,7 +1563,9 @@ bool PXTGI3D::_build_traced(MeshInstance3D *p_mesh, TracedBuild &r_build) {
 		Vector<Vector3> corner_positions;
 		LocalVector<int> corner_vertices;
 		LocalVector<Color> colors; // per triangle, alpha 0: none
+		LocalVector<float> looks; // triangle_looks
 		for (const SurfaceRead &read : surfaces) {
+			const int layer = _mesh_texture(read.texture, read.image);
 			const PackedInt32Array &indices = read.lods[MIN(level, int(read.lods.size()) - 1)];
 			const int influences = read.bones.size() / read.vertices.size();
 			traced.influences = influences;
@@ -1531,6 +1591,8 @@ bool PXTGI3D::_build_traced(MeshInstance3D *p_mesh, TracedBuild &r_build) {
 					corner_positions.push_back(read.vertices[v]);
 				}
 				colors.push_back(triangle_color(read, indices[t], indices[t + 1], indices[t + 2]));
+				looks.resize(colors.size() * 8);
+				triangle_looks(read, layer, indices[t], indices[t + 1], indices[t + 2], &looks[looks.size() - 8]);
 			}
 		}
 		if (colors.is_empty()) {
@@ -1547,12 +1609,14 @@ bool PXTGI3D::_build_traced(MeshInstance3D *p_mesh, TracedBuild &r_build) {
 		build_triangle_tree(items, 0, items.size(), corner_positions, traced.nodes, traced.triangles);
 		// The leaves take the triangles in the items' final order: their corners and colors follow it.
 		traced.corners.resize(items.size() * 3);
+		traced.looks.resize(looks.size());
 		float *tris = traced.triangles.ptrw();
 		for (uint32_t k = 0; k < items.size(); k++) {
 			const int t = items[k].index;
 			for (int c = 0; c < 3; c++) {
 				traced.corners[k * 3 + c] = corner_vertices[t * 3 + c];
 			}
+			memcpy(traced.looks.ptrw() + k * 8, &looks[t * 8], 8 * sizeof(float));
 			const Color &color = colors[t];
 			const bool has = color.a > 0.5f;
 			tris[k * 12 + 3] = has ? color.r + 1.0f : 0.0f;
@@ -1603,7 +1667,11 @@ uint64_t PXTGI3D::_static_build(MeshInstance3D *p_mesh) {
 		Vector<Vector3> corners;
 		LocalVector<Color> colors;
 		LocalVector<bool> glows;
+		LocalVector<float> looks; // triangle_looks
+		bool textured = false;
 		for (const SurfaceRead &read : surfaces) {
+			const int layer = _mesh_texture(read.texture, read.image);
+			textured = textured || layer >= 0;
 			const PackedInt32Array &indices = read.lods[MIN(level, int(read.lods.size()) - 1)];
 			for (int t = 0; t + 2 < indices.size(); t += 3) {
 				const int a = indices[t];
@@ -1617,6 +1685,8 @@ uint64_t PXTGI3D::_static_build(MeshInstance3D *p_mesh) {
 				corners.push_back(read.vertices[c]);
 				colors.push_back(triangle_color(read, a, b, c));
 				glows.push_back(read.glows);
+				looks.resize(colors.size() * 8);
+				triangle_looks(read, layer, a, b, c, &looks[looks.size() - 8]);
 			}
 		}
 		if (colors.is_empty()) {
@@ -1646,6 +1716,12 @@ uint64_t PXTGI3D::_static_build(MeshInstance3D *p_mesh) {
 			}
 			tris[k * 12 + 7] = has ? color.g + 1.0f : 0.0f;
 			tris[k * 12 + 11] = has ? color.b + 1.0f : 0.0f;
+		}
+		if (textured) {
+			block.looks.resize(looks.size());
+			for (uint32_t k = 0; k < items.size(); k++) {
+				memcpy(block.looks.ptrw() + k * 8, &looks[items[k].index * 8], 8 * sizeof(float));
+			}
 		}
 		block.type = 5;
 		block.bounds = AABB(corners[0], Vector3());
@@ -2294,7 +2370,7 @@ void PXTGI3D::_rescan() {
 		}
 		wanted.insert(p_key);
 		const GeometryBlock &block = geometry_blocks[p_key];
-		wanted_size += block.planes.size() + block.nodes.size() + block.triangles.size();
+		wanted_size += block.planes.size() + block.nodes.size() + block.triangles.size() + block.looks.size();
 	};
 	for (const ShapeEntry &entry : shapes) {
 		if (entry.mesh_levels) {
@@ -2307,6 +2383,20 @@ void PXTGI3D::_rescan() {
 		} else if (entry.geometry_type && entry.traced < 0) {
 			want(entry.geometry_key);
 			rebuild = rebuild || !geometry_placed.has(entry.geometry_key);
+		} else if (entry.traced >= 0) {
+			// A skinned mesh's looks don't move with it: only they are here, each level's likewise.
+			const uint64_t build = traced_meshes[entry.traced].build;
+			const LocalVector<TracedLevel> &levels = traced_builds[build].levels;
+			for (uint32_t level = 0; level < levels.size(); level++) {
+				const uint64_t key = static_level_key(build, level);
+				if (!geometry_blocks.has(key)) {
+					GeometryBlock block;
+					block.looks = levels[level].looks;
+					geometry_blocks.insert(key, block);
+				}
+				want(key);
+				rebuild = rebuild || !geometry_placed.has(key);
+			}
 		}
 	}
 	for (uint64_t key : glass_wholes) {
@@ -2319,18 +2409,21 @@ void PXTGI3D::_rescan() {
 			const GeometryBlock &block = geometry_blocks[key];
 			const int base = geometry.size() / 4;
 			// The mesh's node and triangle indices are relative: the shader adds these bases.
-			geometry_placed.insert(key, Vector2i(base, block.type == 4 ? block.planes.size() / 4 : base + block.nodes.size() / 4));
+			const int triangles_at = base + block.nodes.size() / 4;
+			geometry_placed.insert(key, Vector3i(base, block.type == 4 ? block.planes.size() / 4 : triangles_at, block.looks.is_empty() ? -1 : triangles_at + block.triangles.size() / 4));
 			geometry.append_array(block.planes);
 			geometry.append_array(block.nodes);
 			geometry.append_array(block.triangles);
+			geometry.append_array(block.looks);
 		}
 		geometry_version = ++versions;
 	}
 	for (ShapeEntry &entry : shapes) {
 		if (entry.geometry_type && entry.traced < 0) {
-			const Vector2i &at = geometry_placed[entry.geometry_key];
+			const Vector3i &at = geometry_placed[entry.geometry_key];
 			entry.geometry_a = at.x;
 			entry.geometry_b = at.y;
+			entry.geometry_looks = at.z;
 		}
 	}
 	_lay_out_traced();
@@ -2351,6 +2444,7 @@ void PXTGI3D::_lay_out_traced() {
 		const Vector<float> nodes = pack_tree(level.nodes.ptr(), level.nodes.size() / PhysXGIEffect::NODE_FLOATS);
 		entry.geometry_a = base;
 		entry.geometry_b = base + nodes.size() / 4;
+		entry.geometry_looks = geometry_placed[static_level_key(traced.build, traced.level)].z;
 		traced.packed_floats = nodes.size();
 		dynamic_geometry.append_array(nodes);
 		dynamic_geometry.append_array(level.triangles);
@@ -2468,6 +2562,7 @@ void PXTGI3D::_pack_entry(int p_index, const Transform3D &p_to_world, float p_ty
 	if (entry.geometry_type) {
 		store_int(&p[13], entry.geometry_a);
 		store_int(&p[14], entry.geometry_b);
+		store_int(&p[15], entry.geometry_looks);
 	}
 	p[16] = entry.albedo.r;
 	p[17] = entry.albedo.g;
@@ -2636,9 +2731,10 @@ void PXTGI3D::_update_primitives(PhysXGIEffect::Snapshot &r_snapshot, const Vect
 		if (level != entry.level) {
 			entry.level = level;
 			entry.geometry_key = static_level_key(entry.mesh_levels, level);
-			const Vector2i &at = geometry_placed[entry.geometry_key];
+			const Vector3i &at = geometry_placed[entry.geometry_key];
 			entry.geometry_a = at.x;
 			entry.geometry_b = at.y;
+			entry.geometry_looks = at.z;
 			entry.local_bounds = geometry_blocks[entry.geometry_key].bounds;
 		}
 	}
@@ -2972,6 +3068,7 @@ void PXTGI3D::_publish() {
 	}
 	s.geometry = geometry;
 	s.geometry_version = geometry_version;
+	s.mesh_textures = mesh_textures;
 	s.dynamic_geometry = dynamic_geometry;
 	s.dynamic_version = dynamic_version;
 	// The traced meshes' bounds, grown so a screen pixel on their skin counts as inside.

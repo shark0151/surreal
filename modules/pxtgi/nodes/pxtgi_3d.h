@@ -110,6 +110,7 @@ class PXTGI3D : public Node3D {
 		uint64_t geometry_key = 0; // its block in geometry_blocks
 		int geometry_a = 0;
 		int geometry_b = 0;
+		int geometry_looks = -1; // a mesh's triangles' looks (GeometryBlock), -1: none
 		AABB local_bounds;
 		// Where the shape sits on its body and what it is (type, extents), read from its node when last checked: the
 		// shapes of a body PhysX moved are placed from the body's own pose, without the scene tree.
@@ -141,6 +142,7 @@ class PXTGI3D : public Node3D {
 		LocalVector<int> corners; // three per triangle, in the tree's leaf order: indices into rest
 		Vector<float> nodes; // the tree at rest, as built (8 floats a node)
 		Vector<float> triangles; // 12 floats a triangle: three corners, each w its color channel plus 1 (0: none)
+		Vector<float> looks; // 8 floats a triangle: its textures and normals, for mirrors (triangle_looks)
 	};
 	// A mesh resource with its materials, read once and shared by its instances: [0] every triangle, then each of its
 	// LODs (every surface at its LOD k, or its coarsest).
@@ -161,6 +163,9 @@ class PXTGI3D : public Node3D {
 	};
 	LocalVector<TracedMesh> traced_meshes;
 	uint64_t _traced_build(MeshInstance3D *p_mesh);
+	HashMap<ObjectID, int> mesh_texture_layers;
+	Vector<Vector<uint8_t>> mesh_textures; // PhysXGIEffect::Snapshot's
+	int _mesh_texture(ObjectID p_texture, const Ref<Image> &p_image);
 	bool _build_traced(MeshInstance3D *p_mesh, TracedBuild &r_build);
 	enum SkinResult {
 		SKIN_NOT_DRAWN,
@@ -180,6 +185,7 @@ class PXTGI3D : public Node3D {
 		Vector<float> planes; // hull: normal, offset
 		Vector<float> nodes; // mesh: its tree, packed (indices relative to the mesh)
 		Vector<float> triangles; // mesh: 12 floats a triangle (three corners, padded)
+		Vector<float> looks; // a traced mesh's with textures: 8 floats a triangle (triangle_looks)
 		AABB bounds;
 		bool cut = false; // mesh: its body's glass is left out
 	};
@@ -191,7 +197,7 @@ class PXTGI3D : public Node3D {
 	int _range_state(Node *p_node, const Vector3 &p_eye, HashMap<ObjectID, int> &r_known);
 	Vector<float> geometry;
 	uint64_t geometry_version = 0;
-	HashMap<uint64_t, Vector2i> geometry_placed; // where each block is in geometry: ShapeEntry's geometry_a, geometry_b
+	HashMap<uint64_t, Vector3i> geometry_placed; // where each block is in geometry: ShapeEntry's geometry_a, geometry_b, geometry_looks
 	LocalVector<uint64_t> glass_wholes; // the blocks, whole, of the meshes with glass
 
 	const GeometryBlock *_geometry_for(const CollisionShape3D *p_node, uint64_t &r_key, bool p_whole = false);
