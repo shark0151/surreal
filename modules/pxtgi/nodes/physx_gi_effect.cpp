@@ -543,13 +543,13 @@ vec4 turned_light(vec4 light, vec4 s, vec2 turn) {
 }
 
 // The same for a normal map's tilt, up to edge on, over the light the flat surface gathers. Turned away, light from one
-// direction fades with the cosine, light from everywhere half as fast (the rest is the surface's own): indoors it is
-// nearly all of the first kind. Never less than a quarter: some comes back from the surface around.
+// direction fades with the cosine until it is behind, light from everywhere half as fast (the rest is the surface's own).
+// Taken as six tenths of the first kind, which fits a path-traced crate best, lit from ahead or from the side.
 vec4 tilted_light(vec4 light, vec4 s, vec2 turn) {
 	float tilt = sqrt(max(1.0 - dot(turn, turn), 0.0));
 	float open = 0.5 + 0.5 * tilt;
 	float lum = dot(light.rgb, vec3(0.2126, 0.7152, 0.0722));
-	float scale = lum > 1e-6 ? clamp(mix(open, tilt, 0.85) + dot(s.xy, turn) / lum, 0.25, 3.0) : open;
+	float scale = lum > 1e-6 ? min(mix(open, max(tilt + dot(s.xy, turn) / (lum * 0.6), 0.0), 0.6), 3.0) : open;
 	return vec4(light.rgb * scale, 1.0 - clamp((1.0 - light.a) * open - dot(s.zw, turn), 0.0, 1.0));
 }
 
