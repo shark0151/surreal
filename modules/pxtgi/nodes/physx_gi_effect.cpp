@@ -76,6 +76,7 @@ layout(set = 0, binding = 9, std140) uniform Frame {
 	mat4 world_to_prev_view;
 	vec4 proj_info;
 	vec4 prev_proj_info;
+	vec4 shift; // xy: how much further than last frame a temporal anti-aliasing shifted the picture, in pixels
 	vec4 clip; // near, far, previous near, previous far
 	ivec4 sizes; // xy: the frame, zw: the trace
 	vec4 misc; // frame index, max ray distance, intensity, debug mode
@@ -185,7 +186,7 @@ bool screen_unfogged(vec2 pp, float pd, inout vec3 c) {
 	}
 	if (f.prev_fog.x > 1.5) {
 		// By formula, from about the same place.
-		vec3 at = vec3((pp * f.prev_proj_info.xy + f.prev_proj_info.zw) * -pd, -pd);
+		vec3 at = vec3(((pp - f.shift.xy) * f.prev_proj_info.xy + f.prev_proj_info.zw) * -pd, -pd);
 		at.y = -at.y;
 		vec3 d = normalize(at * mat3(f.world_to_prev_view));
 		vec4 fog = fog_along(f.fog.layer.z, dot(d, f.fog.up.xyz), length(at), dot(d, f.fog.to_sun.xyz));
@@ -347,12 +348,13 @@ vec3 toward_light(vec3 to, float dist, float p_size, vec2 xi, out float r_reach)
 	return normalize(l * (1.0 - u) + across(l) * (sqrt(u * (2.0 - u)) * vec2(cos(6.2831853 * xi.y), sin(6.2831853 * xi.y))));
 }
 
-// Where a current view-space point was on last frame's screen.
+// Where a current view-space point was on last frame's screen, less how far the camera shift (TAA, FSR) moved since:
+// a still view finds the same pixel.
 vec2 prev_pixel(vec3 v, out float prev_depth) {
 	vec3 w = (f.view_to_world * vec4(v, 1.0)).xyz;
 	vec3 pv = (f.world_to_prev_view * vec4(w, 1.0)).xyz;
 	prev_depth = -pv.z;
-	return pixel_from_view(pv, f.prev_proj_info);
+	return pixel_from_view(pv, f.prev_proj_info) + f.shift.xy;
 }
 
 // A unit direction as two numbers within [-1, 1] (octahedral), and back.
@@ -2763,7 +2765,7 @@ vec2 reflected_at(vec3 p, vec3 n, float far, vec2 at, bool still, float expected
 	r_to = (to_prev * vec4(p + reflect(v, n) * far, 1.0)).xyz;
 	r_slope = 0.0;
 	vec3 image = (to_prev * vec4(p + v * far, 1.0)).xyz;
-	vec2 way = texel_at(pixel_from_view(image, f.prev_proj_info) - 0.5, pc.size.xy) - at;
+	vec2 way = texel_at(pixel_from_view(image, f.prev_proj_info) + f.shift.xy - 0.5, pc.size.xy) - at;
 	float len = length(way);
 	if (image.z >= -f.clip.x || len < 0.01 || !still) {
 		return at;
@@ -2784,7 +2786,7 @@ vec2 reflected_at(vec3 p, vec3 n, float far, vec2 at, bool still, float expected
 		if (held(t, x, nx, near_x) && distance(x, xs) < 0.1 * expected && dot(nx, ns) > 0.7) {
 			vec3 change = reflects_past(x, nx, r_to) - off;
 			float turns = max(dot(change, change), 1e-12);
-			vec2 over = vec2(t) - at;
+			vec2 over = vec2(t) - at + f.shift.xy * vec2(pc.size.xy) / vec2(f.sizes.xy);
 			r_slope = sqrt(turns) / length(over);
 			return at + over * clamp(-dot(off, change) / turns, -1.5, 1.5);
 		}
@@ -2831,7 +2833,7 @@ bool bent_way(ivec2 px, vec3 p, vec3 n, vec3 to, mat4 to_prev, out vec2 r_at) {
 		return false;
 	}
 	at += (xs[0] - xs[1]) * over.x + (xs[2] - xs[3]) * over.y;
-	r_at = pixel_from_view(at, f.prev_proj_info);
+	r_at = pixel_from_view(at, f.prev_proj_info) + f.shift.xy;
 	return true;
 }
 
@@ -4176,7 +4178,7 @@ void main() {
 				// Facing the same way too: at a contact the other surface is as far away, and its shadow would bleed onto
 				// this one whenever the view moves.
 				vec3 n_before = mat3(f.world_to_prev_view) * nw;
-				vec3 at_before = view_from_linear(tc, expected, f.prev_proj_info);
+				vec3 at_before = view_from_linear(tc - f.shift.xy, expected, f.prev_proj_info);
 				vec3 held = vec3(0.0);
 				vec3 taken = vec3(0.0);
 				for (int k = 0; k < 4; k++) {
@@ -6610,6 +6612,7 @@ struct FrameData {
 	float world_to_prev_view[16];
 	float proj_info[4];
 	float prev_proj_info[4];
+	float shift[4];
 	float clip[4];
 	int32_t sizes[4];
 	float misc[4];
@@ -6705,11 +6708,12 @@ void pt_tile(int p_fraction, uint32_t p_frame, int32_t *r_tile) {
 	r_tile[3] = at / t->w;
 }
 
-void projection_info(const Projection &p_projection, const Size2i &p_size, float *r_info) {
+// p_shift: a temporal anti-aliasing's, in pixels.
+void projection_info(const Projection &p_projection, const Vector2 &p_shift, const Size2i &p_size, float *r_info) {
 	r_info[0] = -2.0f / (p_size.x * p_projection.columns[0][0]);
 	r_info[1] = -2.0f / (p_size.y * p_projection.columns[1][1]);
-	r_info[2] = (1.0f - p_projection.columns[2][0]) / p_projection.columns[0][0];
-	r_info[3] = (1.0f + p_projection.columns[2][1]) / p_projection.columns[1][1];
+	r_info[2] = (1.0f - p_projection.columns[2][0]) / p_projection.columns[0][0] - p_shift.x * r_info[0];
+	r_info[3] = (1.0f + p_projection.columns[2][1]) / p_projection.columns[1][1] - p_shift.y * r_info[1];
 }
 
 } // namespace
@@ -7242,10 +7246,11 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 
 	const Transform3D cam_transform = scene->get_cam_transform();
 	// The raw projection, as Godot's own GI step uses it: get_cam_projection() already has the depth correction (and TAA
-	// jitter) applied, which the depth linearisation below doesn't expect.
+	// jitter) applied, which the depth linearisation below doesn't expect. The jitter goes into projection_info.
 	const RenderSceneDataRD *scene_rd = Object::cast_to<RenderSceneDataRD>(scene);
 	ERR_FAIL_NULL(scene_rd);
 	const Projection projection = scene_rd->cam_projection;
+	const Vector2 shift = scene_rd->taa_jitter * Vector2(size) * 0.5f;
 	v.still_frames++;
 	if (v.have_history && (cam_transform != v.prev_cam_transform || projection != v.prev_projection)) {
 		unsettle();
@@ -7254,13 +7259,16 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	if (!v.have_history) {
 		v.prev_cam_transform = cam_transform;
 		v.prev_projection = projection;
+		v.prev_shift = shift;
 	}
 	FrameData data = {};
 	RendererRD::MaterialStorage::store_transform(cam_transform, data.view_to_world);
 	RendererRD::MaterialStorage::store_transform(cam_transform.affine_inverse(), data.world_to_view);
 	RendererRD::MaterialStorage::store_transform(v.prev_cam_transform.affine_inverse(), data.world_to_prev_view);
-	projection_info(projection, size, data.proj_info);
-	projection_info(v.prev_projection, size, data.prev_proj_info);
+	projection_info(projection, shift, size, data.proj_info);
+	projection_info(v.prev_projection, v.prev_shift, size, data.prev_proj_info);
+	data.shift[0] = shift.x - v.prev_shift.x;
+	data.shift[1] = shift.y - v.prev_shift.y;
 	data.clip[0] = projection.get_z_near();
 	data.clip[1] = projection.get_z_far();
 	data.clip[2] = v.prev_projection.get_z_near();
@@ -8316,4 +8324,5 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	v.have_history = true;
 	v.prev_cam_transform = cam_transform;
 	v.prev_projection = projection;
+	v.prev_shift = shift;
 }

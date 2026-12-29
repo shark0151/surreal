@@ -130,6 +130,7 @@ public:
 	uint32_t history_serial = 0; // PXTGI3D::reset_history's count when this view last dropped its history
 	Transform3D prev_cam_transform;
 	Projection prev_projection;
+	Vector2 prev_shift; // projection_info's p_shift
 	float prev_exposure = 1.0f;
 	uint32_t still_frames = 0; // since the camera last moved
 	// The GI volume (PASS_VOLUME, RenderSceneBuffersRD::gi_volume): its probes' running means, and per level the
