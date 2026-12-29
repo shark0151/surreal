@@ -4092,12 +4092,14 @@ void main() {
 				// Facing the same way too: at a contact the other surface is as far away, and its shadow would bleed onto
 				// this one whenever the view moves.
 				vec3 n_before = mat3(f.world_to_prev_view) * nw;
+				vec3 at_before = view_from_linear(tc, expected, f.prev_proj_info);
 				vec3 held = vec3(0.0);
 				vec3 taken = vec3(0.0);
 				for (int k = 0; k < 4; k++) {
 					ivec2 o = ivec2(k & 1, k >> 1);
 					ivec2 t = base + o;
-					if (any(lessThan(t, ivec2(0))) || any(greaterThanEqual(t, f.sizes.xy)) || abs(h[k].a - expected) >= 0.05 * expected || dot(guide_normal(hg[k]), n_before) < 0.8) {
+					vec3 d = view_from_linear(vec2(t), h[k].a, f.prev_proj_info) - at_before;
+					if (any(lessThan(t, ivec2(0))) || any(greaterThanEqual(t, f.sizes.xy)) || abs(dot(n_before, d)) > 0.001 * expected + 0.25 * length(d) || dot(guide_normal(hg[k]), n_before) < 0.8) {
 						continue;
 					}
 					vec3 w = (o.x == 1 ? fr.x : 1.0 - fr.x) * (o.y == 1 ? fr.y : 1.0 - fr.y) * step(vec3(0.0), h[k].rgb);
@@ -4270,7 +4272,8 @@ vec3 unpack_unit(uint v) {
 	return vec3(uvec3(v, v >> 10u, v >> 20u) & 1023u) / 511.5 - 1.0;
 }
 
-// Whether the pixel at l + step lies on the surface at l (as the filter's taps must): near its plane, facing the same way.
+// Whether the pixel at l + step lies on the surface at l: near its plane, facing the same way, and no further off than the
+// depths on either side go on to (a window's frame lies close behind the wall around it).
 bool joined(ivec2 l, ivec2 step) {
 	ivec2 o = l + step;
 	float z = s_z[l.y][l.x];
@@ -4279,9 +4282,28 @@ bool joined(ivec2 l, ivec2 step) {
 		return false;
 	}
 	vec3 n = unpack_unit(s_n[l.y][l.x]);
+	vec3 no = unpack_unit(s_n[o.y][o.x]);
 	vec2 at = vec2(ivec2(gl_WorkGroupID.xy) * G - 3 + l);
 	vec3 d = view_from_linear(at + vec2(step), zo, f.proj_info) - view_from_linear(at, z, f.proj_info);
-	return abs(dot(n, d)) <= 0.003 * z + 0.05 * (abs(f.proj_info.x) * z + abs(zo - z)) && dot(unpack_unit(s_n[o.y][o.x]), n) >= 0.8;
+	float pixel = abs(f.proj_info.x) * z;
+	float away = abs(dot(n, d));
+	if (away > 0.003 * z + 0.05 * (pixel + abs(zo - z)) || dot(no, n) < 0.8) {
+		return false;
+	}
+	if (away <= 0.2 * pixel) {
+		return true;
+	}
+	// 1 / depth is linear over a flat surface.
+	ivec2 a = max(l - step, ivec2(0));
+	ivec2 b = min(o + step, ivec2(SIDE - 1));
+	float off = 1e9;
+	if (a != l && s_z[a.y][a.x] > 0.0 && dot(unpack_unit(s_n[a.y][a.x]), n) >= 0.8) {
+		off = abs(1.0 / zo + 1.0 / s_z[a.y][a.x] - 2.0 / z);
+	}
+	if (b != o && s_z[b.y][b.x] > 0.0 && dot(unpack_unit(s_n[b.y][b.x]), no) >= 0.8) {
+		off = min(off, abs(1.0 / z + 1.0 / s_z[b.y][b.x] - 2.0 / zo));
+	}
+	return off >= 1e9 || off * z * zo <= 0.5 * pixel + 0.25 * abs(zo - z);
 }
 
 // The 7 pixels around c that the joined ones through it reach (no further than 3 each way): a bit each.
