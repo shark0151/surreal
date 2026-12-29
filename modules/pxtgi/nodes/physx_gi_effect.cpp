@@ -4707,7 +4707,8 @@ void main() {
 			uint pixel_hash = hash_u(uint(px.x) | (uint(px.y) << 16u));
 			uvec2 lattice = uint(px.x) * uvec2(1174563975u, 560208790u) + uint(px.y) * uvec2(312433451u, 779305283u);
 			rng_state = pixel_hash ^ 0x632be5abu ^ hash_u(uint(thread));
-			float bright_share = bright.count > 0u && bright.total > 0.0 && f.cache.z != 0u ? 0.25 : 0.0;
+			// Not a pixel's only ray: with no cosine ray it can't tell which share of its light the sky gives.
+			float bright_share = RAYS > 1 && bright.count > 0u && bright.total > 0.0 && f.cache.z != 0u ? 0.25 : 0.0;
 			uint bright_phase = (pixel_hash >> 8u) & 3u; // which of the pixel's rays go to the bright list: every fourth
 			const int bright_before = (int(bright_phase) + 3) / 4;
 			cosine_rays -= bright_share > 0.0 ? (int(bright_phase) + RAYS + 3) / 4 - bright_before : 0;
