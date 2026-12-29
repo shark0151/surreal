@@ -85,7 +85,7 @@ class PXTGI3D : public Node3D {
 	float reflection_cutoff = 0.5f;
 	int fog_resolution = 8;
 	bool fog_traced = true;
-	int fog_steps = 5;
+	int fog_steps = 16;
 	bool fog_sun_map = true;
 	int traced_mesh_triangles = 12000;
 	float traced_mesh_full_distance = 5.0f;

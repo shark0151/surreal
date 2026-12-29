@@ -1095,21 +1095,34 @@ vec4 volumetric_fog_process(vec2 screen_uv, float z) {
 		if (weights > 1e-4) {
 			return fog_farther(sum / weights, z * weights / depths);
 		}
-		// None (an edge): those a texel further out.
+		// None (an edge): between the nearer and the farther ones a texel further out, by depth.
+		vec4 fogs[2] = vec4[](vec4(0.0), vec4(0.0));
+		vec2 sides[2] = vec2[](vec2(0.0), vec2(0.0)); // each side's weights, and depths by them
 		for (int k = 0; k < 16; k++) {
-			ivec2 o = ivec2(k & 3, k >> 2) - 1;
-			if (all(greaterThanEqual(o, ivec2(0))) && all(lessThanEqual(o, ivec2(1)))) {
-				continue;
-			}
-			ivec2 q = clamp(c + o, ivec2(0), most);
+			ivec2 q = clamp(c + ivec2(k & 3, k >> 2) - 1, ivec2(0), most);
 			float d = texelFetch(sampler2D(volumetric_fog_screen_depth, SAMPLER_NEAREST_CLAMP), q, 0).r;
-			float w = max(1.0 - abs(d * (1.0 + z * dot(slope, vec2(q) - p)) - z) / (0.1 * z + 0.05), 0.0);
-			depths += d * w;
-			sum += texelFetch(sampler2D(volumetric_fog_screen_texture, SAMPLER_NEAREST_CLAMP), q, 0) * w;
-			weights += w;
+			if (d <= 0.0) {
+				continue; // the sky
+			}
+			vec2 off = vec2(q) - p;
+			float ratio = log(d / z);
+			float w = exp(-0.5 * dot(off, off)) / (0.01 + ratio * ratio);
+			int side = d < z ? 0 : 1;
+			fogs[side] += texelFetch(sampler2D(volumetric_fog_screen_texture, SAMPLER_NEAREST_CLAMP), q, 0) * w;
+			sides[side] += vec2(1.0, d) * w;
 		}
-		if (weights > 1e-4) {
-			return fog_farther(sum / weights, z * weights / depths);
+		vec4 near = fogs[0] / max(sides[0].x, 1e-9);
+		vec4 far = fogs[1] / max(sides[1].x, 1e-9);
+		if (sides[0].x > 0.0 && sides[1].x > 0.0) {
+			float near_z = sides[0].y / sides[0].x;
+			float share = (z - near_z) / max(sides[1].y / sides[1].x - near_z, 1e-4);
+			float past = clamp(far.a / max(near.a, 1e-6), 1e-6, 1.0); // what the fog between the two lets through
+			float through = pow(past, share);
+			return vec4(mix(near.rgb, far.rgb, past < 0.999 ? (1.0 - through) / (1.0 - past) : share), near.a * through);
+		} else if (sides[0].x > 0.0) {
+			return fog_farther(near, z * sides[0].x / sides[0].y);
+		} else if (sides[1].x > 0.0) {
+			return fog_farther(far, z * sides[1].x / sides[1].y);
 		}
 	}
 	vec3 fog_pos = vec3(screen_uv, z * implementation_data.volumetric_fog_inv_length);

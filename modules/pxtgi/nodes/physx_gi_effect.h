@@ -242,7 +242,7 @@ public:
 		float reflection_cutoff = 0.5f; // rougher surfaces reflect the bounce light around them
 		bool fog_traced = true; // off: the scene's shaders draw a planet's fog themselves, without shadows in it
 		int fog_scale = 8; // a fog screen texel's side in pixels
-		int fog_steps = 5; // the most steps a fog screen texel's ray is marched in
+		int fog_steps = 16; // the most steps a fog screen texel's ray is marched in
 		bool fog_sun_map = true; // off: the fog traces the sun
 		// Reflection probes that override the GI buffers inside their box (Godot's scene shader replaces them there):
 		// world-to-local, the inner half extents where the override is whole, what they override (1 ambient, 2

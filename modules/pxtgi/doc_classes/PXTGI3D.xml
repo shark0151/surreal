@@ -51,8 +51,8 @@
 		<member name="fog_resolution" type="int" setter="set_fog_resolution" getter="get_fog_resolution" default="8">
 			The volumetric fog's resolution, as the side of the pixel square each of its rays stands for: [code]1[/code] (Full), [code]2[/code] (Half), [code]4[/code] (Quarter) or [code]8[/code] (Eighth, the default). Each such square marches one ray through the fog to the surface it shows; a filter then evens them out, and each pixel takes those on its own surface. Finer is sharper at the fog's edges (shafts, a lit doorway) and costs about four times as much per step down; coarser is cheaper and softer.
 		</member>
-		<member name="fog_steps" type="int" setter="set_fog_steps" getter="get_fog_steps" default="5">
-			The most steps a fog ray is marched in, from [code]2[/code] to [code]16[/code]; shorter rays take fewer (one per half meter). Each step takes the lights' share there (a shadow ray to each omni and spot light that lights the fog); the GI is taken once per two steps. More steps give sharper shafts along the view and cost about as much more.
+		<member name="fog_steps" type="int" setter="set_fog_steps" getter="get_fog_steps" default="16">
+			The most steps a fog ray is marched in, from [code]2[/code] to [code]16[/code]; shorter rays take fewer (one per half meter). Each step takes the lights' share there (a shadow ray to each omni and spot light that lights the fog); the GI is taken once per two steps. With fewer, fog seen past lit and shaded air in turn (a row of windows) comes out in blocks that flicker as the camera moves.
 		</member>
 		<member name="fog_sun_map" type="bool" setter="set_fog_sun_map" getter="is_fog_sun_map_enabled" default="true">
 			If [code]true[/code], the fog's sun shafts are read from a map of where the sun's light reaches, traced each frame over the 64 m around the camera (where the view sees fog). If [code]false[/code], as past the map, the fog traces a shadow ray to the sun at each step, which looks the same and takes longer. Only drawn when the sun lights the fog ([member Light3D.light_volumetric_fog_energy] above 0).
