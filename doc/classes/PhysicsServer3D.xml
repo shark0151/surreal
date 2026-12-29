@@ -1449,7 +1449,7 @@
 			<param index="0" name="space" type="RID" />
 			<param index="1" name="slot" type="int" />
 			<description>
-				Takes all bodies of the space back to a state saved with [method space_save_state], and calls their state synchronization callbacks. Returns [code]false[/code] and changes nothing if bodies, shapes or joints were added or removed since. Can only be called from the main thread, while processing physics.
+				Takes all bodies of the space back to a state saved with [method space_save_state], and calls the state synchronization callbacks of those that may have changed. Returns [code]false[/code] and changes nothing if bodies, shapes or joints were added or removed since. Can only be called from the main thread, while processing physics.
 				[b]Note:[/b] This is only supported by the Box3D physics engine. With others, this method returns [code]false[/code].
 			</description>
 		</method>

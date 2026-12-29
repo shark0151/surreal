@@ -51,6 +51,8 @@ private:
 	SelfList<Box3DBody3D>::List bodies;
 	SelfList<Box3DBody3D>::List pre_step_bodies;
 	SelfList<Box3DBody3D>::List call_queries_bodies;
+	// Whose step state isn't in `state_now` yet.
+	SelfList<Box3DBody3D>::List changed_bodies;
 
 	SelfList<Box3DJoint3D>::List dirty_joints;
 
@@ -62,7 +64,9 @@ private:
 
 	struct SavedState;
 	LocalVector<SavedState *> saved_states;
+	SavedState *state_now = nullptr;
 	Box3DWorldStates *world_states = nullptr;
+	bool body_list_changed = true;
 
 	RID rid;
 
@@ -77,6 +81,8 @@ private:
 
 	void _update_contacts();
 	void _update_contacts_batch(uint32_t p_batch, void *p_userdata);
+
+	void _update_state_now();
 
 #ifdef DEBUG_ENABLED
 	PackedVector3Array debug_contacts;
@@ -110,9 +116,14 @@ public:
 	void default_area_changed();
 
 	void add_dirty_object(SelfList<Box3DCollisionObject3D> *p_element) { dirty_objects.add(p_element); }
-	void add_body(SelfList<Box3DBody3D> *p_element) { bodies.add(p_element); }
+	void add_body(SelfList<Box3DBody3D> *p_element) {
+		bodies.add(p_element);
+		body_list_changed = true;
+	}
 	void add_pre_step_body(SelfList<Box3DBody3D> *p_element) { pre_step_bodies.add(p_element); }
 	void add_call_queries_body(SelfList<Box3DBody3D> *p_element) { call_queries_bodies.add_last(p_element); }
+	void add_changed_body(SelfList<Box3DBody3D> *p_element) { changed_bodies.add(p_element); }
+	void body_mode_changed() { body_list_changed = true; }
 	void add_dirty_joint(SelfList<Box3DJoint3D> *p_element) { dirty_joints.add_last(p_element); }
 	void body_removed(Box3DBody3D *p_body);
 	void skip_step(Box3DBody3D *p_body);

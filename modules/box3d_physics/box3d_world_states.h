@@ -43,8 +43,9 @@ Box3DWorldStates *box3d_create_world_states(b3WorldId p_world);
 void box3d_destroy_world_states(Box3DWorldStates *p_states);
 
 void box3d_save_world_state(Box3DWorldStates *p_states, int p_slot);
-// False, with the world untouched, if bodies, shapes or joints were created or destroyed since.
-bool box3d_restore_world_state(Box3DWorldStates *p_states, int p_slot);
+// False, with the world untouched, if bodies, shapes or joints were created or destroyed since. Afterwards it hands over the
+// user data of the bodies that may have changed: all but static ones and those that slept through it.
+bool box3d_restore_world_state(Box3DWorldStates *p_states, int p_slot, void (*p_body_changed)(void *p_user_data, void *p_context), void *p_context);
 // Whether the two are the same to the last bit.
 bool box3d_do_world_states_match(const Box3DWorldStates *p_states, int p_slot_a, int p_slot_b);
 

@@ -76,6 +76,7 @@ private:
 	SelfList<Box3DBody3D> space_element;
 	SelfList<Box3DBody3D> pre_step_element;
 	SelfList<Box3DBody3D> call_queries_element;
+	SelfList<Box3DBody3D> changed_element;
 
 	LocalVector<RID> exceptions;
 	LocalVector<Contact> contacts;
@@ -121,6 +122,7 @@ private:
 	float collision_priority = 1.0f;
 
 	int contact_count = 0;
+	int state_index = 0;
 
 	uint32_t locked_axes = 0;
 
@@ -259,10 +261,16 @@ public:
 	void update_contacts(LocalVector<b3ContactData> &r_buffer);
 	void call_queries();
 
+	// Has to follow every change of what's in a StepState, or saves miss it.
+	void step_state_changed();
 	void save_step_state(StepState &r_state) const;
 	void restore_step_state(const StepState &p_state);
 	// Hands the current state to the node.
 	void sync_state() { _call_query(state_sync_callback, Variant(), "state synchronization"); }
+
+	// The place in the states the space saves.
+	int get_state_index() const { return state_index; }
+	void set_state_index(int p_index) { state_index = p_index; }
 
 	Box3DPhysicsDirectBodyState3D *get_direct_state();
 

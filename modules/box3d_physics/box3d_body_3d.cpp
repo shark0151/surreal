@@ -63,7 +63,8 @@ Box3DBody3D::Box3DBody3D() :
 		Box3DCollisionObject3D(OBJECT_TYPE_BODY),
 		space_element(this),
 		pre_step_element(this),
-		call_queries_element(this) {
+		call_queries_element(this),
+		changed_element(this) {
 }
 
 Box3DBody3D::~Box3DBody3D() {
@@ -154,6 +155,9 @@ void Box3DBody3D::_space_changing() {
 	}
 	if (call_queries_element.in_list()) {
 		call_queries_element.remove_from_list();
+	}
+	if (changed_element.in_list()) {
+		changed_element.remove_from_list();
 	}
 	contact_count = 0;
 }
@@ -372,6 +376,7 @@ void Box3DBody3D::_update_environment() {
 	}
 
 	total_gravity *= gravity_scale;
+	step_state_changed();
 	total_linear_damp = linear_damp_mode == PS3DE::BODY_DAMP_MODE_REPLACE ? linear_damp : total_linear_damp + linear_damp;
 	total_angular_damp = angular_damp_mode == PS3DE::BODY_DAMP_MODE_REPLACE ? angular_damp : total_angular_damp + angular_damp;
 
@@ -527,6 +532,7 @@ void Box3DBody3D::set_transform(Transform3D p_transform) {
 		// The body moves there during the next step, so that it pushes what's in the way.
 		kinematic_target = p_transform;
 		has_kinematic_target = true;
+		step_state_changed();
 		_update_pre_step();
 	} else {
 		const b3WorldTransform transform = to_box3d_world(p_transform);
@@ -736,6 +742,7 @@ void Box3DBody3D::set_linear_velocity(const Vector3 &p_velocity) {
 			return;
 		}
 		linear_surface_velocity = p_velocity;
+		step_state_changed();
 		_update_material();
 		wake_up();
 	} else if (!in_space()) {
@@ -756,6 +763,7 @@ void Box3DBody3D::set_angular_velocity(const Vector3 &p_velocity) {
 			WARN_PRINT_ONCE("Constant angular velocities on static and kinematic bodies are not supported when using Box3D. They won't move the bodies that touch them.");
 		}
 		angular_surface_velocity = p_velocity;
+		step_state_changed();
 	} else if (!in_space()) {
 		detached_angular_velocity = p_velocity;
 	} else {
@@ -797,6 +805,7 @@ void Box3DBody3D::set_max_contacts_reported(int p_count) {
 	if ((int)contacts.size() != p_count) {
 		contacts.resize(p_count);
 		contact_count = MIN(contact_count, p_count);
+		step_state_changed();
 		wake_up();
 	}
 }
@@ -873,6 +882,7 @@ void Box3DBody3D::add_constant_torque(const Vector3 &p_torque) {
 void Box3DBody3D::set_constant_force(const Vector3 &p_force) {
 	if (constant_force != p_force) {
 		constant_force = p_force;
+		step_state_changed();
 		_update_pre_step();
 		wake_up();
 	}
@@ -881,6 +891,7 @@ void Box3DBody3D::set_constant_force(const Vector3 &p_force) {
 void Box3DBody3D::set_constant_torque(const Vector3 &p_torque) {
 	if (constant_torque != p_torque) {
 		constant_torque = p_torque;
+		step_state_changed();
 		_update_pre_step();
 		wake_up();
 	}
@@ -945,6 +956,7 @@ void Box3DBody3D::pre_step(float p_step) {
 			b3Body_SetLinearVelocity(body_id, b3Vec3_zero);
 			b3Body_SetAngularVelocity(body_id, b3Vec3_zero);
 			has_kinematic_target = false;
+			step_state_changed();
 			_update_pre_step();
 		} else {
 			b3Body_SetTargetTransform(body_id, target, p_step, true);
@@ -1048,6 +1060,12 @@ bool Box3DBody3D::StepState::matches(const StepState &p_other) const {
 	return kinematic_target == p_other.kinematic_target && linear_surface_velocity == p_other.linear_surface_velocity && angular_surface_velocity == p_other.angular_surface_velocity && constant_force == p_other.constant_force && constant_torque == p_other.constant_torque && total_gravity == p_other.total_gravity && mode == p_other.mode && friction == p_other.friction && has_kinematic_target == p_other.has_kinematic_target;
 }
 
+void Box3DBody3D::step_state_changed() {
+	if (in_space() && !changed_element.in_list()) {
+		space->add_changed_body(&changed_element);
+	}
+}
+
 void Box3DBody3D::save_step_state(StepState &r_state) const {
 	r_state.contacts.resize(contact_count);
 	for (int i = 0; i < contact_count; i++) {
@@ -1068,6 +1086,9 @@ void Box3DBody3D::restore_step_state(const StepState &p_state) {
 	contact_count = MIN(p_state.contacts.size(), contacts.size());
 	for (int i = 0; i < contact_count; i++) {
 		contacts[i] = p_state.contacts[i];
+	}
+	if (contact_count < (int)p_state.contacts.size()) {
+		step_state_changed(); // It reports fewer by now.
 	}
 	kinematic_target = p_state.kinematic_target;
 	linear_surface_velocity = p_state.linear_surface_velocity;
@@ -1106,6 +1127,7 @@ void Box3DBody3D::set_mode(PS3DE::BodyMode p_mode) {
 		return;
 	}
 
+	space->body_mode_changed();
 	if (!is_rigid()) {
 		b3Body_SetLinearVelocity(body_id, b3Vec3_zero);
 		b3Body_SetAngularVelocity(body_id, b3Vec3_zero);
@@ -1154,6 +1176,7 @@ void Box3DBody3D::set_bounce(float p_bounce) {
 void Box3DBody3D::set_friction(float p_friction) {
 	if (p_friction != friction) {
 		friction = p_friction;
+		step_state_changed();
 		_update_material();
 	}
 }

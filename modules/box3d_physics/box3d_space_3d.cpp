@@ -114,6 +114,9 @@ Box3DSpace3D::~Box3DSpace3D() {
 	for (SavedState *state : saved_states) {
 		memdelete(state);
 	}
+	if (state_now != nullptr) {
+		memdelete(state_now);
+	}
 	box3d_destroy_world_states(world_states);
 	if (direct_state != nullptr) {
 		memdelete(direct_state);
@@ -186,6 +189,7 @@ void Box3DSpace3D::body_removed(Box3DBody3D *p_body) {
 		area->object_removed(p_body);
 	}
 	skipping_bodies.erase(p_body);
+	body_list_changed = true;
 }
 
 void Box3DSpace3D::skip_step(Box3DBody3D *p_body) {
@@ -296,6 +300,7 @@ void Box3DSpace3D::step(float p_step) {
 		// One that sat this step out still reports the contacts of the step before.
 		if (body->reports_contacts() && !skipping_bodies.has(body)) {
 			contact_bodies.push_back(body);
+			body->step_state_changed();
 		}
 	}
 	skipping_bodies.clear();
@@ -329,18 +334,97 @@ void Box3DSpace3D::call_queries() {
 }
 
 struct Box3DSpace3D::SavedState {
+	// Shared by all the saves it's the same in.
+	struct BodyState {
+		Box3DBody3D::StepState state;
+		int references = 0;
+	};
+
 	// All but static ones.
 	LocalVector<Box3DBody3D *> bodies;
-	LocalVector<Box3DBody3D::StepState> body_states;
+	LocalVector<BodyState *> body_states;
 	LocalVector<Box3DBody3D *> skipping_bodies;
+	// Those with the same version have the same bodies, in the same modes.
+	uint64_t bodies_version = 0;
+
+	void set_body_state(uint32_t p_index, BodyState *p_state) {
+		BodyState *&place = body_states[p_index];
+		if (place == p_state) {
+			return;
+		}
+		if (p_state != nullptr) {
+			p_state->references++;
+		}
+		if (place != nullptr && --place->references == 0) {
+			memdelete(place);
+		}
+		place = p_state;
+	}
+
+	void set_bodies(const LocalVector<Box3DBody3D *> &p_bodies, uint64_t p_version) {
+		for (uint32_t i = 0; i < body_states.size(); i++) {
+			set_body_state(i, nullptr);
+		}
+		bodies = p_bodies;
+		bodies_version = p_version;
+		body_states.clear();
+		body_states.resize_initialized(bodies.size());
+	}
+
+	bool has_same_bodies(const SavedState &p_other) const {
+		if (bodies_version == p_other.bodies_version) {
+			return true;
+		}
+		if (bodies.size() != p_other.bodies.size()) {
+			return false;
+		}
+		for (uint32_t i = 0; i < bodies.size(); i++) {
+			if (bodies[i] != p_other.bodies[i] || body_states[i]->state.mode != p_other.body_states[i]->state.mode) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	~SavedState() { set_bodies(LocalVector<Box3DBody3D *>(), 0); }
 };
 
-void Box3DSpace3D::save_state(int p_slot) {
+// Brings it up to date with what changed since the last save.
+void Box3DSpace3D::_update_state_now() {
 	commit_shapes();
 	while (dirty_joints.first() != nullptr) {
 		dirty_joints.first()->self()->commit();
 	}
 
+	if (state_now == nullptr) {
+		state_now = memnew(SavedState);
+	}
+	if (body_list_changed) {
+		body_list_changed = false;
+		LocalVector<Box3DBody3D *> state_bodies;
+		for (SelfList<Box3DBody3D> *E = bodies.first(); E != nullptr; E = E->next()) {
+			if (!E->self()->is_static()) {
+				E->self()->set_state_index(state_bodies.size());
+				E->self()->step_state_changed();
+				state_bodies.push_back(E->self());
+			}
+		}
+		state_now->set_bodies(state_bodies, state_now->bodies_version + 1);
+	}
+	while (changed_bodies.first() != nullptr) {
+		Box3DBody3D *body = changed_bodies.first()->self();
+		changed_bodies.first()->remove_from_list();
+		if (!body->is_static()) {
+			SavedState::BodyState *body_state = memnew(SavedState::BodyState);
+			body->save_step_state(body_state->state);
+			state_now->set_body_state(body->get_state_index(), body_state);
+		}
+	}
+	state_now->skipping_bodies = skipping_bodies;
+}
+
+void Box3DSpace3D::save_state(int p_slot) {
+	_update_state_now();
 	if (world_states == nullptr) {
 		world_states = box3d_create_world_states(world_id);
 	}
@@ -350,15 +434,11 @@ void Box3DSpace3D::save_state(int p_slot) {
 		saved_states.push_back(memnew(SavedState));
 	}
 	SavedState &state = *saved_states[p_slot];
-	state.bodies.clear();
-	for (SelfList<Box3DBody3D> *E = bodies.first(); E != nullptr; E = E->next()) {
-		if (!E->self()->is_static()) {
-			state.bodies.push_back(E->self());
-		}
+	if (state.bodies_version != state_now->bodies_version) {
+		state.set_bodies(state_now->bodies, state_now->bodies_version);
 	}
-	state.body_states.resize(state.bodies.size());
 	for (uint32_t i = 0; i < state.bodies.size(); i++) {
-		state.bodies[i]->save_step_state(state.body_states[i]);
+		state.set_body_state(i, state_now->body_states[i]);
 	}
 	state.skipping_bodies = skipping_bodies;
 }
@@ -367,32 +447,38 @@ bool Box3DSpace3D::restore_state(int p_slot) {
 	if (p_slot >= (int)saved_states.size()) {
 		return false;
 	}
-	commit_shapes();
-	while (dirty_joints.first() != nullptr) {
-		dirty_joints.first()->self()->commit();
-	}
+	_update_state_now();
 
 	const SavedState &state = *saved_states[p_slot];
-	uint32_t matching = 0;
-	for (SelfList<Box3DBody3D> *E = bodies.first(); E != nullptr; E = E->next()) {
-		if (E->self()->is_static()) {
-			continue;
-		}
-		if (matching == state.bodies.size() || state.bodies[matching] != E->self() || state.body_states[matching].mode != E->self()->get_mode()) {
-			return false;
-		}
-		matching++;
+	if (!state.has_same_bodies(*state_now)) {
+		return false;
 	}
-	if (matching != state.bodies.size() || !box3d_restore_world_state(world_states, p_slot)) {
+
+	LocalVector<bool> changed;
+	changed.resize_initialized(state.bodies.size());
+	const auto body_changed = [](void *p_user_data, void *p_context) {
+		// The anchor has no object, and areas aren't bodies.
+		const Box3DBody3D *body = p_user_data != nullptr ? static_cast<Box3DCollisionObject3D *>(p_user_data)->as_body() : nullptr;
+		if (body != nullptr && !body->is_static()) {
+			(*static_cast<LocalVector<bool> *>(p_context))[body->get_state_index()] = true;
+		}
+	};
+	if (!box3d_restore_world_state(world_states, p_slot, body_changed, &changed)) {
 		return false;
 	}
 
 	for (uint32_t i = 0; i < state.bodies.size(); i++) {
-		state.bodies[i]->restore_step_state(state.body_states[i]);
+		if (state_now->body_states[i] != state.body_states[i]) {
+			state.bodies[i]->restore_step_state(state.body_states[i]->state);
+			state_now->set_body_state(i, state.body_states[i]);
+			changed[i] = true;
+		}
 	}
 	skipping_bodies = state.skipping_bodies;
-	for (Box3DBody3D *body : state.bodies) {
-		body->sync_state();
+	for (uint32_t i = 0; i < state.bodies.size(); i++) {
+		if (changed[i]) {
+			state.bodies[i]->sync_state();
+		}
 	}
 	return true;
 }
@@ -403,11 +489,11 @@ bool Box3DSpace3D::do_states_match(int p_slot_a, int p_slot_b) const {
 	}
 	const SavedState &a = *saved_states[p_slot_a];
 	const SavedState &b = *saved_states[p_slot_b];
-	if (a.bodies.size() != b.bodies.size() || a.skipping_bodies.size() != b.skipping_bodies.size()) {
+	if (!a.has_same_bodies(b) || a.skipping_bodies.size() != b.skipping_bodies.size()) {
 		return false;
 	}
 	for (uint32_t i = 0; i < a.bodies.size(); i++) {
-		if (a.bodies[i] != b.bodies[i] || !a.body_states[i].matches(b.body_states[i])) {
+		if (a.body_states[i] != b.body_states[i] && !a.body_states[i]->state.matches(b.body_states[i]->state)) {
 			return false;
 		}
 	}
