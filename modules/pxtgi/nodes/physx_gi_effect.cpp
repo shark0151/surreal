@@ -4021,6 +4021,7 @@ layout(rgba16f, set = 0, binding = 3) uniform restrict writeonly image2D light_o
 layout(r8, set = 0, binding = 18) uniform restrict writeonly image2D age_out; // as PASS_PT_HOLD's
 layout(rgba16f, set = 0, binding = 19) uniform restrict writeonly image2D nee_out; // as PASS_PT_HOLD's
 layout(rgba16f, set = 0, binding = 23) uniform restrict writeonly image2D slope_out;
+layout(rg16f, set = 0, binding = 27) uniform restrict writeonly image2D spread_out; // as PASS_PT_HOLD's
 layout(set = 0, binding = 21) uniform sampler2D velocity_tex;
 layout(push_constant, std430) uniform Params {
 	ivec4 pt; // x: the view's frame count, y: update_fraction, z: velocity_tex is valid, w: how much of a pixel's light its
@@ -4060,6 +4061,7 @@ shared vec3 part_bounced[LANES];
 // alone. Summed here, not in registers: those would be kept through every tree walk.
 shared vec4 part_slope[LANES];
 shared vec2 part_lean[LANES];
+shared vec2 part_spread[LANES]; // the rays' brightness summed, and squared (the sky's for the misses)
 
 const vec3 LUM = vec3(0.2126, 0.7152, 0.0722);
 
@@ -4103,6 +4105,7 @@ void main() {
 	mat2x3 tb = mat2x3(0.0);
 	part_slope[lane] = vec4(0.0);
 	part_lean[lane] = vec2(0.0);
+	part_spread[lane] = vec2(0.0);
 	vec3 nearby = vec3(0.0); // their mean direction / hit distance: the side the near hits lie on
 	if (depth > 0.0) {
 		vec3 p = view_from_pixel(vec2(fp), depth, f.proj_info, f.clip.x, f.clip.y);
@@ -4151,6 +4154,8 @@ void main() {
 						vec3 fog = fog_over(x, dir, through) * (float(RAYS) / float(cosine_rays));
 						light.rgb += fog;
 						light.a += through;
+						float sky = dot(background_light(dir) * through + fog, LUM);
+						part_spread[lane] += vec2(sky, sky * sky);
 						part_slope[lane] += slope_of(dir, xn, tb).xyxy * vec2(dot(fog, LUM), through).xxyy;
 					}
 					continue;
@@ -4173,6 +4178,8 @@ void main() {
 						}
 					}
 					light.rgb += seen * w;
+					float y = dot(seen, LUM) * w;
+					part_spread[lane] += vec2(y, y * y);
 					part_slope[lane].xy += slope_of(dir, xn, tb) * (dot(seen, LUM) * w);
 				}
 			}
@@ -4188,6 +4195,7 @@ void main() {
 	vec4 near = vec4(0.0);
 	vec4 slope = vec4(0.0);
 	vec2 rays_lean = vec2(0.0);
+	vec2 spread = vec2(0.0);
 	shorts = 0.0;
 	glow = false;
 	rng_state = hash_u(uint(px.x) | (uint(px.y) << 16u)) ^ 0x3c6ef372u; // the same for all its threads
@@ -4197,6 +4205,7 @@ void main() {
 		near += part_near[at];
 		slope += part_slope[at];
 		rays_lean += part_lean[at];
+		spread += part_spread[at];
 		glow = glow || part_n[at].w > 0.0;
 		// One of the short hits, by chance, takes the emissives' and the sky's light for all.
 		shorts += part_pos[at].w;
@@ -4272,6 +4281,7 @@ void main() {
 	imageStore(slope_out, px, slope);
 	imageStore(light_out, px, round_hits(light));
 	imageStore(nee_out, px, near);
+	imageStore(spread_out, px, vec4(min(vec2(spread.x, sqrt(spread.y * float(RAYS))) / float(RAYS), vec2(65000.0)), 0.0, 0.0));
 	imageStore(age_out, px, vec4(glow ? 128.0 / 255.0 : 0.0));
 }
 )",
@@ -4291,6 +4301,8 @@ layout(set = 0, binding = 2) uniform sampler2D light_tex;
 layout(rgba32f, set = 0, binding = 3) uniform restrict writeonly image2D light_out;
 layout(set = 0, binding = 4) uniform sampler2D age_tex; // 128 and up: the light took an emitter's glow
 layout(set = 0, binding = 5) uniform sampler2D nee_tex; // as PASS_PT_HOLD's
+layout(set = 0, binding = 27) uniform sampler2D spread_tex; // as PASS_PT_HOLD's
+layout(set = 0, binding = 28) uniform sampler2D surface_tex; // PASS_PT_HOLD's surface_out
 layout(rgba16f, set = 0, binding = 6) uniform restrict writeonly image2D guide_out; // depth, normal, reach
 layout(set = 0, binding = 7) uniform sampler2D older_tex; // the trace before (a < 0: none)
 layout(set = 0, binding = 8) uniform sampler2D slope_tex;
@@ -4302,6 +4314,8 @@ layout(push_constant, std430) uniform Params {
 pc;
 
 const vec3 LUM = vec3(0.2126, 0.7152, 0.0722);
+const float NOISE = 0.1; // of the light
+const float WIDEST = 8.0; // texels: the filter's passes go no further
 
 // A pixel's light, faded from its trace before to its latest over the frames the latest is held: each trace swaps in
 // gradually instead of at once (a still view averages the last update_fraction frames' light).
@@ -4392,6 +4406,32 @@ void main() {
 	vec3 gp = view_from_pixel(vec2(fp), depth, f.proj_info, f.clip.x, f.clip.y);
 	vec3 gn = surface_normal(depth_tex, fp, depth, gp, normalize(texelFetch(normal_tex, fp, 0).xyz * 2.0 - 1.0));
 	float reach = float(pc.cap.x) / 1000.0 * min(1.0 / max(nee.a, 0.02), 50.0);
+	// Light few rays carry (a window far off in a dark room) needs more of them averaged than its near hits' reach takes
+	// in: as far as brings the noise down to NOISE, by how unevenly the rays around share the light.
+	float texel = abs(f.proj_info.x) * -gp.z * float(f.sizes.x / f.sizes.z);
+	if (depth > 0.0 && reach < WIDEST * texel) {
+		vec3 xn = mat3(f.view_to_world) * gn;
+		vec2 pool = vec2(0.0); // the means, the mean squares
+		float count = 0.0;
+		for (int k = 0; k < 25; k++) {
+			ivec2 q = px + ivec2(k % 5 - 2, k / 5 - 2) * 2;
+			if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, f.sizes.zw))) {
+				continue;
+			}
+			vec2 dn = texelFetch(surface_tex, q, 0).rg;
+			if (dn.y < 1.0 || dot(unpack_normal(dn.y), xn) < 0.9 || abs(dot(gn, view_from_linear(vec2(frame_pixel(q, f.sizes.zw)), dn.x, f.proj_info) - gp)) > 0.02 + 0.01 * dn.x) {
+				continue;
+			}
+			vec2 m = texelFetch(spread_tex, q, 0).rg;
+			pool += vec2(m.x, m.y * m.y);
+			count += m.y > 0.0 ? 1.0 : 0.0;
+		}
+		if (pool.x > 0.0) {
+			float noise = sqrt(max(pool.y * count / (pool.x * pool.x) - 1.0, 0.0) / f.cache.w); // a texel's
+			// A Gaussian of width w averages 4 pi w^2 texels.
+			reach = max(reach, min(noise / NOISE * 0.282, WIDEST) * texel);
+		}
+	}
 	imageStore(guide_out, px, depth > 0.0 ? vec4(-gp.z, oct_encode(gn), age >= 255.0 ? -1.0 : reach) : vec4(0.0));
 	imageStore(light_out, px, age >= 255.0 ? vec4(0.0, 0.0, 0.0, -1.0) : light); // a < 0: none yet
 	mat2x3 was = slope_axes(normalize(mat3(f.view_to_world) * gn));
@@ -4416,6 +4456,9 @@ layout(r8, set = 0, binding = 5) uniform restrict writeonly image2D age_out; // 
 layout(rgba16f, set = 0, binding = 6) uniform restrict writeonly image2D nee_out; // rgb: the rays' mean direction / hit distance (world), a: their mean 1 / hit distance
 layout(set = 0, binding = 7) uniform sampler2D prev_light;
 layout(set = 0, binding = 11) uniform sampler2D prev_nee;
+// The rays' mean brightness and the root of their mean squared: the further apart, the fewer of them carry the light.
+layout(set = 0, binding = 27) uniform sampler2D prev_spread;
+layout(rg16f, set = 0, binding = 28) uniform restrict writeonly image2D spread_out;
 layout(set = 0, binding = 8) uniform sampler2D prev_surface;
 layout(set = 0, binding = 10) uniform sampler2D prev_age;
 layout(set = 0, binding = 12) uniform sampler2D velocity_tex;
@@ -4468,6 +4511,7 @@ void main() {
 			imageStore(light_out, px, vec4(0.0));
 			imageStore(slope_out, px, vec4(0.0));
 			imageStore(nee_out, px, vec4(0.0));
+			imageStore(spread_out, px, vec4(0.0));
 			imageStore(age_out, px, vec4(1.0));
 		}
 		return;
@@ -4479,6 +4523,7 @@ void main() {
 	imageStore(surface_out, px, vec4(-p.z, pack_normal(xn), 0.0, 0.0));
 	vec4 light = vec4(0.0);
 	vec4 nee = vec4(0.0);
+	vec2 spread = vec2(0.0);
 	vec4 slope = vec4(0.0);
 	vec4 older_slope = vec4(0.0);
 	vec4 older = vec4(0.0, 0.0, 0.0, -1.0);
@@ -4505,6 +4550,7 @@ void main() {
 			float nearest = -1.0;
 			vec4 light_sum = vec4(0.0);
 			vec4 nee_sum = vec4(0.0);
+			vec2 spread_sum = vec2(0.0);
 			vec4 older_sum = vec4(0.0);
 			vec4 slope_sum = vec4(0.0);
 			vec4 older_slope_sum = vec4(0.0);
@@ -4535,6 +4581,7 @@ void main() {
 				}
 				light_sum += lt * w;
 				nee_sum += texelFetch(prev_nee, t, 0) * w;
+				spread_sum += texelFetch(prev_spread, t, 0).rg * w;
 				weights += w;
 				if (ot.a >= 0.0) {
 					older_sum += ot * w;
@@ -4553,6 +4600,7 @@ void main() {
 				light = light_sum / weights;
 				light.rgb *= f.exposed.x;
 				nee = nee_sum / weights;
+				spread = spread_sum / weights * f.exposed.x;
 			}
 			// Near a body that moved lately the light changes: no fading from the trace before there (it would trail).
 			if (older_weights > 0.0 && mover_step(surface) <= 0.0) {
@@ -4571,6 +4619,7 @@ void main() {
 	imageStore(light_out, px, round_hits(light));
 	imageStore(slope_out, px, slope);
 	imageStore(nee_out, px, nee);
+	imageStore(spread_out, px, vec4(spread, 0.0, 0.0));
 	imageStore(age_out, px, vec4((age + glow) / 255.0));
 	if (age >= 255.0) {
 		list_fresh(px);
@@ -6068,7 +6117,7 @@ void PhysXGIView::free_data() {
 	if (rd == nullptr) {
 		return;
 	}
-	for (RID *r : { &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &filtered[0], &filtered[1], &guide, &fill_reach, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &front_reflect_trace, &front_reflect_accum[0], &front_reflect_accum[1], &front_reflect_depth[0], &front_reflect_depth[1], &front_reflect_filtered[0], &front_reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &reference_reflect_sum, &shadow_raw, &shadow_sums, &shadow_guide[0], &shadow_guide[1], &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1], &pt_older[0], &pt_older[1], &pt_slope[0], &pt_slope[1], &pt_older_slope[0], &pt_older_slope[1], &filtered_slope[0], &filtered_slope[1], &volume_probes, &volume_pasts, &volume_light[0], &volume_light[1], &volume_light[2], &volume_direction[0], &volume_direction[1], &volume_direction[2], &volume_shadow[0], &volume_shadow[1], &volume_shadow[2], &volume_reach[0], &volume_reach[1], &volume_reach[2], &volume_filtered[0], &volume_filtered[1], &volume_filtered[2], &volume_filtered[3], &volume_filtered[4], &volume_filtered[5], &fresh, &fresh_head, &fog_raw, &fog_screen[0], &fog_screen[1], &fog_depth[0], &fog_depth[1], &fog_map_raw, &fog_map, &sun_map, &reflect_reach, &reflect_fog, &reflect_fog_depth, &front_reflect_reach, &front_reflect_fog, &front_reflect_fog_depth }) {
+	for (RID *r : { &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &filtered[0], &filtered[1], &guide, &fill_reach, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_depth[0], &reflect_depth[1], &reflect_filtered[0], &reflect_filtered[1], &front_reflect_trace, &front_reflect_accum[0], &front_reflect_accum[1], &front_reflect_depth[0], &front_reflect_depth[1], &front_reflect_filtered[0], &front_reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &reference_reflect_sum, &shadow_raw, &shadow_sums, &shadow_guide[0], &shadow_guide[1], &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1], &pt_older[0], &pt_older[1], &pt_slope[0], &pt_slope[1], &pt_older_slope[0], &pt_older_slope[1], &filtered_slope[0], &filtered_slope[1], &volume_probes, &volume_pasts, &volume_light[0], &volume_light[1], &volume_light[2], &volume_direction[0], &volume_direction[1], &volume_direction[2], &volume_shadow[0], &volume_shadow[1], &volume_shadow[2], &volume_reach[0], &volume_reach[1], &volume_reach[2], &volume_filtered[0], &volume_filtered[1], &volume_filtered[2], &volume_filtered[3], &volume_filtered[4], &volume_filtered[5], &fresh, &fresh_head, &pt_spread[0], &pt_spread[1], &fog_raw, &fog_screen[0], &fog_screen[1], &fog_depth[0], &fog_depth[1], &fog_map_raw, &fog_map, &sun_map, &reflect_reach, &reflect_fog, &reflect_fog_depth, &front_reflect_reach, &front_reflect_fog, &front_reflect_fog_depth }) {
 		if (r->is_valid()) {
 			rd->free_rid(*r);
 			*r = RID();
@@ -6105,6 +6154,11 @@ void PhysXGIView::ensure(RenderingDevice *p_rd, const Size2i &p_frame, int p_tra
 		filtered_slope[i] = p_rd->texture_create(tf, RD::TextureView());
 	}
 	guide = p_rd->texture_create(tf, RD::TextureView());
+	tf.format = RD::DATA_FORMAT_R16G16_SFLOAT;
+	for (int i = 0; i < 2; i++) {
+		pt_spread[i] = p_rd->texture_create(tf, RD::TextureView());
+		p_rd->texture_clear(pt_spread[i], Color(0, 0, 0, 0), 0, 1, 0, 1);
+	}
 	{
 		Vector<uint8_t> head;
 		head.resize(8 * sizeof(uint32_t));
@@ -7141,8 +7195,8 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			pt[4] = pt[5] = 1;
 			pt[6] = pt[7] = 0;
 		}
-		_dispatch(STAGE_CACHE, PASS_PT_HOLD, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.accum_depth[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.pt_age[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, v.pt_nee[v.current]), sampled(7, nearest_sampler, v.accum[prev]), sampled(8, nearest_sampler, v.accum_depth[prev]), sampled(10, nearest_sampler, v.pt_age[prev]), sampled(11, nearest_sampler, v.pt_nee[prev]), sampled(12, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(13, nearest_sampler, v.pt_older[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 14, v.pt_older[v.current]), sampled(15, nearest_sampler, v.pt_slope[prev]), sampled(16, nearest_sampler, v.pt_older_slope[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 17, v.pt_slope[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 18, v.pt_older_slope[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 24, v.fresh), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 25, v.fresh_head) }, v.trace_size, pt, sizeof(pt));
-		const Vector<RD::Uniform> trace_uniforms = { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 18, v.pt_age[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 19, v.pt_nee[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 23, v.pt_slope[v.current]), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, bright_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 24, v.fresh) };
+		_dispatch(STAGE_CACHE, PASS_PT_HOLD, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.accum_depth[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.pt_age[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, v.pt_nee[v.current]), sampled(7, nearest_sampler, v.accum[prev]), sampled(8, nearest_sampler, v.accum_depth[prev]), sampled(10, nearest_sampler, v.pt_age[prev]), sampled(11, nearest_sampler, v.pt_nee[prev]), sampled(12, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(13, nearest_sampler, v.pt_older[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 14, v.pt_older[v.current]), sampled(15, nearest_sampler, v.pt_slope[prev]), sampled(16, nearest_sampler, v.pt_older_slope[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 17, v.pt_slope[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 18, v.pt_older_slope[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 24, v.fresh), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 25, v.fresh_head), sampled(27, nearest_sampler, v.pt_spread[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 28, v.pt_spread[v.current]) }, v.trace_size, pt, sizeof(pt));
+		const Vector<RD::Uniform> trace_uniforms = { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 18, v.pt_age[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 19, v.pt_nee[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 23, v.pt_slope[v.current]), sampled(21, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(22, nearest_sampler, v.unlit[prev]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, bright_cells), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 24, v.fresh), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 27, v.pt_spread[v.current]) };
 		_dispatch(STAGE_TRACE, PASS_PT_TRACE, trace_uniforms, Size2i((v.trace_size.x + pt[4] - 1) / pt[4], (v.trace_size.y + pt[5] - 1) / pt[5]) * PT_SPLIT, pt, sizeof(pt));
 		if (pt[4] * pt[5] > 1) {
 			// And the texels PASS_PT_HOLD found just uncovered, which would wait for their turn dark or smeared.
@@ -7157,7 +7211,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		// A pixel whose rays found a small bright spot can't stand out of its neighbors. y: the filter's reach per meter
 		// of hit distance.
 		const int32_t cap[4] = { (int32_t)Math::round(250.0f * s.filter_width), pt[1], share, 0 };
-		_dispatch(STAGE_FILTER, PASS_CAP, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, nearest_sampler, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.filtered[1]), sampled(4, nearest_sampler, v.pt_age[v.current]), sampled(5, nearest_sampler, v.pt_nee[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, v.guide), sampled(7, nearest_sampler, v.pt_older[v.current]), sampled(8, nearest_sampler, v.pt_slope[v.current]), sampled(10, nearest_sampler, v.pt_older_slope[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 11, v.filtered_slope[1]) }, v.trace_size, cap, sizeof(cap));
+		_dispatch(STAGE_FILTER, PASS_CAP, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, nearest_sampler, v.accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.filtered[1]), sampled(4, nearest_sampler, v.pt_age[v.current]), sampled(5, nearest_sampler, v.pt_nee[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, v.guide), sampled(7, nearest_sampler, v.pt_older[v.current]), sampled(8, nearest_sampler, v.pt_slope[v.current]), sampled(10, nearest_sampler, v.pt_older_slope[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 11, v.filtered_slope[1]), sampled(27, nearest_sampler, v.pt_spread[v.current]), sampled(28, nearest_sampler, v.accum_depth[v.current]) }, v.trace_size, cap, sizeof(cap));
 		// The spatial filter: a pass along contacts, then four passes, the taps 1 to 8 pixels apart (a fifth smooths little
 		// more and blurs contacts). Off, one still fills the pixels without light.
 		light_in = v.filtered[1];

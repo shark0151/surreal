@@ -90,6 +90,7 @@ public:
 	static constexpr int FRESH_SHARE = 32;
 	RID fresh;
 	RID fresh_head;
+	RID pt_spread[2]; // trace size: how unevenly the light is shared among the rays (PASS_PT_HOLD)
 	RID shadow_raw; // frame size, a layer per soft light: the shadow pass's samples
 	RID shadow_sums; // frame size, a layer per soft light: the samples summed over the 7x7 pixels around
 	RID shadow_guide[2]; // frame size: each pixel's depth and normal, packed for the shadow filter's taps and its history
