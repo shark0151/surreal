@@ -1630,7 +1630,7 @@ vec3 world_light(vec3 x, vec3 n, int hit, sampler2D depth_tex, sampler2D color_t
 	}
 #ifdef PROBE_SOURCES
 	// Off screen, a reflection probe's capture may have seen the point itself (textures and all).
-	if (sharp && probe_texture) {
+	if (sharp && mirror_like) {
 		vec3 seen;
 		if (probe_source(x, n, hit, seen)) {
 			return seen;
@@ -2241,10 +2241,10 @@ layout(set = 0, binding = 14) uniform sampler2D surface_normal_tex;
 
 #define PROBE_SOURCES
 bool probe_source(vec3 x, vec3 n, int hit, out vec3 seen);
-// Whether this texel's ray may take its colour from a probe's capture: always on mirror-like surfaces, never past
-// a roughness of 0.25 (a blurred reflection doesn't show the texture, and the line-of-sight ray costs), picked at
-// random in between so the change is a blend rather than an edge.
-bool probe_texture = false;
+// Whether this texel's ray may take its colour from a probe's capture, and isn't searched along the screen: always on
+// mirror-like surfaces, never past a roughness of 0.25 (a blurred reflection shows neither the texture nor the search's
+// errors), picked at random in between so the change is a blend rather than an edge.
+bool mirror_like = false;
 // Whether this texel's off-screen hits are lit at the point (a mirror's), or take the radiance cache's light (glossy).
 bool mirror_hit = false;
 
@@ -2328,13 +2328,16 @@ void main() {
 	const int STEPS = 32;
 	float reach = 3.0 * f.misc.y;
 	float jitter = fract(ign(vec2(px) + vec2(13.0, 101.0)) + f.misc.x * 0.6180339887);
-	probe_texture = fract(ign(vec2(px) + vec2(71.0, 29.0)) + f.misc.x * 0.3819660113) < 1.0 - smoothstep(0.15, 0.25, rough);
+	mirror_like = fract(ign(vec2(px) + vec2(71.0, 29.0)) + f.misc.x * 0.3819660113) < 1.0 - smoothstep(0.15, 0.25, rough);
 	mirror_hit = rough < 0.06;
 	vec3 light = vec3(0.0);
 	bool found = false;
 	float went = 0.0;
 	float last = 0.0;
-	for (int s = 0; s < STEPS; s++) {
+	// A mirror's rays aren't searched along the screen: it takes what it shows for thicker than it is, and a mirror shows
+	// that. The traced hit still takes its light from the screen.
+	bool search = int(f.reflect.x) < 2 || !mirror_like;
+	for (int s = 0; s < STEPS && search; s++) {
 		float along = reach * pow((float(s) + jitter) / float(STEPS), 2.0);
 		float in_front = last;
 		last = along;
@@ -2852,8 +2855,9 @@ void main() {
 		}
 	}
 	// The emissives' exact light here, each times its shadow (its own layer, or the share the shared layer finds
-	// reaching), and their reflection where the lobe is left to Godot's sky, which doesn't hold them (the rays and
-	// probes see them): added over the sky with a small alpha, as the ambient light's is.
+	// reaching), and their reflection where the lobe is left to Godot's sky, which doesn't hold them (traced rays
+	// and probes see them, and a mirror's ray that found nothing found no lamp): added over the sky with a small alpha, as the
+	// ambient light's is.
 	vec3 emitted = vec3(0.0);
 	vec3 glint = vec3(0.0);
 	if (!front && int(f.reflect.z) > 0 && (reaching > 0.0 || max(max(emissive_shadow.x, emissive_shadow.y), max(emissive_shadow.z, emissive_shadow.w)) > 0.0)) {
@@ -2863,7 +2867,8 @@ void main() {
 		vec3 rw = normalize(mat3(f.view_to_world) * reflect(view, n));
 		float a2 = max(rough * rough, 0.005);
 		a2 *= a2;
-		float sharpness = reflection.a < 0.999 ? clamp(0.5 / (a2 * max(dot(n, -view), 0.05)), 0.1, 1e5) : 0.0;
+		float unseen = mix(1.0 - reflection.a, untraced, int(f.reflect.x) >= 2 && f.counts.x > 0 ? 1.0 - smoothstep(0.15, 0.25, rough) : 0.0);
+		float sharpness = unseen > 0.001 ? clamp(0.5 / (a2 * max(dot(n, -view), 0.05)), 0.1, 1e5) : 0.0;
 		float norm = sharpness > 0.0 ? lobe_norm(sharpness) : 0.0;
 		for (int i = 0; i < int(f.reflect.z); i++) {
 			float shadow = i < int(f.shadow_lights.w) ? emissive_shadow[min(i, 3)] : reaching;
@@ -2875,7 +2880,7 @@ void main() {
 				glint += reflected * shadow;
 			}
 		}
-		glint *= (1.0 - reflection.a) * f.misc.z;
+		glint *= unseen * f.misc.z;
 	}
 	if (front) {
 		imageStore(reflection_buffer, px, to_gi_buffer(reflection));
