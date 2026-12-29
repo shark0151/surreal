@@ -5875,7 +5875,8 @@ layout(push_constant, std430) uniform Params {
 }
 pc;
 
-// How much 1 / depth grows per texel: on the side where it changes less, the one more likely on the same surface.
+// How much 1 / depth grows per texel: on the side where it changes less, the one more likely on the same surface. 0 where
+// it doesn't go on so to the next texel: a window's frame beside a far wall.
 float slope_along(ivec2 t, ivec2 o, float z) {
 	if (z <= 0.0) {
 		return 0.0;
@@ -5884,8 +5885,11 @@ float slope_along(ivec2 t, ivec2 o, float z) {
 	float after = texelFetch(fog_depth, min(t + o, pc.size.xy - 1), 0).r;
 	before = before > 0.0 ? 1.0 / z - 1.0 / before : 1e9;
 	after = after > 0.0 ? 1.0 / after - 1.0 / z : 1e9;
-	float least = abs(before) < abs(after) ? before : after;
-	return least < 1e9 ? least : 0.0;
+	bool back = abs(before) < abs(after);
+	float least = back ? before : after;
+	float beyond = texelFetch(fog_depth, clamp(back ? t - 2 * o : t + 2 * o, ivec2(0), pc.size.xy - 1), 0).r;
+	float next = 1.0 / z + (back ? -2.0 : 2.0) * least;
+	return beyond > 0.0 && abs(1.0 / beyond - next) < 0.3 * abs(least) + 0.02 / z ? least : 0.0;
 }
 
 void main() {
