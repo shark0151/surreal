@@ -2086,6 +2086,17 @@ layout(set = 0, binding = 24, std430) restrict buffer Fresh {
 fresh;
 )";
 
+// The 16x16 pixel tiles whose shadows PASS_SHADOW traces in full (from the list's start) and at a ray per 2x2 pixels (from
+// its end), as PASS_SHADOW_TILES sorts them.
+const char *SHADOW_TILES = R"(
+layout(set = 0, binding = 20, std430) restrict buffer Tiles {
+	uvec4 full; // the dispatches': y: the tiles
+	uvec4 sparse;
+	uint list[]; // x, y: 16 bits each
+}
+tiles;
+)";
+
 // Rays to the bright list's cells, weighed against cosine-weighted ones (after @BRIGHT@ and an rng()).
 const char *BRIGHT_SAMPLE = R"(
 // A point on a cell of the bright list, picked by power, then evenly over the cell's plane within it: the direction
@@ -2161,7 +2172,7 @@ float ray_weight(vec3 x, vec3 dir, vec3 n, float bright_share, vec3 h, vec3 hn, 
 }
 )";
 
-const char *SHADERS[22] = {
+const char *SHADERS[23] = {
 	// PASS_ATROUS: one pass of an edge-aware a-trous filter (3x3 taps, spaced by the pass's step) over neighbors on the
 	// same surface (the same plane, facing the same way), within a reach set by how far what lights the texel is: a
 	// fraction of its rays' harmonic mean hit distance, as an irradiance cache sizes a record's reach. Light from far away
@@ -3793,9 +3804,10 @@ layout(rg16f, set = 0, binding = 2) uniform restrict writeonly image2DArray raw_
 layout(r8, set = 0, binding = 3) uniform restrict writeonly image2DArray mask_img;
 layout(rgba16f, set = 0, binding = 8) uniform restrict writeonly image2D ambient_buffer; // the Shadow Mask debug view's
 layout(push_constant, std430) uniform Params {
-	ivec4 out_size; // xy: the GI buffer's size, z: the reference is on
+	ivec4 out_size; // xy: the GI buffer's size, z: the reference is on, w: 0 every pixel, 1 the full tiles, 2 the sparse ones
 }
 pc;
+@SHADOW_TILES@
 #define INSIDE_SHAPE
 // An any-hit ray stops at a mesh's near side, not the first triangle it tests: t is then where the blocker starts.
 #define BLOCKER_DISTANCE
@@ -3816,6 +3828,13 @@ vec3 light_xi(ivec2 px, int i) {
 
 void main() {
 	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+	bool sparse = pc.out_size.w == 2;
+	if (pc.out_size.w != 0) {
+		uint tile = tiles.list[sparse ? tiles.list.length() - 1 - int(gl_WorkGroupID.y) : int(gl_WorkGroupID.y)];
+		ivec2 within = ivec2(gl_WorkGroupID.x & 1u, gl_WorkGroupID.x >> 1u);
+		within = (sparse ? within.yx : within) * ivec2(gl_WorkGroupSize.xy) + ivec2(gl_LocalInvocationID.xy);
+		px = ivec2(tile & 0xffffu, tile >> 16u) * 16 + within * (sparse ? 2 : 1);
+	}
 	if (any(greaterThanEqual(px, f.sizes.xy))) {
 		return;
 	}
@@ -3823,6 +3842,37 @@ void main() {
 	int soft = f.shadow_lights.y;
 	float depth = texelFetch(depth_tex, px, 0).r;
 	vec4 nr = texelFetch(normal_tex, px, 0);
+	// A sparse tile's 2x2 pixels share the ray of one, another each frame.
+	ivec2 shares[3];
+	vec3 shares_n[3]; // world space; 0: no lit surface
+	if (sparse) {
+		ivec2 corner = px;
+		bool found = false;
+		for (int k = 0; k < 4; k++) {
+			int j = (k + int(f.misc.x)) & 3;
+			ivec2 q = corner + ivec2(j == 1 || j == 2, j & 1);
+			float qd = 0.0;
+			vec4 qn = vec4(0.0);
+			if (all(lessThan(q, f.sizes.xy))) {
+				qd = texelFetch(depth_tex, q, 0).r;
+				qn = texelFetch(normal_tex, q, 0);
+			}
+			bool on = qd > 0.0 && !unlit_pixel(qn.w);
+			if (k == 0 || (on && !found)) {
+				if (k > 0) {
+					shares[k - 1] = px;
+					shares_n[k - 1] = vec3(0.0);
+				}
+				px = q;
+				depth = qd;
+				nr = qn;
+				found = on;
+			} else {
+				shares[k - 1] = q;
+				shares_n[k - 1] = on ? normalize(mat3(f.view_to_world) * (qn.xyz * 2.0 - 1.0)) : vec3(0.0);
+			}
+		}
+	}
 	bool show = int(f.misc.w) == 7 && soft == 0; // with soft lights, the filter shows the mask
 	ivec2 shown = ivec2(vec2(px) * vec2(pc.out_size.xy) / vec2(f.sizes.xy));
 	// The sky, and unlit materials: no light shading reads it.
@@ -3830,6 +3880,9 @@ void main() {
 		for (int i = 0; i < count; i++) {
 			if (i < soft) {
 				imageStore(raw_img, ivec3(px, i), vec4(0.0));
+				for (int k = 0; k < 3 && sparse; k++) {
+					imageStore(raw_img, ivec3(shares[k], i), vec4(0.0));
+				}
 			} else {
 				imageStore(mask_img, ivec3(px, i), vec4(1.0));
 			}
@@ -3941,6 +3994,10 @@ void main() {
 		}
 		if (i < soft) {
 			imageStore(raw_img, ivec3(px, i), vec4(blocker, weight, 0.0, 0.0));
+			for (int k = 0; k < 3 && sparse; k++) {
+				float nl = dot(shares_n[k], l);
+				imageStore(raw_img, ivec3(shares[k], i), vec4(blocker, reached && !emissive ? max(nl, 0.0) : weight * step(1e-3, dot(shares_n[k], shares_n[k])), 0.0, 0.0));
+			}
 		} else {
 			imageStore(mask_img, ivec3(px, i), vec4(lit));
 		}
@@ -3968,6 +4025,7 @@ layout(set = 0, binding = 2) uniform sampler2DArray raw_tex; // PASS_SHADOW's sa
 layout(set = 0, binding = 7) uniform sampler2DArray sums_tex;
 layout(set = 0, binding = 10) uniform usampler2D guide_tex; // the pixels' depth and normal (pack_guide)
 layout(set = 0, binding = 11) uniform usampler2D prev_guide_tex; // last frame's
+layout(set = 0, binding = 12) uniform usampler2D kinds_tex; // what the samples of each 16x16 pixels are (PASS_SHADOW_PREFILTER)
 layout(r8, set = 0, binding = 3) uniform restrict image2DArray mask_img;
 // The last 3 frames' shadows, newest first (-1: none; the third a running mean of the older ones), and the linear depth
 // they were for; the reference's: its lit samples and its samples.
@@ -4017,9 +4075,35 @@ void main() {
 	int count = f.shadow_lights.x;
 	int soft = f.shadow_lights.y;
 	float depth = texelFetch(depth_tex, px, 0).r;
-	vec4 nr = texelFetch(normal_tex, px, 0);
 	bool show = int(f.misc.w) == 7;
 	ivec2 shown = ivec2(vec2(px) * vec2(pc.out_size.xy) / vec2(f.sizes.xy));
+	if (depth > 0.0 && pc.history.z < 0) {
+		// All lit or all blocked within 24 pixels, as most of the screen is: nothing to average.
+		vec2 corner = vec2((px - 24) >> 4) + 1.0;
+		vec2 size = vec2(textureSize(kinds_tex, 0));
+		uvec4 near = textureGather(kinds_tex, corner / size) | textureGather(kinds_tex, (corner + vec2(2.0, 0.0)) / size) | textureGather(kinds_tex, (corner + vec2(0.0, 2.0)) / size) | textureGather(kinds_tex, (corner + 2.0) / size);
+		uint kinds = near.x | near.y | near.z | near.w;
+		bool even = true;
+		for (int s = 0; s < soft; s++) {
+			uint kind = (kinds >> uint(3 * s)) & 7u;
+			even = even && (kind == 1u || kind == 4u);
+		}
+		if (even) {
+			float all_lit = 1.0;
+			float z = linear_depth(depth, f.clip.x, f.clip.y);
+			for (int s = 0; s < soft; s++) {
+				float lit = float((kinds >> uint(3 * s)) & 1u);
+				imageStore(mask_img, ivec3(px, s), vec4(lit));
+				imageStore(history_img, ivec3(px, s), vec4(lit, lit, lit, z));
+				all_lit *= lit;
+			}
+			if (show) {
+				imageStore(ambient_buffer, shown, vec4(vec3(all_lit), 1.0));
+			}
+			return;
+		}
+	}
+	vec4 nr = texelFetch(normal_tex, px, 0);
 	if (depth <= 0.0 || unlit_pixel(nr.w)) {
 		for (int s = 0; s < soft; s++) {
 			imageStore(mask_img, ivec3(px, s), vec4(1.0));
@@ -4250,6 +4334,7 @@ layout(set = 0, binding = 2) uniform sampler2DArray raw_tex; // PASS_SHADOW's sa
 // The samples' weights summed: x the lit ones', y all, z times the blocker's distance, w squared
 layout(rgba16f, set = 0, binding = 3) uniform restrict writeonly image2DArray sums_img;
 layout(r32ui, set = 0, binding = 4) uniform restrict writeonly uimage2D guide_img; // for the filter's taps
+layout(r32ui, set = 0, binding = 5) uniform restrict writeonly uimage2D kinds_img; // a texel a group: s_kinds, 3 bits a light
 
 const int G = 16; // the group's side (wider shares more of the 3 pixels around)
 const int SIDE = G + 6; // its pixels and 3 around
@@ -4442,6 +4527,13 @@ void main() {
 		if (all(lessThan(px, f.sizes.xy))) {
 			imageStore(sums_img, ivec3(px, s), sum);
 		}
+	}
+	if (li == 0) {
+		uint kinds = 0u;
+		for (int s = 0; s < soft; s++) {
+			kinds |= s_kinds[s] << uint(3 * s);
+		}
+		imageStore(kinds_img, ivec2(gl_WorkGroupID.xy), uvec4(kinds));
 	}
 }
 )",
@@ -6448,14 +6540,68 @@ void main() {
 	imageStore(looks_out, px, vec4(clamp((looks + min(seen, 1.0)) / 16.0, 0.01, 1.0)));
 }
 )",
+	// PASS_SHADOW_TILES: sorts the screen's 16x16 pixel tiles for PASS_SHADOW. Where last frame's samples there and in the
+	// tiles around were all lit or all blocked, a ray per 2x2 pixels does; it still finds a shadow that comes in.
+	R"(
+#[compute]
+#version 450
+layout(local_size_x = 8, local_size_y = @ROWS@, local_size_z = 1) in;
+@COMMON@
+@SHADOW_TILES@
+layout(set = 0, binding = 0) uniform sampler2D depth_tex;
+layout(set = 0, binding = 1) uniform sampler2D velocity_tex;
+layout(set = 0, binding = 2) uniform usampler2D kinds_tex; // last frame's, as the next
+layout(set = 0, binding = 3) uniform usampler2D prev_guide_tex;
+layout(push_constant, std430) uniform Params {
+	ivec4 info; // x: velocity_tex is valid
+}
+pc;
+
+void main() {
+	const ivec2 POINTS[5] = ivec2[](ivec2(8, 8), ivec2(1, 1), ivec2(14, 1), ivec2(1, 14), ivec2(14, 14));
+	ivec2 tile = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 last = textureSize(kinds_tex, 0) - 1;
+	if (any(greaterThan(tile, last))) {
+		return;
+	}
+	uint kinds = 0u;
+	bool known = true;
+	for (int k = 0; k < 5 && known; k++) {
+		ivec2 px = min(tile * 16 + POINTS[k], f.sizes.xy - 1);
+		float depth = texelFetch(depth_tex, px, 0).r;
+		float expected;
+		vec2 pp = prev_pixel(depth > 0.0 ? view_from_pixel(vec2(px), depth, f.proj_info, f.clip.x, f.clip.y) : view_from_linear(vec2(px), 1e4, f.proj_info), expected);
+		if (depth > 0.0 && pc.info.x != 0) {
+			pp = vec2(px) + 0.5 + texelFetch(velocity_tex, px, 0).xy * vec2(f.sizes.xy);
+		}
+		known = on_screen(pp);
+		if (known && depth > 0.0) {
+			known = abs(unpackHalf2x16(texelFetch(prev_guide_tex, ivec2(pp), 0).r).x - expected) < 0.05 * expected;
+		}
+		for (int j = 0; j < 9 && known; j++) {
+			kinds |= texelFetch(kinds_tex, clamp(ivec2(pp) / 16 + ivec2(j % 3, j / 3) - 1, ivec2(0), last), 0).r;
+		}
+	}
+	for (int s = 0; s < f.shadow_lights.y; s++) {
+		uint kind = (kinds >> uint(3 * s)) & 7u;
+		known = known && (kind & (kind - 1u)) == 0u; // one kind at most
+	}
+	uint id = uint(tile.x) | (uint(tile.y) << 16u);
+	if (known) {
+		tiles.list[tiles.list.length() - 1 - int(atomicAdd(tiles.sparse.y, 1u))] = id;
+	} else {
+		tiles.list[atomicAdd(tiles.full.y, 1u)] = id;
+	}
+}
+)",
 };
 
-const char *PASS_NAMES[22] = { "atrous", "reflect", "reflect temporal", "cache", "resolve", "reflect filter", "reference", "shadow", "shadow filter", "shadow prefilter", "bright", "pt trace", "cap", "pt hold", "volume", "fog", "fog blur", "volume filter", "along", "fog map blur", "reflect fog", "mirror" };
+const char *PASS_NAMES[23] = { "atrous", "reflect", "reflect temporal", "cache", "resolve", "reflect filter", "reference", "shadow", "shadow filter", "shadow prefilter", "bright", "pt trace", "cap", "pt hold", "volume", "fog", "fog blur", "volume filter", "along", "fog map blur", "reflect fog", "mirror", "shadow tiles" };
 
 // The rows of each pass's 8 wide groups (@ROWS@): 4 where threads take different paths (mostly the tracing ones). AMD's
 // drivers run a group of 32 as one wave of 32 rather than half of one of 64, and fewer threads wait for the longest.
 const int SUN_MAP_SIZE = 256; // the fog's sun map, texels a side
-const int GROUP_ROWS[22] = { 4, 4, 4, 4, 4, 4, 4, 4, 8, 8, 8, 4, 8, 8, 4, 8, 4, 8, 4, 8, 8, 8 };
+const int GROUP_ROWS[23] = { 4, 4, 4, 4, 4, 4, 4, 4, 8, 8, 8, 4, 8, 8, 4, 8, 4, 8, 4, 8, 8, 8, 4 };
 
 struct FrameData {
 	float view_to_world[16];
@@ -6703,7 +6849,7 @@ bool PhysXGIEffect::_ensure(RenderingDevice *p_rd) {
 			if (variant == 1) {
 				defines += "#define MESH_WALK\n";
 			}
-			const String source = String(SHADERS[i]).replace("@WORLD@", WORLD).replace("@COMMON@", defines + String(sun_planets_inc_shader_glsl) + COMMON).replace("@PLANET_FOG@", planet_fog_inc_shader_glsl).replace("@ROWS@", itos(GROUP_ROWS[i])).replace("@SUN_MAP_SIZE@", itos(SUN_MAP_SIZE)).replace("@BRIGHT@", BRIGHT).replace("@FRESH@", FRESH).replace("@BRIGHT_SAMPLE@", BRIGHT_SAMPLE).replace("@SCREEN@", SCREEN);
+			const String source = String(SHADERS[i]).replace("@WORLD@", WORLD).replace("@SHADOW_TILES@", SHADOW_TILES).replace("@COMMON@", defines + String(sun_planets_inc_shader_glsl) + COMMON).replace("@PLANET_FOG@", planet_fog_inc_shader_glsl).replace("@ROWS@", itos(GROUP_ROWS[i])).replace("@SUN_MAP_SIZE@", itos(SUN_MAP_SIZE)).replace("@BRIGHT@", BRIGHT).replace("@FRESH@", FRESH).replace("@BRIGHT_SAMPLE@", BRIGHT_SAMPLE).replace("@SCREEN@", SCREEN);
 			if (file->parse_versions_from_text(source) != OK) {
 				// A compile error comes back as a parse error: its first lines say where.
 				const String err = file->get_spirv().is_valid() ? file->get_spirv()->get_stage_compile_error(RD::SHADER_STAGE_COMPUTE).get_slicec('\n', 0) + " " + file->get_spirv()->get_stage_compile_error(RD::SHADER_STAGE_COMPUTE).get_slicec('\n', 1) : file->get_base_error();
@@ -6765,7 +6911,7 @@ void PhysXGIView::free_data() {
 	if (rd == nullptr) {
 		return;
 	}
-	for (RID *r : { &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &filtered[0], &filtered[1], &guide, &fill_reach, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_guide[0], &reflect_guide[1], &reflect_filtered[0], &reflect_filtered[1], &front_reflect_trace, &front_reflect_accum[0], &front_reflect_accum[1], &front_reflect_guide[0], &front_reflect_guide[1], &front_reflect_filtered[0], &front_reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &reference_reflect_sum, &shadow_raw, &shadow_sums, &shadow_guide[0], &shadow_guide[1], &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1], &pt_older[0], &pt_older[1], &pt_slope[0], &pt_slope[1], &pt_older_slope[0], &pt_older_slope[1], &filtered_slope[0], &filtered_slope[1], &volume_probes, &volume_pasts, &volume_light[0], &volume_light[1], &volume_light[2], &volume_direction[0], &volume_direction[1], &volume_direction[2], &volume_shadow[0], &volume_shadow[1], &volume_shadow[2], &volume_reach[0], &volume_reach[1], &volume_reach[2], &volume_filtered[0], &volume_filtered[1], &volume_filtered[2], &volume_filtered[3], &volume_filtered[4], &volume_filtered[5], &fresh, &fresh_head, &pt_spread[0], &pt_spread[1], &fog_raw, &fog_screen[0], &fog_screen[1], &fog_depth[0], &fog_depth[1], &fog_map_raw, &fog_map, &sun_map, &reflect_reach, &reflect_ray, &reflect_fog, &reflect_fog_depth, &front_reflect_reach, &front_reflect_ray, &front_reflect_fog, &front_reflect_fog_depth, &mirror[0], &mirror[1], &mirror_looks[0], &mirror_looks[1], &mirror_way, &front_mirror[0], &front_mirror[1], &front_mirror_looks[0], &front_mirror_looks[1], &front_mirror_way }) {
+	for (RID *r : { &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &filtered[0], &filtered[1], &guide, &fill_reach, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_guide[0], &reflect_guide[1], &reflect_filtered[0], &reflect_filtered[1], &front_reflect_trace, &front_reflect_accum[0], &front_reflect_accum[1], &front_reflect_guide[0], &front_reflect_guide[1], &front_reflect_filtered[0], &front_reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &reference_reflect_sum, &shadow_raw, &shadow_sums, &shadow_guide[0], &shadow_guide[1], &shadow_history[0], &shadow_history[1], &shadow_kinds, &shadow_tiles, &shadow_tiles_head, &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1], &pt_older[0], &pt_older[1], &pt_slope[0], &pt_slope[1], &pt_older_slope[0], &pt_older_slope[1], &filtered_slope[0], &filtered_slope[1], &volume_probes, &volume_pasts, &volume_light[0], &volume_light[1], &volume_light[2], &volume_direction[0], &volume_direction[1], &volume_direction[2], &volume_shadow[0], &volume_shadow[1], &volume_shadow[2], &volume_reach[0], &volume_reach[1], &volume_reach[2], &volume_filtered[0], &volume_filtered[1], &volume_filtered[2], &volume_filtered[3], &volume_filtered[4], &volume_filtered[5], &fresh, &fresh_head, &pt_spread[0], &pt_spread[1], &fog_raw, &fog_screen[0], &fog_screen[1], &fog_depth[0], &fog_depth[1], &fog_map_raw, &fog_map, &sun_map, &reflect_reach, &reflect_ray, &reflect_fog, &reflect_fog_depth, &front_reflect_reach, &front_reflect_ray, &front_reflect_fog, &front_reflect_fog_depth, &mirror[0], &mirror[1], &mirror_looks[0], &mirror_looks[1], &mirror_way, &front_mirror[0], &front_mirror[1], &front_mirror_looks[0], &front_mirror_looks[1], &front_mirror_way }) {
 		if (r->is_valid()) {
 			rd->free_rid(*r);
 			*r = RID();
@@ -7000,7 +7146,7 @@ void PhysXGIEffect::_run_dispatches(RenderingDevice *p_rd, bool p_one_by_one) {
 				p_rd->compute_list_set_push_constant(list, d->push, d->push_size);
 			}
 			if (d->args.is_valid()) {
-				p_rd->compute_list_dispatch_indirect(list, d->args, 0);
+				p_rd->compute_list_dispatch_indirect(list, d->args, d->args_offset);
 			} else {
 				p_rd->compute_list_dispatch(list, d->groups.x, d->groups.y, 1);
 			}
@@ -8021,7 +8167,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		// The soft lights' samples and filtered history: a layer each (at least one, the shadow pass binds it).
 		const int soft_layers = MAX(soft_count, 1);
 		if (v.shadow_raw.is_null() || v.shadow_size != size || v.shadow_layers != soft_layers) {
-			for (RID *r : { &v.shadow_raw, &v.shadow_sums, &v.shadow_guide[0], &v.shadow_guide[1], &v.shadow_history[0], &v.shadow_history[1] }) {
+			for (RID *r : { &v.shadow_raw, &v.shadow_sums, &v.shadow_guide[0], &v.shadow_guide[1], &v.shadow_history[0], &v.shadow_history[1], &v.shadow_kinds, &v.shadow_tiles, &v.shadow_tiles_head }) {
 				if (r->is_valid()) {
 					rd->free_rid(*r);
 				}
@@ -8043,29 +8189,51 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			tf.format = RD::DATA_FORMAT_R32_UINT;
 			v.shadow_guide[0] = rd->texture_create(tf, RD::TextureView());
 			v.shadow_guide[1] = rd->texture_create(tf, RD::TextureView());
+			tf.width = (size.x + 15) / 16;
+			tf.height = (size.y + 15) / 16;
+			v.shadow_kinds = rd->texture_create(tf, RD::TextureView());
+			v.shadow_tiles = rd->storage_buffer_create((8 + tf.width * tf.height) * sizeof(uint32_t));
+			v.shadow_tiles_head = rd->storage_buffer_create(8 * sizeof(uint32_t), Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
 			v.shadow_size = size;
 			v.shadow_layers = soft_layers;
 			v.shadow_layer_lights.clear();
 		}
-		const int32_t shown[4] = { out_size.x, out_size.y, s.reference ? 1 : 0, 0 };
-		_dispatch(STAGE_CACHE, PASS_SHADOW, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, v.shadow_raw), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, mask), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, ambient), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map) }, size, shown, sizeof(shown));
+		// A layer's history is its light's if it was last frame's layer for it, and summed the same way.
+		if (soft_count > 0 && v.shadow_reference != s.reference) {
+			v.shadow_reference = s.reference;
+			v.shadow_layer_lights.clear();
+		}
+		int32_t kept = 0;
+		for (int i = 0; i < soft_count; i++) {
+			if (v.have_history && i < (int)v.shadow_layer_lights.size() && v.shadow_layer_lights[i] == soft_lights[i]) {
+				kept |= 1 << i;
+			}
+		}
+		// The rays: a pixel each, but fewer where the lights' histories tell that there's no shadow's edge.
+		const bool sorted = soft_count > 0 && soft_count == shadow_count && kept == (1 << soft_count) - 1 && !s.reference;
+		if (sorted) {
+			const uint32_t none[8] = { 8, 0, 1, 0, 2, 0, 1, 0 };
+			rd->buffer_update(v.shadow_tiles, 0, sizeof(none), none);
+			const int32_t info[4] = { velocity.is_valid() ? 1 : 0, 0, 0, 0 };
+			_dispatch(STAGE_SORT, PASS_SHADOW_TILES, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, velocity.is_valid() ? velocity : depth), sampled(2, nearest_sampler, v.shadow_kinds), sampled(3, nearest_sampler, v.shadow_guide[prev]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 20, v.shadow_tiles) }, (size + Size2i(15, 15)) / 16, info, sizeof(info));
+		}
+		const Vector<RD::Uniform> shadow_uniforms = { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, v.shadow_raw), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, mask), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, primitive_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cache_keys), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, cache_cells), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, ambient), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, geometry_buffer), sampled(11, linear_sampler, sky_map), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 20, v.shadow_tiles) };
+		for (int i = sorted ? 1 : 0; i <= (sorted ? 2 : 0); i++) {
+			const int32_t shown[4] = { out_size.x, out_size.y, s.reference ? 1 : 0, i };
+			_dispatch(STAGE_CACHE, PASS_SHADOW, shadow_uniforms, size, shown, sizeof(shown), i == 2 ? "shadow sparse" : nullptr);
+			if (i > 0) {
+				Dispatch &d = dispatches[dispatches.size() - 1];
+				d.args_from = v.shadow_tiles;
+				d.args = v.shadow_tiles_head;
+				d.args_offset = (i - 1) * 4 * sizeof(uint32_t);
+			}
+		}
 		if (soft_count > 0) {
-			// A layer's history is its light's if it was last frame's layer for it, and summed the same way.
-			if (v.shadow_reference != s.reference) {
-				v.shadow_reference = s.reference;
-				v.shadow_layer_lights.clear();
-			}
-			int32_t kept = 0;
-			for (int i = 0; i < soft_count; i++) {
-				if (v.have_history && i < (int)v.shadow_layer_lights.size() && v.shadow_layer_lights[i] == soft_lights[i]) {
-					kept |= 1 << i;
-				}
-			}
 			// While the view moves, about 9 frames averaged, as each has other pixels' samples; a still view's repeat every 4.
 			const int32_t tail = (int32_t)Math::round(1000.0f * CLAMP(5.5f - (float)v.still_frames * 3.0f / 32.0f, 1.0f, 4.0f));
 			const int32_t filter[8] = { kept, velocity.is_valid() ? 1 : 0, shadow_reference_frames, 0, out_size.x, out_size.y, shadow_reference_adds ? 1 : 0, tail };
-			_dispatch(STAGE_TRACE, PASS_SHADOW_PREFILTER, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, nearest_sampler, v.shadow_raw), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.shadow_sums), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.shadow_guide[v.current]) }, (size + Size2i(1, 1)) / 2, nullptr, 0); // 16x16 groups
-			_dispatch(STAGE_FILTER, PASS_SHADOW_FILTER, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, nearest_sampler, v.shadow_raw), sampled(7, nearest_sampler, v.shadow_sums), sampled(10, nearest_sampler, v.shadow_guide[v.current]), sampled(11, nearest_sampler, v.shadow_guide[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, mask), sampled(4, nearest_sampler, v.shadow_history[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.shadow_history[v.current]), sampled(6, nearest_sampler, velocity.is_valid() ? velocity : depth), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, ambient) }, size, filter, sizeof(filter));
+			_dispatch(STAGE_TRACE, PASS_SHADOW_PREFILTER, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, nearest_sampler, v.shadow_raw), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.shadow_sums), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.shadow_guide[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.shadow_kinds) }, (size + Size2i(1, 1)) / 2, nullptr, 0); // 16x16 groups
+			_dispatch(STAGE_FILTER, PASS_SHADOW_FILTER, { sampled(0, nearest_sampler, depth), sampled(1, nearest_sampler, normal), sampled(2, nearest_sampler, v.shadow_raw), sampled(7, nearest_sampler, v.shadow_sums), sampled(10, nearest_sampler, v.shadow_guide[v.current]), sampled(11, nearest_sampler, v.shadow_guide[prev]), sampled(12, nearest_sampler, v.shadow_kinds), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, mask), sampled(4, nearest_sampler, v.shadow_history[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.shadow_history[v.current]), sampled(6, nearest_sampler, velocity.is_valid() ? velocity : depth), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, ambient) }, size, filter, sizeof(filter));
 		}
 		v.shadow_layer_lights = soft_lights;
 	}

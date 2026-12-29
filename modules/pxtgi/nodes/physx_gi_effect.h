@@ -106,6 +106,11 @@ public:
 	RID shadow_sums; // frame size, a layer per soft light: the samples summed over the 7x7 pixels around
 	RID shadow_guide[2]; // frame size: each pixel's depth and normal, packed for the shadow filter's taps and its history
 	RID shadow_history[2]; // frame size, a layer per soft light: the filtered shadow (the reference's sum), its linear depth
+	// By 16x16 pixels: which kinds of samples there are, 3 bits a soft light (PASS_SHADOW_PREFILTER's s_kinds); the lists of
+	// PASS_SHADOW_TILES, their head (the dispatches) copied to shadow_tiles_head.
+	RID shadow_kinds;
+	RID shadow_tiles;
+	RID shadow_tiles_head;
 	Size2i shadow_size;
 	int shadow_layers = 0;
 	LocalVector<uint64_t> shadow_layer_lights; // what each soft layer's history is for (as the shadow selection keys it)
@@ -321,6 +326,7 @@ private:
 	// When a pass runs: a stage's passes all at once, after the stages before. In the filters' the chains go side by side:
 	// the GI's, the reflections', the volume's and the fog's.
 	enum Stage {
+		STAGE_SORT, // the tiles the shadows' rays go to
 		STAGE_CACHE, // the cache's rays, the shadows', the fog's sun map; the GI's held pixels
 		STAGE_BRIGHT, // the bright list
 		STAGE_TRACE, // the volume's, the GI's and the reflections' rays; the shadows' sums
@@ -352,6 +358,7 @@ private:
 		PASS_FOG_MAP_BLUR,
 		PASS_REFLECT_FOG,
 		PASS_MIRROR,
+		PASS_SHADOW_TILES,
 		PASS_COUNT,
 	};
 	static constexpr uint32_t REFERENCE_PATHS = 4096; // per pixel, then the reference stops tracing
@@ -413,6 +420,7 @@ private:
 		Size2i groups;
 		RID args; // or how many a pass before wrote: this buffer's start, copied from args_from's before the stage
 		RID args_from;
+		uint32_t args_offset = 0; // in args
 		uint8_t push[128] = {};
 		uint32_t push_size = 0;
 	};
