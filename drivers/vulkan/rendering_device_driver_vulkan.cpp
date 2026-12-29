@@ -598,6 +598,8 @@ Error RenderingDeviceDriverVulkan::_initialize_device_extensions() {
 	_register_requested_device_extension(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_KHR_RAY_QUERY_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_KHR_SPIRV_1_4_EXTENSION_NAME, false);
+	_register_requested_device_extension(VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME, false);
+	_register_requested_device_extension(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME, false);
 
 	// We don't actually use this extension, but some runtime components on some platforms
 	// can and will fill the validation layers with useless info otherwise if not enabled.
@@ -937,6 +939,9 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 		VkPhysicalDeviceSynchronization2FeaturesKHR sync_2_features = {};
 		VkPhysicalDeviceRayTracingValidationFeaturesNV raytracing_validation_features = {};
 		VkPhysicalDeviceRayQueryFeaturesKHR ray_query_features = {};
+		VkPhysicalDeviceSubgroupSizeControlFeatures subgroup_size_control_features = {};
+		VkPhysicalDeviceShaderIntegerDotProductFeatures integer_dot_product_features = {};
+		VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR compute_derivatives_features = {};
 
 		const bool use_1_2_features = physical_device_properties.apiVersion >= VK_API_VERSION_1_2;
 		if (use_1_2_features) {
@@ -1033,6 +1038,24 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 			next_features = &ray_query_features;
 		}
 
+		if (enabled_device_extension_names.has(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME)) {
+			subgroup_size_control_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES;
+			subgroup_size_control_features.pNext = next_features;
+			next_features = &subgroup_size_control_features;
+		}
+
+		if (enabled_device_extension_names.has(VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME)) {
+			integer_dot_product_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES;
+			integer_dot_product_features.pNext = next_features;
+			next_features = &integer_dot_product_features;
+		}
+
+		if (enabled_device_extension_names.has(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME)) {
+			compute_derivatives_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR;
+			compute_derivatives_features.pNext = next_features;
+			next_features = &compute_derivatives_features;
+		}
+
 		VkPhysicalDeviceFeatures2 device_features_2 = {};
 		device_features_2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
 		device_features_2.pNext = next_features;
@@ -1125,6 +1148,10 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 		if (enabled_device_extension_names.has(VK_KHR_RAY_QUERY_EXTENSION_NAME)) {
 			ray_query_support = ray_query_features.rayQuery;
 		}
+
+		subgroup_capabilities.size_control_is_enabled = subgroup_size_control_features.subgroupSizeControl;
+		integer_dot_product_support = integer_dot_product_features.shaderIntegerDotProduct;
+		compute_derivatives_support = compute_derivatives_features.computeDerivativeGroupLinear;
 	}
 
 	if (functions.GetPhysicalDeviceProperties2 != nullptr) {
@@ -1478,6 +1505,30 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 		ray_query_features.pNext = create_info_next;
 		ray_query_features.rayQuery = ray_query_support;
 		create_info_next = &ray_query_features;
+	}
+
+	VkPhysicalDeviceSubgroupSizeControlFeatures subgroup_size_control_features = {};
+	if (subgroup_capabilities.size_control_is_enabled) {
+		subgroup_size_control_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES;
+		subgroup_size_control_features.pNext = create_info_next;
+		subgroup_size_control_features.subgroupSizeControl = VK_TRUE;
+		create_info_next = &subgroup_size_control_features;
+	}
+
+	VkPhysicalDeviceShaderIntegerDotProductFeatures integer_dot_product_features = {};
+	if (integer_dot_product_support) {
+		integer_dot_product_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES;
+		integer_dot_product_features.pNext = create_info_next;
+		integer_dot_product_features.shaderIntegerDotProduct = VK_TRUE;
+		create_info_next = &integer_dot_product_features;
+	}
+
+	VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR compute_derivatives_features = {};
+	if (compute_derivatives_support) {
+		compute_derivatives_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR;
+		compute_derivatives_features.pNext = create_info_next;
+		compute_derivatives_features.computeDerivativeGroupLinear = VK_TRUE;
+		create_info_next = &compute_derivatives_features;
 	}
 
 	VkPhysicalDeviceVulkan11Features vulkan_1_1_features = {};
@@ -7332,6 +7383,9 @@ uint64_t RenderingDeviceDriverVulkan::get_resource_native_handle(DriverResource 
 		case DRIVER_RESOURCE_RENDER_PIPELINE: {
 			return p_driver_id.id;
 		}
+		case DRIVER_RESOURCE_COMMAND_BUFFER: {
+			return (uint64_t)((const CommandBufferInfo *)p_driver_id.id)->vk_command_buffer;
+		}
 		default: {
 			return 0;
 		}
@@ -7516,6 +7570,8 @@ bool RenderingDeviceDriverVulkan::has_feature(Features p_feature) {
 #endif // defined(WINDOWS_ENABLED)
 		case SUPPORTS_GPU_MAPPABLE_BUFFER:
 			return device_local_host_visible_host_coherent_memory_support;
+		case SUPPORTS_FSR4:
+			return integer_dot_product_support && subgroup_capabilities.size_control_is_enabled && shader_capabilities.shader_float16_is_supported;
 		default:
 			return false;
 	}

@@ -11,6 +11,13 @@ env_effects = env.Clone()
 if env["metal"]:
     env_effects.Prepend(CPPPATH=["#thirdparty/metal-cpp"])
 
+# Vulkan headers for FSR 4.
+if env["vulkan"]:
+    env_effects.Prepend(CPPPATH=["#thirdparty/vulkan", "#thirdparty/vulkan/include"])
+    if env["use_volk"]:
+        env_effects.AppendUnique(CPPDEFINES=["USE_VOLK"])
+        env_effects.Prepend(CPPPATH=["#thirdparty/volk"])
+
 # Thirdparty source files
 
 thirdparty_obj = []
