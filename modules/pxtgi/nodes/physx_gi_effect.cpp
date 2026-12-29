@@ -453,6 +453,61 @@ vec2 sequence(uint n, uvec2 step) {
 	return vec2((n * step) >> 8) / 16777216.0;
 }
 
+// Below this roughness (0.03 is kept as 4 / 127) a surface is a mirror: one exact ray a texel, built up to the full picture by PASS_MIRROR.
+const float MIRROR_ROUGH = 0.035;
+
+// Where on screen (continuous pixels) a mirror's reflection texel t looks this frame: each of its 2 x 2 pixels by turns,
+// another than the texels beside it, and elsewhere in the pixel each round.
+vec2 mirror_spot(ivec2 t) {
+	uint turn = f.cache.x & 3u;
+	ivec2 pixel = ivec2(int(turn == 1u || turn == 2u), int(turn & 1u)) ^ (t.yx & 1);
+	return vec2(t * 2 + pixel) + sequence(((f.cache.x >> 2) & 15u) + 1u, STEP_R2);
+}
+
+// Where the plane through view point p facing n is at this place on screen (continuous pixels), close to p.
+vec3 at_plane(vec3 p, vec3 n, vec2 at) {
+	vec3 d = view_from_linear(at - 0.5, 1.0, f.proj_info);
+	float k = dot(p, n) / min(dot(d, n), -1e-4);
+	return d * clamp(k, -0.9 * p.z, -1.1 * p.z);
+}
+
+// The way a mirror faces, off pixels from the middle of pixel px. Finer than its normal nr is kept, whose steps show in
+// what it reflects: a flat one's by the depths around, a bent one's smoothed over the pixels around.
+vec3 mirror_normal(sampler2D depths, sampler2D normals, ivec2 px, float depth, vec4 nr, vec2 off) {
+	const ivec2 WAYS[4] = ivec2[](ivec2(2, 0), ivec2(0, 2), ivec2(2, 2), ivec2(2, -2));
+	ivec2 last = f.sizes.xy - 1;
+	vec3 mid = normalize(nr.xyz * 2.0 - 1.0);
+	vec3 sum = mid;
+	vec3 lean[2] = vec3[](vec3(0.0), vec3(0.0));
+	float count = 1.0;
+	bool level = true;
+	for (int k = 0; k < 4; k++) {
+		vec3 a = normalize(texelFetch(normals, clamp(px + WAYS[k], ivec2(0), last), 0).xyz * 2.0 - 1.0);
+		vec3 b = normalize(texelFetch(normals, clamp(px - WAYS[k], ivec2(0), last), 0).xyz * 2.0 - 1.0);
+		level = level && a == mid && b == mid;
+		if (length(a + b - 2.0 * mid) < 0.02) {
+			sum += a + b;
+			count += 2.0;
+			if (k < 2) {
+				lean[k] = 0.25 * (a - b);
+			}
+		}
+	}
+	vec3 n = normalize(sum / count + lean[0] * off.x + lean[1] * off.y);
+	if (level) {
+		// The depth buffer's values, and with them 1 / distance, change evenly over a plane.
+		vec4 d = vec4(texelFetch(depths, max(px - WAYS[0], ivec2(0)), 0).r, texelFetch(depths, min(px + WAYS[0], last), 0).r, texelFetch(depths, max(px - WAYS[1], ivec2(0)), 0).r, texelFetch(depths, min(px + WAYS[1], last), 0).r);
+		if (max(abs(d.x + d.y - 2.0 * depth), abs(d.z + d.w - 2.0 * depth)) < 1e-5 * depth) {
+			float range = f.clip.y - f.clip.x;
+			vec2 slope = 0.25 * (d.yw - d.xz) * range / f.proj_info.xy * vec2(1.0, -1.0);
+			vec2 at = (vec2(px) + 0.5) * f.proj_info.xy + f.proj_info.zw;
+			vec3 plane = normalize(vec3(-slope, depth * range + f.clip.x - slope.x * at.x + slope.y * at.y));
+			n = distance(plane, n) < 0.01 ? plane : n;
+		}
+	}
+	return n;
+}
+
 // A hit share rounded to the nearest half float before it's stored in one: the store may round down, and a closed
 // room's 0.9999999 (a mean of ones) turns into 0.9995, Godot filling the rest with the sky's light.
 vec4 round_hits(vec4 c) {
@@ -2106,7 +2161,7 @@ float ray_weight(vec3 x, vec3 dir, vec3 n, float bright_share, vec3 h, vec3 hn, 
 }
 )";
 
-const char *SHADERS[21] = {
+const char *SHADERS[22] = {
 	// PASS_ATROUS: one pass of an edge-aware a-trous filter (3x3 taps, spaced by the pass's step) over neighbors on the
 	// same surface (the same plane, facing the same way), within a reach set by how far what lights the texel is: a
 	// fraction of its rays' harmonic mean hit distance, as an irradiance cache sizes a record's reach. Light from far away
@@ -2433,6 +2488,20 @@ void main() {
 	float depth = texelFetch(surface_depth_tex, fp, 0).r;
 	vec4 nr = texelFetch(surface_normal_tex, fp, 0);
 	float rough = decode_roughness(nr.w);
+	// Where the texel's spot this frame is on a mirror, the ray is that pixel's.
+	vec2 spot = mirror_spot(px);
+	bool spotted = false;
+	if (depth <= 0.0 || rough < MIRROR_ROUGH || rough > f.reflect.y) {
+		float spot_depth = texelFetch(surface_depth_tex, ivec2(spot), 0).r;
+		vec4 spot_nr = texelFetch(surface_normal_tex, ivec2(spot), 0);
+		if (spot_depth > 0.0 && decode_roughness(spot_nr.w) < MIRROR_ROUGH) {
+			spotted = true;
+			fp = ivec2(spot);
+			depth = spot_depth;
+			nr = spot_nr;
+			rough = decode_roughness(nr.w);
+		}
+	}
 	if (depth <= 0.0 || int(f.reflect.x) == 0 || rough > f.reflect.y) {
 		imageStore(dst, px, vec4(0.0));
 		imageStore(reach_out, px, vec4(0.0));
@@ -2446,6 +2515,10 @@ void main() {
 		imageStore(reach_out, px, vec4(0.0));
 		imageStore(ray_out, px, vec4(0.0));
 		return;
+	}
+	if (rough < MIRROR_ROUGH) {
+		n = mirror_normal(surface_depth_tex, surface_normal_tex, fp, depth, nr, spotted ? spot - vec2(fp) - 0.5 : vec2(0.0));
+		p = spotted ? at_plane(p, n, spot) : p;
 	}
 	vec3 v = normalize(p);
 
@@ -2464,7 +2537,7 @@ void main() {
 	vec3 h = h2.x * t1 + h2.y * cross(eye, t1) + sqrt(max(0.0, 1.0 - dot(h2, h2))) * eye;
 	h = normalize((t * h.x + b * h.y) * alpha + n * max(h.z, 1e-6));
 	vec3 dir = reflect(v, h);
-	if (rough < 0.03 || dot(dir, n) <= 0.0) {
+	if (rough < MIRROR_ROUGH || dot(dir, n) <= 0.0) {
 		dir = reflect(v, n);
 	}
 
@@ -2540,7 +2613,7 @@ void main() {
 			vec3 n1 = normalize(texelFetch(surface_normal_tex, ivec2(beside.x, fp.y), 0).xyz * 2.0 - 1.0);
 			vec3 n2 = normalize(texelFetch(surface_normal_tex, ivec2(fp.x, beside.y), 0).xyz * 2.0 - 1.0);
 			float turn = min(length(n1 - n), length(n2 - n));
-			mesh_looks(hit, world_dir, abs(2.0 * f.proj_info.y) * (far - p.z) + far * (2.0 * turn + alpha), wn);
+			mesh_looks(hit, world_dir, (spotted ? 0.5 : 1.0) * (abs(2.0 * f.proj_info.y) * (far - p.z) + 2.0 * far * turn) + far * alpha, wn);
 			light = world_light(world_origin + world_dir * far, wn, hit, depth_tex, color_tex, true, true, true);
 			found = true;
 		}
@@ -2549,7 +2622,7 @@ void main() {
 	vec4 result = found ? vec4(light, 1.0) : vec4(0.0);
 	imageStore(dst, px, any(isnan(result)) || any(isinf(result)) ? vec4(0.0) : result);
 	imageStore(reach_out, px, vec4(found || went >= 60000.0 ? went : 0.0));
-	imageStore(ray_out, px, vec4(oct_encode(dir), found && went > 0.0 ? went : 60000.0, rough));
+	imageStore(ray_out, px, vec4(oct_encode(dir), found && went > 0.0 ? went : 60000.0, spotted ? -1.0 : rough));
 }
 )",
 	// PASS_REFLECT_TEMPORAL: this frame's reflection rays, shared among the texels around, blended into what last frame's
@@ -2574,6 +2647,9 @@ layout(rgba32f, set = 0, binding = 5) uniform restrict writeonly image2D accum; 
 layout(rgba16f, set = 0, binding = 6) uniform restrict writeonly image2D guide_out; // x: depth (0: no surface), yz: normal (oct_encode), w: 1 / how far the rays go (-1: too rough for any)
 layout(set = 0, binding = 7) uniform sampler2D ray_tex;
 layout(set = 0, binding = 14) uniform sampler2D velocity_tex;
+// For PASS_MIRROR, xy: how far off (in pixels) last frame showed what the texel's spot reflects, z: how many looks at it
+// may be kept (0: it wasn't shown).
+layout(rgba16f, set = 0, binding = 8) uniform restrict writeonly image2D way_out;
 
 const int TAPS = 16;
 const float TAPS_RADIUS = 8.0;
@@ -2615,7 +2691,7 @@ vec4 shared_rays(ivec2 px, vec3 p, vec3 n, float rough, out float r_near, out ve
 		vec3 to = from + oct_decode(went.xy) * went.z;
 		float len = max(length(to), 0.02);
 		float up = max(dot(normalize(to / len - v), n), 0.05);
-		float fits = exp(-abs(dot(from, n)) / (0.02 - 0.01 * p.z) - abs(went.w - rough) / 0.05);
+		float fits = exp(-abs(dot(from, n)) / (0.02 - 0.01 * p.z) - abs(max(went.w, 0.0) - rough) / 0.05);
 		others += k == 0 ? 0.0 : fits;
 		ray[k] = vec3(dot(to, n) > 0.0 ? fits : 0.0, 1.0 / (up * up) - 1.0, 1.0 / len);
 		light[k] = texelFetch(trace_tex, q, 0);
@@ -2665,6 +2741,122 @@ bool held(ivec2 t, out vec3 x, out vec3 n, out float r_near) {
 	return true;
 }
 
+// Where (in texels) last frame's surface showed the thing that p, facing n, reflects at this distance. at: where the
+// surface was (still: it doesn't move), expected: how far away. r_to: the thing, in last frame's view, r_slope: how fast
+// the mirrored ray turns, by texel.
+// As the camera moves a reflection slides over its surface: to between where the surface was and where a flat mirror
+// would have shown it, or past that, to the texel whose mirrored ray pointed at the same thing.
+vec2 reflected_at(vec3 p, vec3 n, float far, vec2 at, bool still, float expected, out vec3 r_to, out float r_slope) {
+	mat4 to_prev = f.world_to_prev_view * f.view_to_world;
+	vec3 v = normalize(p);
+	r_to = (to_prev * vec4(p + reflect(v, n) * far, 1.0)).xyz;
+	r_slope = 0.0;
+	vec3 image = (to_prev * vec4(p + v * far, 1.0)).xyz;
+	vec2 way = texel_at(pixel_from_view(image, f.prev_proj_info) - 0.5, pc.size.xy) - at;
+	float len = length(way);
+	if (image.z >= -f.clip.x || len < 0.01 || !still) {
+		return at;
+	}
+	vec3 x;
+	vec3 nx;
+	float near_x;
+	vec3 xs = (to_prev * vec4(p, 1.0)).xyz;
+	vec3 ns = mat3(to_prev) * n;
+	for (int side = 1; side >= -1; side -= 2) {
+		if (held(ivec2(round(at + way * (max(len, 3.0) / len * float(side)))), x, nx, near_x) && distance(nx, ns) < 0.002 && abs(dot(x - xs, ns)) < 0.002 * expected) {
+			return at + way; // flat
+		}
+	}
+	vec3 off = reflects_past(xs, ns, r_to);
+	for (int side = 1; side >= -1; side -= 2) {
+		ivec2 t = ivec2(round(at + way * (max(len, 2.0) / len * float(side))));
+		if (held(t, x, nx, near_x) && distance(x, xs) < 0.1 * expected && dot(nx, ns) > 0.7) {
+			vec3 change = reflects_past(x, nx, r_to) - off;
+			float turns = max(dot(change, change), 1e-12);
+			vec2 over = vec2(t) - at;
+			r_slope = sqrt(turns) / length(over);
+			return at + over * clamp(-dot(off, change) / turns, -1.5, 1.5);
+		}
+	}
+	return at;
+}
+
+// On a bent mirror: where last frame showed the thing (to, in that frame's view) that p, at pixel px, reflects. By how the
+// mirrored ray turns over the surface around, all of this frame, so that the normals' rounding only counts as far as the
+// camera moved. False: not evenly bent.
+bool bent_way(ivec2 px, vec3 p, vec3 n, vec3 to, mat4 to_prev, out vec2 r_at) {
+	const int WIDE = 5;
+	r_at = vec2(0.0);
+	vec3 xs[4];
+	vec3 off[4];
+	vec3 sum = vec3(0.0);
+	for (int k = 0; k < 4; k++) {
+		ivec2 q = px + ((k & 2) == 0 ? ivec2(WIDE, 0) : ivec2(0, WIDE)) * (1 - 2 * (k & 1));
+		if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, f.sizes.xy))) {
+			return false;
+		}
+		vec3 nq = normalize(texelFetch(normal_tex, q, 0).xyz * 2.0 - 1.0);
+		vec3 x = view_from_pixel(vec2(q), texelFetch(depth_tex, q, 0).r, f.proj_info, f.clip.x, f.clip.y);
+		if (dot(nq, n) < 0.9 || abs(dot(x - p, n)) > 0.3 * distance(x, p)) {
+			return false;
+		}
+		sum += nq;
+		xs[k] = (to_prev * vec4(x, 1.0)).xyz;
+		off[k] = reflects_past(xs[k], mat3(to_prev) * nq, to);
+	}
+	if (distance(0.25 * sum, n) > 0.02) {
+		return false;
+	}
+	vec3 at = (to_prev * vec4(p, 1.0)).xyz;
+	vec3 now = reflects_past(at, mat3(to_prev) * n, to);
+	vec3 turn_x = off[0] - off[1];
+	vec3 turn_y = off[2] - off[3];
+	mat2 m = mat2(dot(turn_x, turn_x), dot(turn_x, turn_y), dot(turn_x, turn_y), dot(turn_y, turn_y));
+	if (determinant(m) < 1e-4 * m[0][0] * m[1][1]) {
+		return false;
+	}
+	vec2 over = -inverse(m) * vec2(dot(turn_x, now), dot(turn_y, now));
+	if (dot(over, over) > 4.0) {
+		return false;
+	}
+	at += (xs[0] - xs[1]) * over.x + (xs[2] - xs[3]) * over.y;
+	r_at = pixel_from_view(at, f.prev_proj_info);
+	return true;
+}
+
+// way_out for the spot of texel px, whose ray went this far.
+vec4 mirror_way(ivec2 px, float went) {
+	if (pc.size.z == 0) {
+		return vec4(0.0);
+	}
+	vec2 spot = mirror_spot(px);
+	ivec2 fp = ivec2(spot);
+	float depth = texelFetch(depth_tex, fp, 0).r;
+	vec3 n = mirror_normal(depth_tex, normal_tex, fp, depth, texelFetch(normal_tex, fp, 0), spot - vec2(fp) - 0.5);
+	vec3 p = at_plane(view_from_pixel(vec2(fp), depth, f.proj_info, f.clip.x, f.clip.y), n, spot);
+	float expected;
+	vec2 still = prev_pixel(p, expected);
+	vec2 pp = pc.size.w != 0 ? spot + texelFetch(velocity_tex, fp, 0).xy * vec2(f.sizes.xy) : still;
+	vec3 to;
+	float slope;
+	vec2 at = reflected_at(p, n, went, texel_at(pp - 0.5, pc.size.xy), distance(still, pp) < 1.0, expected, to, slope);
+	mat4 to_prev = f.world_to_prev_view * f.view_to_world;
+	vec2 found;
+	if (slope > 0.0 && bent_way(fp, p, n, to, to_prev, found)) {
+		at = texel_at(found - 0.5, pc.size.xy);
+	}
+	vec3 x;
+	vec3 nx;
+	float near_x;
+	vec3 ns = mat3(to_prev) * n;
+	if (!held(ivec2(round(at)), x, nx, near_x) || dot(nx, ns) < 0.7 || abs(-x.z - expected) > 0.1 * expected) {
+		return vec4(0.0);
+	}
+	vec2 way = (at - texel_at(spot - 0.5, pc.size.xy)) * vec2(f.sizes.xy / pc.size.xy);
+	bool moves = mover_step((f.view_to_world * vec4(p + reflect(normalize(p), n) * went, 1.0)).xyz) > 0.0;
+	return vec4(dot(way, way) < 1e-4 ? vec2(0.0) : way, moves ? 2.0 : 8.0, 0.0);
+}
+
 void main() {
 	ivec2 px = ivec2(gl_GlobalInvocationID.xy) + pc.region.xy;
 	if (any(greaterThanEqual(px, pc.size.xy))) {
@@ -2672,6 +2864,10 @@ void main() {
 	}
 	ivec2 fp = frame_pixel(px, pc.size.xy);
 	float depth = texelFetch(depth_tex, fp, 0).r;
+	vec4 went = texelFetch(ray_tex, px, 0);
+	if (went.w < 0.0) {
+		imageStore(way_out, px, mirror_way(px, went.z));
+	}
 	// Without a surface or a reflection only the guide, which every read of the light checks first.
 	if (depth <= 0.0) {
 		imageStore(guide_out, px, vec4(0.0));
@@ -2688,49 +2884,27 @@ void main() {
 	float near;
 	vec2 range;
 	vec4 light;
-	if (rough < 0.03) {
+	bool mirror = rough < MIRROR_ROUGH;
+	if (mirror) {
 		light = texelFetch(trace_tex, px, 0);
-		near = 1.0 / max(texelFetch(ray_tex, px, 0).z, 0.02);
-		range = vec2(near);
+		near = 1.0 / max(went.z, 0.02);
+		n = mirror_normal(depth_tex, normal_tex, fp, depth, nr, vec2(0.0));
 	} else {
 		light = shared_rays(px, p, n, rough, near, range);
 	}
 	float frames = 0.0;
-	if (pc.size.z != 0) {
+	if (pc.size.z != 0 && !mirror) {
 		float expected;
 		vec2 still = prev_pixel(p, expected);
 		vec2 pp = pc.size.w != 0 ? vec2(fp) + 0.5 + texelFetch(velocity_tex, fp, 0).xy * vec2(f.sizes.xy) : still;
 		vec2 surface = texel_at(pp - 0.5, pc.size.xy);
 		vec2 at = surface;
-		// As the camera moves a reflection slides over its surface. Where it was: between where the surface was and where a
-		// flat mirror would have shown it, or past that, at the texel whose mirrored ray pointed at the same thing.
-		mat4 to_prev = f.world_to_prev_view * f.view_to_world;
-		vec3 v = normalize(p);
-		float far = 1.0 / max(near, 1e-3);
-		vec3 to = (to_prev * vec4(p + reflect(v, n) * far, 1.0)).xyz;
-		vec3 image = (to_prev * vec4(p + v * far, 1.0)).xyz;
+		vec3 to;
+		float slope;
+		at = reflected_at(p, n, 1.0 / max(near, 1e-3), at, distance(still, pp) < 1.0, expected, to, slope);
 		vec3 x;
 		vec3 nx;
 		float near_x;
-		float slope = 0.0; // how fast the mirrored ray turns, by texel
-		vec2 way = texel_at(pixel_from_view(image, f.prev_proj_info) - 0.5, pc.size.xy) - at;
-		float len = length(way);
-		if (image.z < -f.clip.x && len > 0.01 && distance(still, pp) < 1.0) {
-			vec3 xs = (to_prev * vec4(p, 1.0)).xyz;
-			vec3 ns = mat3(to_prev) * n;
-			vec3 off = reflects_past(xs, ns, to);
-			for (int side = 1; side >= -1; side -= 2) {
-				ivec2 t = ivec2(round(at + way * (max(len, 2.0) / len * float(side))));
-				if (held(t, x, nx, near_x) && distance(x, xs) < 0.1 * expected && dot(nx, ns) > 0.7) {
-					vec3 change = reflects_past(x, nx, to) - off;
-					float turns = max(dot(change, change), 1e-12);
-					vec2 over = vec2(t) - at;
-					slope = sqrt(turns) / length(over);
-					at += over * clamp(-dot(off, change) / turns, -1.5, 1.5);
-					break;
-				}
-			}
-		}
 		float width = reflected_width2(rough) + slope * slope;
 		float alike = 0.1 + 0.4 * clamp(rough * 5.0, 0.0, 1.0);
 		vec4 was_light = vec4(0.0);
@@ -2967,6 +3141,8 @@ layout(rgba16f, set = 0, binding = 4) uniform restrict writeonly image2D ambient
 layout(rgba16f, set = 0, binding = 5) uniform restrict writeonly image2D reflection_buffer;
 layout(set = 0, binding = 7) uniform sampler2D reflect_tex;
 layout(set = 0, binding = 8) uniform sampler2D reflect_guide_tex; // PASS_REFLECT_TEMPORAL's guide_out
+layout(set = 0, binding = 11) uniform sampler2D mirror_tex; // PASS_MIRROR's
+layout(set = 0, binding = 15) uniform sampler2D mirror_looks;
 layout(r8, set = 0, binding = 10) uniform restrict writeonly image2D unlit_out; // for next frame's trace: unlit or glossy (1), emissive (0.5)
 // The stats view (PXTGI3D debug_view 3, f.counting.x): counters summed over the frame, read back after the resolve.
 layout(std430, set = 0, binding = 16) restrict buffer Stats {
@@ -3063,7 +3239,11 @@ void main() {
 	// How much of the reflection the rays and the probes leave open: all of it on a surface too rough to be traced.
 	float untraced = int(f.reflect.x) != 0 ? 1.0 : 0.0;
 	// Only surfaces smooth enough to have taken reflection rays gather them.
-	if (int(f.reflect.x) != 0 && rough <= f.reflect.y) {
+	if (int(f.reflect.x) != 0 && rough < MIRROR_ROUGH && texelFetch(mirror_looks, px, 0).r > 0.0) {
+		reflection = texelFetch(mirror_tex, px, 0);
+		reflection.rgb /= max(reflection.a, 1e-3);
+		untraced = 0.0;
+	} else if (int(f.reflect.x) != 0 && rough <= f.reflect.y) {
 		// This pixel in reflection texels.
 		vec2 rc = texel_at(vec2(fp), pc.out_size.zw);
 		ivec2 rb = ivec2(floor(rc));
@@ -6094,14 +6274,162 @@ void main() {
 	imageStore(light_img, px, vec4(c.rgb * (1.0 - hidden) + sum / weights * hidden, 1.0 - (1.0 - hidden) * (1.0 - c.a)));
 }
 )",
+	// PASS_MIRROR: the reflections of mirrors at the GI buffer's full size: each pixel's running mean of the spots its
+	// reflection texels look at by turns (mirror_spot), following what it shows as that moves.
+	R"(
+#[compute]
+#version 450
+layout(local_size_x = 8, local_size_y = @ROWS@, local_size_z = 1) in;
+@COMMON@
+layout(push_constant, std430) uniform Params {
+	ivec4 size; // xy: the GI buffer, zw: the reflection texture
+	ivec4 region; // xy: the first pixel this dispatch covers
+}
+pc;
+layout(set = 0, binding = 0) uniform sampler2D trace_tex;
+layout(set = 0, binding = 1) uniform sampler2D ray_tex; // w: -1 where the texel looked at its spot
+layout(set = 0, binding = 2) uniform sampler2D way_tex; // PASS_REFLECT_TEMPORAL's way_out
+layout(set = 0, binding = 3) uniform sampler2D depth_tex;
+layout(set = 0, binding = 4) uniform sampler2D normal_tex;
+layout(set = 0, binding = 5) uniform sampler2D prev_mirror;
+layout(set = 0, binding = 6) uniform sampler2D prev_looks;
+layout(rgba16f, set = 0, binding = 7) uniform restrict writeonly image2D mirror_out; // rgb: light (premultiplied), a: the share of rays that hit
+layout(r8, set = 0, binding = 8) uniform restrict writeonly image2D looks_out; // how many looks at the pixel it holds, / 16
+
+// Bright light counts less, as it does once tone mapped: an even edge around a lamp.
+vec4 squeeze(vec4 c) {
+	return vec4(c.rgb / (1.0 + max(c.r, max(c.g, c.b))), c.a);
+}
+
+vec4 unsqueeze(vec4 c) {
+	return vec4(c.rgb / max(1.0 - max(c.r, max(c.g, c.b)), 1e-5), c.a);
+}
+
+// Last frame's picture at p_at (continuous pixels), by a Catmull-Rom spline: moved again and again it stays sharp.
+vec4 spline_at(vec2 p_at) {
+	vec2 mid = floor(p_at - 0.5) + 0.5;
+	vec2 t = p_at - mid;
+	vec2 w0 = t * (-0.5 + t * (1.0 - 0.5 * t));
+	vec2 w1 = 1.0 + t * t * (-2.5 + 1.5 * t);
+	vec2 w2 = t * (0.5 + t * (2.0 - 1.5 * t));
+	vec2 w3 = t * t * (-0.5 + 0.5 * t);
+	vec2 w12 = w1 + w2;
+	vec2 size = vec2(pc.size.xy);
+	vec2 a = (mid - 1.0) / size;
+	vec2 b = (mid + w2 / w12) / size;
+	vec2 c = (mid + 2.0) / size;
+	vec4 sum = textureLod(prev_mirror, b, 0.0) * (w12.x * w12.y);
+	sum += textureLod(prev_mirror, vec2(b.x, a.y), 0.0) * (w12.x * w0.y);
+	sum += textureLod(prev_mirror, vec2(b.x, c.y), 0.0) * (w12.x * w3.y);
+	sum += textureLod(prev_mirror, vec2(a.x, b.y), 0.0) * (w0.x * w12.y);
+	sum += textureLod(prev_mirror, vec2(c.x, b.y), 0.0) * (w3.x * w12.y);
+	return max(sum / (w12.x * w12.y + w12.x * (w0.y + w3.y) + w12.y * (w0.x + w3.x)), vec4(0.0));
+}
+
+void main() {
+	ivec2 px = ivec2(gl_GlobalInvocationID.xy) + pc.region.xy;
+	if (any(greaterThanEqual(px, pc.size.xy))) {
+		return;
+	}
+	ivec2 fp = shown_pixel(px, pc.size.xy);
+	vec4 nr = texelFetch(normal_tex, fp, 0);
+	float depth = texelFetch(depth_tex, fp, 0).r;
+	if (decode_roughness(nr.w) >= MIRROR_ROUGH || depth <= 0.0) {
+		imageStore(looks_out, px, vec4(0.0));
+		return;
+	}
+	vec3 n = normalize(nr.xyz * 2.0 - 1.0);
+	vec3 p = view_from_pixel(vec2(fp), depth, f.proj_info, f.clip.x, f.clip.y);
+	vec2 each = vec2(f.sizes.xy) / vec2(pc.size.xy);
+	vec2 at = (vec2(px) + 0.5) * each;
+	vec4 sum = vec4(0.0);
+	float seen = 0.0;
+	vec4 around = vec4(0.0); // softer, for a pixel that holds nothing yet
+	float weights = 0.0;
+	vec4 lo = vec4(1e9);
+	vec4 hi = vec4(-1e9);
+	// By an edge the pixel follows the nearer thing, as the edge does.
+	ivec2 leader = ivec2(-1);
+	float leads = 1e9;
+	for (int k = 0; k < 9; k++) {
+		ivec2 t = fp / 2 + ivec2(k % 3, k / 3) - 1;
+		if (any(lessThan(t, ivec2(0))) || any(greaterThanEqual(t, pc.size.zw))) {
+			continue;
+		}
+		vec4 ray = texelFetch(ray_tex, t, 0);
+		if (ray.w >= 0.0) {
+			continue;
+		}
+		vec4 c = squeeze(texelFetch(trace_tex, t, 0));
+		vec2 spot = mirror_spot(t);
+		vec2 d = (spot - at) / each;
+		float d2 = dot(d, d);
+		// On this mirror, not on one behind it or around a corner.
+		ivec2 sp = ivec2(spot);
+		float slack = 0.02 - 0.005 * p.z;
+		if (dot(normalize(texelFetch(normal_tex, sp, 0).xyz * 2.0 - 1.0), n) < 0.8 || abs(dot(view_from_pixel(vec2(sp), texelFetch(depth_tex, sp, 0).r, f.proj_info, f.clip.x, f.clip.y) - p, n)) > slack) {
+			continue;
+		}
+		lo = min(lo, c);
+		hi = max(hi, c);
+		if (ray.z < leads) {
+			leads = ray.z;
+			leader = t;
+		}
+		float w = exp(-0.5 * d2 / 0.2);
+		sum += c * w;
+		seen += w;
+		w = exp(-0.5 * d2) + 1e-5;
+		around += c * w;
+		weights += w;
+	}
+	vec3 way = leader.x < 0 ? vec3(0.0) : texelFetch(way_tex, leader, 0).xyz;
+	vec4 was = vec4(0.0);
+	float looks = 0.0;
+	if (way.z > 0.0) {
+		vec2 from = (at + way.xy) / each;
+		ivec2 q = ivec2(floor(from - 0.5));
+		vec2 ft = fract(from - 0.5);
+		vec4 held = vec4(texelFetch(prev_looks, q, 0).r, texelFetch(prev_looks, q + ivec2(1, 0), 0).r, texelFetch(prev_looks, q + ivec2(0, 1), 0).r, texelFetch(prev_looks, q + 1, 0).r);
+		vec4 w = vec4((1.0 - ft.x) * (1.0 - ft.y), ft.x * (1.0 - ft.y), (1.0 - ft.x) * ft.y, ft.x * ft.y);
+		if (all(greaterThan(held, vec4(0.0)))) {
+			was = spline_at(from);
+			looks = 16.0 * dot(held, w);
+		} else {
+			w *= vec4(greaterThan(held, vec4(0.0)));
+			float have = w.x + w.y + w.z + w.w;
+			if (have > 0.1) {
+				was = (texelFetch(prev_mirror, q, 0) * w.x + texelFetch(prev_mirror, q + ivec2(1, 0), 0) * w.y + texelFetch(prev_mirror, q + ivec2(0, 1), 0) * w.z + texelFetch(prev_mirror, q + 1, 0) * w.w) / have;
+				looks = 16.0 * dot(held, w);
+			}
+		}
+		was.rgb *= f.exposed.x;
+		was = squeeze(was);
+		looks = any(isnan(was)) ? 0.0 : min(looks, way.z);
+	}
+	if (looks <= 0.0 && weights <= 0.0) {
+		imageStore(looks_out, px, vec4(0.0)); // the resolve looks around
+		return;
+	}
+	if (looks > 0.0) {
+		// What the texels around don't show now went away.
+		was = lo.x < 1e8 ? clamp(was, lo, hi) : was;
+		sum = seen > 0.0 ? mix(was, sum / seen, min(seen, 1.0) / (looks + min(seen, 1.0))) : was;
+	} else {
+		sum = around / weights;
+	}
+	imageStore(mirror_out, px, round_hits(unsqueeze(sum)));
+	imageStore(looks_out, px, vec4(clamp((looks + min(seen, 1.0)) / 16.0, 0.01, 1.0)));
+}
+)",
 };
 
-const char *PASS_NAMES[21] = { "atrous", "reflect", "reflect temporal", "cache", "resolve", "reflect filter", "reference", "shadow", "shadow filter", "shadow prefilter", "bright", "pt trace", "cap", "pt hold", "volume", "fog", "fog blur", "volume filter", "along", "fog map blur", "reflect fog" };
+const char *PASS_NAMES[22] = { "atrous", "reflect", "reflect temporal", "cache", "resolve", "reflect filter", "reference", "shadow", "shadow filter", "shadow prefilter", "bright", "pt trace", "cap", "pt hold", "volume", "fog", "fog blur", "volume filter", "along", "fog map blur", "reflect fog", "mirror" };
 
 // The rows of each pass's 8 wide groups (@ROWS@): 4 where threads take different paths (mostly the tracing ones). AMD's
 // drivers run a group of 32 as one wave of 32 rather than half of one of 64, and fewer threads wait for the longest.
 const int SUN_MAP_SIZE = 256; // the fog's sun map, texels a side
-const int GROUP_ROWS[21] = { 4, 4, 4, 4, 4, 4, 4, 4, 8, 8, 8, 4, 8, 8, 4, 8, 4, 8, 4, 8, 8 };
+const int GROUP_ROWS[22] = { 4, 4, 4, 4, 4, 4, 4, 4, 8, 8, 8, 4, 8, 8, 4, 8, 4, 8, 4, 8, 8, 8 };
 
 struct FrameData {
 	float view_to_world[16];
@@ -6411,7 +6739,7 @@ void PhysXGIView::free_data() {
 	if (rd == nullptr) {
 		return;
 	}
-	for (RID *r : { &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &filtered[0], &filtered[1], &guide, &fill_reach, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_guide[0], &reflect_guide[1], &reflect_filtered[0], &reflect_filtered[1], &front_reflect_trace, &front_reflect_accum[0], &front_reflect_accum[1], &front_reflect_guide[0], &front_reflect_guide[1], &front_reflect_filtered[0], &front_reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &reference_reflect_sum, &shadow_raw, &shadow_sums, &shadow_guide[0], &shadow_guide[1], &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1], &pt_older[0], &pt_older[1], &pt_slope[0], &pt_slope[1], &pt_older_slope[0], &pt_older_slope[1], &filtered_slope[0], &filtered_slope[1], &volume_probes, &volume_pasts, &volume_light[0], &volume_light[1], &volume_light[2], &volume_direction[0], &volume_direction[1], &volume_direction[2], &volume_shadow[0], &volume_shadow[1], &volume_shadow[2], &volume_reach[0], &volume_reach[1], &volume_reach[2], &volume_filtered[0], &volume_filtered[1], &volume_filtered[2], &volume_filtered[3], &volume_filtered[4], &volume_filtered[5], &fresh, &fresh_head, &pt_spread[0], &pt_spread[1], &fog_raw, &fog_screen[0], &fog_screen[1], &fog_depth[0], &fog_depth[1], &fog_map_raw, &fog_map, &sun_map, &reflect_reach, &reflect_ray, &reflect_fog, &reflect_fog_depth, &front_reflect_reach, &front_reflect_ray, &front_reflect_fog, &front_reflect_fog_depth }) {
+	for (RID *r : { &accum[0], &accum[1], &accum_depth[0], &accum_depth[1], &filtered[0], &filtered[1], &guide, &fill_reach, &reflect_trace, &reflect_accum[0], &reflect_accum[1], &reflect_guide[0], &reflect_guide[1], &reflect_filtered[0], &reflect_filtered[1], &front_reflect_trace, &front_reflect_accum[0], &front_reflect_accum[1], &front_reflect_guide[0], &front_reflect_guide[1], &front_reflect_filtered[0], &front_reflect_filtered[1], &unlit[0], &unlit[1], &reference_sum, &reference_reflect_sum, &shadow_raw, &shadow_sums, &shadow_guide[0], &shadow_guide[1], &shadow_history[0], &shadow_history[1], &pt_age[0], &pt_age[1], &pt_nee[0], &pt_nee[1], &pt_older[0], &pt_older[1], &pt_slope[0], &pt_slope[1], &pt_older_slope[0], &pt_older_slope[1], &filtered_slope[0], &filtered_slope[1], &volume_probes, &volume_pasts, &volume_light[0], &volume_light[1], &volume_light[2], &volume_direction[0], &volume_direction[1], &volume_direction[2], &volume_shadow[0], &volume_shadow[1], &volume_shadow[2], &volume_reach[0], &volume_reach[1], &volume_reach[2], &volume_filtered[0], &volume_filtered[1], &volume_filtered[2], &volume_filtered[3], &volume_filtered[4], &volume_filtered[5], &fresh, &fresh_head, &pt_spread[0], &pt_spread[1], &fog_raw, &fog_screen[0], &fog_screen[1], &fog_depth[0], &fog_depth[1], &fog_map_raw, &fog_map, &sun_map, &reflect_reach, &reflect_ray, &reflect_fog, &reflect_fog_depth, &front_reflect_reach, &front_reflect_ray, &front_reflect_fog, &front_reflect_fog_depth, &mirror[0], &mirror[1], &mirror_looks[0], &mirror_looks[1], &mirror_way, &front_mirror[0], &front_mirror[1], &front_mirror_looks[0], &front_mirror_looks[1], &front_mirror_way }) {
 		if (r->is_valid()) {
 			rd->free_rid(*r);
 			*r = RID();
@@ -6524,6 +6852,27 @@ void PhysXGIView::ensure(RenderingDevice *p_rd, const Size2i &p_frame, int p_tra
 			p_rd->texture_clear(r, Color(0, 0, 0, 0), 0, 1, 0, 1);
 		}
 	}
+}
+
+void PhysXGIView::ensure_mirror(RenderingDevice *p_rd, RID *r_light, RID *r_looks, RID &r_way) {
+	if (r_way.is_valid()) {
+		return;
+	}
+	auto make = [&](RD::DataFormat p_format, const Size2i &p_size) {
+		RD::TextureFormat tf;
+		tf.format = p_format;
+		tf.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+		tf.width = p_size.x;
+		tf.height = p_size.y;
+		const RID made = p_rd->texture_create(tf, RD::TextureView());
+		p_rd->texture_clear(made, Color(0, 0, 0, 0), 0, 1, 0, 1);
+		return made;
+	};
+	for (int i = 0; i < 2; i++) {
+		r_light[i] = make(RD::DATA_FORMAT_R16G16B16A16_SFLOAT, targets_for);
+		r_looks[i] = make(RD::DATA_FORMAT_R8_UNORM, targets_for);
+	}
+	r_way = make(RD::DATA_FORMAT_R16G16B16A16_SFLOAT, reflect_size);
 }
 
 void PhysXGIView::ensure_volume(RenderingDevice *p_rd) {
@@ -7544,6 +7893,11 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		}
 	}
 
+	auto mirrors = [&](const RID &p_trace, const RID &p_ray, const RID &p_way, const RID &p_depth, const RID &p_normal, const RID *p_light, const RID *p_looks, const Rect2i &p_region) {
+		const int32_t params[8] = { out_size.x, out_size.y, v.reflect_size.x, v.reflect_size.y, p_region.position.x, p_region.position.y, 0, 0 };
+		_dispatch(STAGE_FILTER + 4, PASS_MIRROR, { sampled(0, nearest_sampler, p_trace), sampled(1, nearest_sampler, p_ray), sampled(2, nearest_sampler, p_way), sampled(3, nearest_sampler, p_depth), sampled(4, nearest_sampler, p_normal), sampled(5, linear_sampler, p_light[prev]), sampled(6, nearest_sampler, p_looks[prev]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, p_light[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, p_looks[v.current]) }, p_region.size, params, sizeof(params));
+	};
+	v.ensure_mirror(rd, v.mirror, v.mirror_looks, v.mirror_way);
 	RID reflections = v.reflect_accum[v.current]; // what the resolve reads: the accumulated reflections, filtered
 	// Not while Godot draws the reflections (mode 0): the resolve reads none, and the old history is too stale to build
 	// on once they're back.
@@ -7555,7 +7909,8 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		fog_reflections(v.reflect_trace, depth, normal, Rect2i(Point2i(), v.reflect_size), v.reflect_reach, v.reflect_fog, v.reflect_fog_depth);
 		const int32_t temporal_params[12] = { v.reflect_size.x, v.reflect_size.y, v.have_history && v.have_reflect_history ? 1 : 0, velocity.is_valid() ? 1 : 0, 0, 0, 0, 0, 0, 0, v.reflect_size.x, v.reflect_size.y };
 		v.have_reflect_history = true;
-		_dispatch(STAGE_FILTER + 3, PASS_REFLECT_TEMPORAL, { sampled(0, nearest_sampler, v.reflect_trace), sampled(1, linear_sampler, v.reflect_accum[prev]), sampled(2, nearest_sampler, v.reflect_guide[prev]), sampled(3, nearest_sampler, depth), sampled(4, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.reflect_accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, v.reflect_guide[v.current]), sampled(7, nearest_sampler, v.reflect_ray), sampled(14, nearest_sampler, velocity.is_valid() ? velocity : depth) }, v.reflect_size, temporal_params, sizeof(temporal_params));
+		_dispatch(STAGE_FILTER + 3, PASS_REFLECT_TEMPORAL, { sampled(0, nearest_sampler, v.reflect_trace), sampled(1, linear_sampler, v.reflect_accum[prev]), sampled(2, nearest_sampler, v.reflect_guide[prev]), sampled(3, nearest_sampler, depth), sampled(4, nearest_sampler, normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.reflect_accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, v.reflect_guide[v.current]), sampled(7, nearest_sampler, v.reflect_ray), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, v.mirror_way), sampled(14, nearest_sampler, velocity.is_valid() ? velocity : depth) }, v.reflect_size, temporal_params, sizeof(temporal_params));
+		mirrors(v.reflect_trace, v.reflect_ray, v.mirror_way, depth, normal, v.mirror, v.mirror_looks, Rect2i(Point2i(), out_size));
 		// Two filter passes, the taps 1 and 2 texels apart, into their own textures (the history stays unfiltered).
 		for (int i = 0; i < 2; i++) {
 			int32_t step[8] = { 1 << i, 0, v.reflect_size.x, v.reflect_size.y, 0, 0, 0, 0 };
@@ -7690,7 +8045,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	}
 
 	int32_t out[8] = { out_size.x, out_size.y, v.reflect_size.x, v.reflect_size.y, 0, 0, 0, 0 };
-	_dispatch(STAGE_RESOLVE, PASS_RESOLVE, { sampled(0, nearest_sampler, light_in), sampled(1, nearest_sampler, v.guide), sampled(2, nearest_sampler, depth), sampled(3, nearest_sampler, normal), sampled(6, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, ambient), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, reflection), sampled(7, nearest_sampler, reflections), sampled(8, nearest_sampler, v.reflect_guide[v.current]), sampled(12, mip_sampler, probe_atlas), sampled(13, nearest_sampler, shadow_mask), sampled(14, nearest_sampler, slope_in), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, v.unlit[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer) }, out_size, out, sizeof(out));
+	_dispatch(STAGE_RESOLVE, PASS_RESOLVE, { sampled(0, nearest_sampler, light_in), sampled(1, nearest_sampler, v.guide), sampled(2, nearest_sampler, depth), sampled(3, nearest_sampler, normal), sampled(6, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, ambient), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, reflection), sampled(7, nearest_sampler, reflections), sampled(8, nearest_sampler, v.reflect_guide[v.current]), sampled(11, nearest_sampler, v.mirror[v.current]), sampled(15, nearest_sampler, v.mirror_looks[v.current]), sampled(12, mip_sampler, probe_atlas), sampled(13, nearest_sampler, shadow_mask), sampled(14, nearest_sampler, slope_in), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, v.unlit[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer) }, out_size, out, sizeof(out));
 
 	// The front layer (RB_SCOPE_FRONT_LAYER): the nearest lit see-through surface's reflection, traced as the opaque
 	// surfaces' are, for the transparent pass. Asked for by making its reflection texture; Godot draws it from then on.
@@ -7710,6 +8065,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		const RID front_depth = buffers->get_texture(RB_SCOPE_FRONT_LAYER, RB_FRONT_DEPTH);
 		const RID front_normal = buffers->get_texture(RB_SCOPE_FRONT_LAYER, RB_FRONT_NORMAL_ROUGHNESS);
 		const RID front_reflection = buffers->get_texture(RB_SCOPE_FRONT_LAYER, RB_FRONT_REFLECTION);
+		v.ensure_mirror(rd, v.front_mirror, v.front_mirror_looks, v.front_mirror_way);
 		// Only where its surfaces may be on screen: in reflection texels (a texel shows the frame pixel within one of
 		// twice it), whole 2 x 2 blocks of them (the fog's), and in the GI buffer's pixels.
 		const Rect2i rect = buffers->front_layer_rect;
@@ -7726,7 +8082,8 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 		const int32_t temporal_params[12] = { v.reflect_size.x, v.reflect_size.y, v.have_history && v.have_front_history ? 1 : 0, 0, region.position.x, region.position.y, 0, 0, was.position.x, was.position.y, was.get_end().x, was.get_end().y };
 		v.have_front_history = true;
 		v.front_region = region;
-		_dispatch(STAGE_FILTER + 3, PASS_REFLECT_TEMPORAL, { sampled(0, nearest_sampler, v.front_reflect_trace), sampled(1, linear_sampler, v.front_reflect_accum[prev]), sampled(2, nearest_sampler, v.front_reflect_guide[prev]), sampled(3, nearest_sampler, front_depth), sampled(4, nearest_sampler, front_normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.front_reflect_accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, v.front_reflect_guide[v.current]), sampled(7, nearest_sampler, v.front_reflect_ray), sampled(14, nearest_sampler, depth) }, region.size, temporal_params, sizeof(temporal_params));
+		_dispatch(STAGE_FILTER + 3, PASS_REFLECT_TEMPORAL, { sampled(0, nearest_sampler, v.front_reflect_trace), sampled(1, linear_sampler, v.front_reflect_accum[prev]), sampled(2, nearest_sampler, v.front_reflect_guide[prev]), sampled(3, nearest_sampler, front_depth), sampled(4, nearest_sampler, front_normal), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.front_reflect_accum[v.current]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, v.front_reflect_guide[v.current]), sampled(7, nearest_sampler, v.front_reflect_ray), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, v.front_mirror_way), sampled(14, nearest_sampler, depth) }, region.size, temporal_params, sizeof(temporal_params));
+		mirrors(v.front_reflect_trace, v.front_reflect_ray, v.front_mirror_way, front_depth, front_normal, v.front_mirror, v.front_mirror_looks, Rect2i(o0, o1 - o0));
 		RID front_reflections = v.front_reflect_accum[v.current];
 		for (int i = 0; i < 2; i++) {
 			int32_t step[8] = { 1 << i, 0, v.reflect_size.x, v.reflect_size.y, region.position.x, region.position.y, 0, 0 };
@@ -7734,7 +8091,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 			front_reflections = v.front_reflect_filtered[i];
 		}
 		const int32_t front_out[8] = { out_size.x, out_size.y, v.reflect_size.x, v.reflect_size.y, 1, o0.x, o0.y, 0 };
-		_dispatch(STAGE_RESOLVE, PASS_RESOLVE, { sampled(0, nearest_sampler, light_in), sampled(1, nearest_sampler, v.guide), sampled(2, nearest_sampler, front_depth), sampled(3, nearest_sampler, front_normal), sampled(6, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, ambient), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, front_reflection), sampled(7, nearest_sampler, front_reflections), sampled(8, nearest_sampler, v.front_reflect_guide[v.current]), sampled(12, mip_sampler, probe_atlas), sampled(13, nearest_sampler, shadow_mask), sampled(14, nearest_sampler, slope_in), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, v.unlit[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer) }, o1 - o0, front_out, sizeof(front_out));
+		_dispatch(STAGE_RESOLVE, PASS_RESOLVE, { sampled(0, nearest_sampler, light_in), sampled(1, nearest_sampler, v.guide), sampled(2, nearest_sampler, front_depth), sampled(3, nearest_sampler, front_normal), sampled(6, linear_sampler, color), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, ambient), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, front_reflection), sampled(7, nearest_sampler, front_reflections), sampled(8, nearest_sampler, v.front_reflect_guide[v.current]), sampled(11, nearest_sampler, v.front_mirror[v.current]), sampled(15, nearest_sampler, v.front_mirror_looks[v.current]), sampled(12, mip_sampler, probe_atlas), sampled(13, nearest_sampler, shadow_mask), sampled(14, nearest_sampler, slope_in), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, v.unlit[v.current]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, stats_buffer) }, o1 - o0, front_out, sizeof(front_out));
 	}
 	if (s.reference) {
 		const int32_t ref[4] = { (int32_t)v.reference_samples, reference_add, out_size.x, out_size.y };

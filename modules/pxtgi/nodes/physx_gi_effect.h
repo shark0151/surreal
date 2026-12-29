@@ -73,6 +73,15 @@ public:
 	RID front_reflect_ray;
 	RID front_reflect_fog;
 	RID front_reflect_fog_depth;
+	// Mirrors at the frame's full size (PASS_MIRROR): their light and how many looks it holds, last frame's and this one's;
+	// and half size, where their reflections were. The front layer's are made when there first is one.
+	RID mirror[2];
+	RID mirror_looks[2];
+	RID mirror_way;
+	RID front_mirror[2];
+	RID front_mirror_looks[2];
+	RID front_mirror_way;
+	void ensure_mirror(RenderingDevice *p_rd, RID *r_light, RID *r_looks, RID &r_way);
 	RID unlit[2]; // frame size: which pixels showed an unlit material (1), written by the resolve; ping-ponged
 	RID reference_sum; // the GI buffer's size: PXTGI3D path_traced_reference's paths summed (light, first rays that hit)
 	RID reference_reflect_sum; // the reflections'
@@ -342,6 +351,7 @@ private:
 		PASS_ALONG,
 		PASS_FOG_MAP_BLUR,
 		PASS_REFLECT_FOG,
+		PASS_MIRROR,
 		PASS_COUNT,
 	};
 	static constexpr uint32_t REFERENCE_PATHS = 4096; // per pixel, then the reference stops tracing
