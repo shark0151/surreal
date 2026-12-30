@@ -1,0 +1,368 @@
+diff --git a/thirdparty/amd-fsr3/shaders/ffx_core.h b/thirdparty/amd-fsr3/shaders/ffx_core.h
+index 7ad60ec..4d90b7a 100644
+--- a/thirdparty/amd-fsr3/shaders/ffx_core.h
++++ b/thirdparty/amd-fsr3/shaders/ffx_core.h
+@@ -55,18 +55,10 @@
+ 
+ #include "ffx_common_types.h"
+ 
+-#if defined(FFX_CPU)
+-    #include "ffx_core_cpu.h"
+-#endif // #if defined(FFX_CPU)
+-
+ #if defined(FFX_GLSL) && defined(FFX_GPU)
+     #include "ffx_core_glsl.h"
+ #endif // #if defined(FFX_GLSL) && defined(FFX_GPU)
+ 
+-#if defined(FFX_HLSL) && defined(FFX_GPU)
+-    #include "ffx_core_hlsl.h"
+-#endif // #if defined(FFX_HLSL) && defined(FFX_GPU)
+-
+ #if defined(FFX_GPU)
+     #include "ffx_core_gpu_common.h"
+     #include "ffx_core_gpu_common_half.h"
+diff --git a/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_accumulate_pass.glsl b/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_accumulate_pass.glsl
+index 7d4cef7..b53a1a8 100644
+--- a/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_accumulate_pass.glsl
++++ b/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_accumulate_pass.glsl
+@@ -20,7 +20,7 @@
+ // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ // THE SOFTWARE.
+ 
+-#version 450
++//#version 450
+ 
+ #extension GL_GOOGLE_include_directive : require
+ #extension GL_EXT_samplerless_texture_functions : require
+@@ -48,12 +48,12 @@
+ 
+ #define FSR3UPSCALER_BIND_CB_FSR3UPSCALER                           12
+ 
+-#include "fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_common.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_sample.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_upsample.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_reproject.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_accumulate.h"
++#include "ffx_fsr3upscaler_callbacks_glsl.h"
++#include "ffx_fsr3upscaler_common.h"
++#include "ffx_fsr3upscaler_sample.h"
++#include "ffx_fsr3upscaler_upsample.h"
++#include "ffx_fsr3upscaler_reproject.h"
++#include "ffx_fsr3upscaler_accumulate.h"
+ 
+ #ifndef FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH
+ #define FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH 8
+diff --git a/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_callbacks_glsl.h b/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_callbacks_glsl.h
+index 020182f..d92c253 100644
+--- a/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_callbacks_glsl.h
++++ b/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_callbacks_glsl.h
+@@ -65,6 +65,10 @@
+         FfxFloat32    fShadingChangeScale;
+         FfxFloat32    fAccumulationAddedPerFrame;
+         FfxFloat32    fMinDisocclusionAccumulation;
++
++        FfxFloat32    fAutoExposureScale;
++        FfxFloat32x2  fPad;
++        mat4          mReprojectionMatrix;
+ 	} cbFSR3Upscaler;
+ 
+ 
+@@ -280,8 +284,8 @@ FfxUInt32x2 SPD_RenderSize()
+ }
+ #endif // #if defined(FSR3UPSCALER_BIND_CB_SPD)
+ 
+-layout (set = 0, binding = 1000) uniform sampler s_PointClamp;
+-layout (set = 0, binding = 1001) uniform sampler s_LinearClamp;
++layout (set = 1, binding = 0) uniform sampler s_PointClamp;
++layout (set = 1, binding = 1) uniform sampler s_LinearClamp;
+ 
+ #if defined(FSR3UPSCALER_BIND_SRV_SPD_MIPS)
+ layout (set = 0, binding = FSR3UPSCALER_BIND_SRV_SPD_MIPS) uniform texture2D  r_spd_mips;
+@@ -316,7 +320,7 @@ layout (set = 0, binding = FSR3UPSCALER_BIND_SRV_REACTIVE_MASK) uniform texture2
+ 
+ FfxFloat32 LoadReactiveMask(FfxInt32x2 iPxPos)
+ {
+-	return texelFetch(r_reactive_mask, FfxInt32x2(iPxPos), 0).r * cbFSR3Upscaler.fReactivenessScale;
++	return min(texelFetch(r_reactive_mask, FfxInt32x2(iPxPos), 0).r, 0.9f) * cbFSR3Upscaler.fReactivenessScale;
+ }
+ 
+ FfxInt32x2 GetReactiveMaskResourceDimensions()
+@@ -370,6 +374,12 @@ FfxFloat32x2 LoadInputMotionVector(FfxInt32x2 iPxDilatedMotionVectorPos)
+ {
+ 	FfxFloat32x2 fSrcMotionVector = texelFetch(r_input_motion_vectors, iPxDilatedMotionVectorPos, 0).xy;
+ 
++	if (all(lessThanEqual(fSrcMotionVector, vec2(-1.0f, -1.0f))))
++	{
++		FfxFloat32x2 fUv = (iPxDilatedMotionVectorPos + FfxFloat32(0.5)) / RenderSize();
++		fSrcMotionVector = derive_motion_vector(fUv, LoadInputDepth(iPxDilatedMotionVectorPos), cbFSR3Upscaler.mReprojectionMatrix);
++	}
++
+ 	FfxFloat32x2 fUvMotionVector = fSrcMotionVector * MotionVectorScale();
+ 
+ #if FFX_FSR3UPSCALER_OPTION_JITTERED_MOTION_VECTORS
+@@ -395,7 +405,7 @@ FfxFloat32x4 SampleHistory(FfxFloat32x2 fUV)
+ #endif
+ 
+ #if defined(FSR3UPSCALER_BIND_UAV_LUMA_HISTORY)
+-layout (set = 0, binding = FSR3UPSCALER_BIND_UAV_LUMA_HISTORY, rgba8) uniform image2D  rw_luma_history;
++layout (set = 0, binding = FSR3UPSCALER_BIND_UAV_LUMA_HISTORY, rgba16f) uniform image2D  rw_luma_history;
+ 
+ void StoreLumaHistory(FfxInt32x2 iPxPos, FfxFloat32x4 fLumaHistory)
+ {
+@@ -709,13 +719,12 @@ layout (set = 0, binding = FSR3UPSCALER_BIND_SRV_INPUT_EXPOSURE) uniform texture
+ 
+ FfxFloat32 Exposure()
+ {
+-	FfxFloat32 exposure = texelFetch(r_input_exposure, FfxInt32x2(0, 0), 0).x;
+-
+-	if (exposure == 0.0) {
+-		exposure = 1.0;
++	if (cbFSR3Upscaler.fAutoExposureScale == 0.0) {
++		return 1.0;
+ 	}
+ 
+-	return exposure;
++	// The texture holds the average luminance.
++	return cbFSR3Upscaler.fAutoExposureScale / max(texelFetch(r_input_exposure, FfxInt32x2(0, 0), 0).x, 1e-6);
+ }
+ #endif
+ 
+diff --git a/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_luma_instability_pass.glsl b/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_luma_instability_pass.glsl
+index 51d4e3d..0015626 100644
+--- a/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_luma_instability_pass.glsl
++++ b/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_luma_instability_pass.glsl
+@@ -20,7 +20,7 @@
+ // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ // THE SOFTWARE.
+ 
+-#version 450
++//#version 450
+ 
+ #extension GL_GOOGLE_include_directive : require
+ #extension GL_EXT_samplerless_texture_functions : require
+@@ -38,9 +38,9 @@
+ 
+ #define FSR3UPSCALER_BIND_CB_FSR3UPSCALER                           9
+ 
+-#include "fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_common.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_luma_instability.h"
++#include "ffx_fsr3upscaler_callbacks_glsl.h"
++#include "ffx_fsr3upscaler_common.h"
++#include "ffx_fsr3upscaler_luma_instability.h"
+ 
+ #ifndef FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH
+ #define FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH 8
+diff --git a/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_luma_pyramid.h b/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_luma_pyramid.h
+index 9774ecd..4bbae64 100644
+--- a/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_luma_pyramid.h
++++ b/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_luma_pyramid.h
+@@ -168,7 +168,7 @@ FfxFloat16x4 SpdReduce4H(FfxFloat16x4 v0, FfxFloat16x4 v1, FfxFloat16x4 v2, FfxF
+ }
+ #endif
+ 
+-#include "spd/ffx_spd.h"
++#include "ffx_spd.h"
+ 
+ void ComputeAutoExposure(FfxUInt32x3 WorkGroupId, FfxUInt32 LocalThreadIndex)
+ {
+diff --git a/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_luma_pyramid_pass.glsl b/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_luma_pyramid_pass.glsl
+index 21631f4..a38161e 100644
+--- a/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_luma_pyramid_pass.glsl
++++ b/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_luma_pyramid_pass.glsl
+@@ -20,7 +20,7 @@
+ // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ // THE SOFTWARE.
+ 
+-#version 450
++//#version 450
+ 
+ #extension GL_GOOGLE_include_directive : require
+ #extension GL_EXT_samplerless_texture_functions : require
+@@ -41,9 +41,9 @@
+ #define FSR3UPSCALER_BIND_CB_FSR3UPSCALER                     11
+ #define FSR3UPSCALER_BIND_CB_SPD                              12
+ 
+-#include "fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_common.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_luma_pyramid.h"
++#include "ffx_fsr3upscaler_callbacks_glsl.h"
++#include "ffx_fsr3upscaler_common.h"
++#include "ffx_fsr3upscaler_luma_pyramid.h"
+ 
+ #ifndef FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH
+ #define FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH 256
+diff --git a/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_prepare_inputs_pass.glsl b/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_prepare_inputs_pass.glsl
+index 17a595e..f3f5116 100644
+--- a/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_prepare_inputs_pass.glsl
++++ b/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_prepare_inputs_pass.glsl
+@@ -20,7 +20,7 @@
+ // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ // THE SOFTWARE.
+ 
+-#version 450
++//#version 450
+ 
+ #extension GL_GOOGLE_include_directive : require
+ #extension GL_EXT_samplerless_texture_functions : require
+@@ -37,9 +37,9 @@
+ 
+ #define FSR3UPSCALER_BIND_CB_FSR3UPSCALER                               8
+ 
+-#include "fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_common.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_prepare_inputs.h"
++#include "ffx_fsr3upscaler_callbacks_glsl.h"
++#include "ffx_fsr3upscaler_common.h"
++#include "ffx_fsr3upscaler_prepare_inputs.h"
+ 
+ #ifndef FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH
+ #define FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH 8
+diff --git a/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_prepare_reactivity_pass.glsl b/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_prepare_reactivity_pass.glsl
+index 77f2fcd..32b2bff 100644
+--- a/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_prepare_reactivity_pass.glsl
++++ b/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_prepare_reactivity_pass.glsl
+@@ -20,7 +20,7 @@
+ // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ // THE SOFTWARE.
+ 
+-#version 450
++//#version 450
+ 
+ #extension GL_GOOGLE_include_directive : require
+ #extension GL_EXT_samplerless_texture_functions : require
+@@ -41,9 +41,9 @@
+ 
+ #define FSR3UPSCALER_BIND_CB_FSR3UPSCALER                                   12
+ 
+-#include "fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_common.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_prepare_reactivity.h"
++#include "ffx_fsr3upscaler_callbacks_glsl.h"
++#include "ffx_fsr3upscaler_common.h"
++#include "ffx_fsr3upscaler_prepare_reactivity.h"
+ 
+ #ifndef FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH
+ #define FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH 8
+diff --git a/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_rcas.h b/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_rcas.h
+index 28f9596..99740e2 100644
+--- a/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_rcas.h
++++ b/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_rcas.h
+@@ -23,7 +23,7 @@
+ #define GROUP_SIZE  8
+ #define FSR_RCAS_DENOISE 1
+ 
+-#include "../../../../../api/internal/gpu/ffx_core.h"
++#include "ffx_core.h"
+ 
+ #if FFX_HALF && defined(__XBOX_SCARLETT) && defined(__XBATG_EXTRA_16_BIT_OPTIMISATION) && (__XBATG_EXTRA_16_BIT_OPTIMISATION == 1)
+     #define FSR_RCAS_PREFER_PAIRED_VERSION 1
+@@ -50,7 +50,6 @@ void WriteUpscaledOutput(FFX_MIN16_U2 iPxHrPos, FfxFloat32x3 fUpscaledColor)
+         b = FfxFloat16x2(b * e);
+     }
+ 
+-	#include "fsr1/ffx_fsr1.h"
+ 
+ 	void CurrFilterPaired(FFX_MIN16_U2 pos)
+     {
+@@ -78,7 +77,7 @@ void WriteUpscaledOutput(FFX_MIN16_U2 iPxHrPos, FfxFloat32x3 fUpscaledColor)
+     }
+     void FsrRcasInputF(inout FfxFloat32 r, inout FfxFloat32 g, inout FfxFloat32 b) {}
+ 
+-    #include "fsr1/ffx_fsr1.h"
++    #include "ffx_fsr1.h"
+ 
+     void CurrFilter(FFX_MIN16_U2 pos)
+     {
+diff --git a/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_rcas_pass.glsl b/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_rcas_pass.glsl
+index e04c81c..c5822d3 100644
+--- a/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_rcas_pass.glsl
++++ b/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_rcas_pass.glsl
+@@ -20,7 +20,7 @@
+ // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ // THE SOFTWARE.
+ 
+-#version 450
++//#version 450
+ 
+ #extension GL_GOOGLE_include_directive : require
+ #extension GL_EXT_samplerless_texture_functions : require
+@@ -35,9 +35,9 @@
+ #define FSR3UPSCALER_BIND_CB_FSR3UPSCALER           3
+ #define FSR3UPSCALER_BIND_CB_RCAS                   4
+ 
+-#include "fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_common.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_rcas.h"
++#include "ffx_fsr3upscaler_callbacks_glsl.h"
++#include "ffx_fsr3upscaler_common.h"
++#include "ffx_fsr3upscaler_rcas.h"
+ 
+ #ifndef FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH
+ #define FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH 64
+diff --git a/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_shading_change_pass.glsl b/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_shading_change_pass.glsl
+index 45da3e5..9747063 100644
+--- a/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_shading_change_pass.glsl
++++ b/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_shading_change_pass.glsl
+@@ -20,7 +20,7 @@
+ // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ // THE SOFTWARE.
+ 
+-#version 450
++//#version 450
+ 
+ #extension GL_GOOGLE_include_directive : require
+ #extension GL_EXT_samplerless_texture_functions : require
+@@ -31,9 +31,9 @@
+ 
+ #define FSR3UPSCALER_BIND_CB_FSR3UPSCALER                           2
+ 
+-#include "fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_common.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_shading_change.h"
++#include "ffx_fsr3upscaler_callbacks_glsl.h"
++#include "ffx_fsr3upscaler_common.h"
++#include "ffx_fsr3upscaler_shading_change.h"
+ 
+ #ifndef FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH
+ #define FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH 8
+diff --git a/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_shading_change_pyramid.h b/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_shading_change_pyramid.h
+index 6a1f289..8746bc0 100644
+--- a/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_shading_change_pyramid.h
++++ b/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_shading_change_pyramid.h
+@@ -273,7 +273,7 @@ FfxFloat16x4 SpdReduce4H(FfxFloat16x4 v0, FfxFloat16x4 v1, FfxFloat16x4 v2, FfxF
+ }
+ #endif
+ 
+-#include "spd/ffx_spd.h"
++#include "ffx_spd.h"
+ 
+ void ComputeShadingChangePyramid(FfxUInt32x3 WorkGroupId, FfxUInt32 LocalThreadIndex)
+ {
+diff --git a/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_shading_change_pyramid_pass.glsl b/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_shading_change_pyramid_pass.glsl
+index 0879f7e..e460b0e 100644
+--- a/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_shading_change_pyramid_pass.glsl
++++ b/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_shading_change_pyramid_pass.glsl
+@@ -20,7 +20,7 @@
+ // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ // THE SOFTWARE.
+ 
+-#version 450
++//#version 450
+ 
+ #extension GL_GOOGLE_include_directive : require
+ #extension GL_EXT_samplerless_texture_functions : require
+@@ -43,9 +43,9 @@
+ #define FSR3UPSCALER_BIND_CB_FSR3UPSCALER                           11
+ #define FSR3UPSCALER_BIND_CB_SPD                                    12
+ 
+-#include "fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_common.h"
+-#include "fsr3upscaler/ffx_fsr3upscaler_shading_change_pyramid.h"
++#include "ffx_fsr3upscaler_callbacks_glsl.h"
++#include "ffx_fsr3upscaler_common.h"
++#include "ffx_fsr3upscaler_shading_change_pyramid.h"
+ 
+ #ifndef FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH
+ #define FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH 256

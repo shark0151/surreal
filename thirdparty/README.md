@@ -63,6 +63,29 @@ Patches:
 - `0005-missing-force16-includes.patch` ([GH-125150](https://github.com/godotengine/godot/pull/125150))
 
 
+## amd-fsr3
+
+- Upstream: https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK
+- Version: 3.1.6 of the upscaler (SDK 2.4.0, 2026), its GLSL side from SDK 1.1.4 (c6efa6bf7f2027b3ec94f28578bb5965eabb9e55, 2025)
+- License: MIT
+
+Files extracted from upstream source, all into the `shaders` folder, with Unix line endings and no trailing whitespace:
+
+- From SDK 2.4.0's `Kits/FidelityFX`: `ffx_fsr3upscaler_*.h` without `callbacks_hlsl` and `debug_view`, `ffx_fsr1.h` and `ffx_spd.h`
+  from `upscalers/fsr3/include/gpu`, `ffx_co*.h` without `ffx_core_cpu.h` and `ffx_core_hlsl.h` from `api/internal/gpu`
+- From SDK 1.1.4's `sdk`, which 2.4.0 no longer has: `ffx_core_glsl.h` and `ffx_fsr3upscaler_callbacks_glsl.h` from
+  `include/FidelityFX/gpu`, `ffx_fsr3upscaler_*_pass.glsl` without `autogen_reactive` and `debug_view` from
+  `src/backends/vk/shaders/fsr3upscaler`
+- `LICENSE.txt`
+
+What AMD's `ffx_fsr3upscaler.cpp` does is in `servers/rendering/renderer_rd/effects/fsr3.cpp`: compare them when updating.
+
+Patches:
+
+- `0001-godot.patch`: include paths, samplers in a set of their own, motion from depth where there are no motion vectors, a
+  reactive mask of 0.9 at most, the exposure from auto exposure's luminance, the 16-bit luma history that 3.1.6 has
+
+
 ## angle
 
 - Upstream: https://chromium.googlesource.com/angle/angle/
