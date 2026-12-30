@@ -2735,7 +2735,9 @@ vec4 shared_rays(ivec2 px, vec3 p, vec3 n, float rough, out float r_near, out ve
 		rim = max(rim * rim, 1e-8);
 		float a = a2 + ray[k].y;
 		float own = a2 / (a * a);
-		float mean = 0.5 * (1.0 - (a - rim) / sqrt(max((a + rim) * (a + rim) - 4.0 * ray[k].y * rim, 1e-16))) / rim;
+		// Two forms of one formula, each exact where the other loses its digits (and turns negative).
+		float root = sqrt(max((a + rim) * (a + rim) - 4.0 * ray[k].y * rim, 1e-16));
+		float mean = a > rim ? 2.0 * a2 / (root * (root + a - rim)) : 0.5 * (root + rim - a) / (root * rim);
 		float w = ray[k].x * own / (own + others * mean);
 		sum += light[k] * w;
 		r_near += ray[k].z * w;
@@ -2749,6 +2751,13 @@ vec4 shared_rays(ivec2 px, vec3 p, vec3 n, float rough, out float r_near, out ve
 	r_near /= weights;
 	r_range = vec2(min(r_range.x, r_near), max(r_range.y, r_near));
 	return sum / weights;
+}
+
+// A lone ray that finds a lamp would flash: what to scale its light by, so that it is no brighter than most. alone: 1 for
+// one ray, 0 for enough of them.
+float no_flash(vec3 light, vec3 most, float alone) {
+	const vec3 LUM = vec3(0.2126, 0.7152, 0.0722);
+	return min((dot(most, LUM) + 1e-3) / max(dot(light, LUM) * alone, 1e-6), 1.0);
 }
 
 // What last frame's texel t showed, where, and its normal, in that frame's view. False: no reflection there.
@@ -2979,14 +2988,24 @@ void main() {
 			was_near /= taken;
 			frames = min(frames / taken * min(2.0 * taken, 1.0), (1.5 / mix(0.45, 0.06, min(sqrt(rough * 2.5), 1.0)) - 1.5) * (1.0 + 3.0 * alone));
 			was_light.rgb *= f.exposed.x;
-			// A lone ray brightens the light by 0.6 times at most, or it would flash.
-			const vec3 LUM = vec3(0.2126, 0.7152, 0.0722);
-			float most = dot(was_light.rgb, LUM) * (1.0 + 0.6 * (frames + 1.0)) + 1e-3;
-			light.rgb *= mix(1.0, min(most / max(dot(light.rgb, LUM), 1e-6), 1.0), alone);
+			light.rgb *= no_flash(light.rgb, was_light.rgb * (1.0 + 0.6 * (frames + 1.0)), alone);
 			light = mix(was_light, light, 1.0 / (frames + 1.0));
 			near = mix(was_near, near, 1.0 / (frames + 1.0));
 		} else {
 			frames = 0.0;
+			// No history, as where the camera shift finds a thin edge only now and then: by the surfaces around.
+			if (alone > 0.0) {
+				vec4 around = vec4(0.0);
+				for (int k = 0; k < 25; k++) {
+					ivec2 q = ivec2(round(surface)) + ivec2(k % 5, k / 5) - 2;
+					if (held(q, x, nx, near_x) && abs(-x.z - expected) < 0.1 * expected) {
+						around += vec4(texelFetch(prev_accum, q, 0).rgb, 1.0);
+					}
+				}
+				if (around.a > 0.0) {
+					light.rgb *= no_flash(light.rgb, around.rgb / around.a * f.exposed.x * 1.6, alone);
+				}
+			}
 		}
 	}
 	light.a = clamp(light.a, 0.0, 1.0) + 2.0 * floor(4.0 * frames + 4.5);
