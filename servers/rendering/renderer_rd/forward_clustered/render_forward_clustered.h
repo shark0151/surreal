@@ -37,6 +37,7 @@
 #include "servers/rendering/renderer_rd/effects/fsr3.h"
 #include "servers/rendering/renderer_rd/effects/fsr4.h"
 #include "servers/rendering/renderer_rd/effects/motion_vectors_store.h"
+#include "servers/rendering/renderer_rd/effects/reactive_mask.h"
 #include "servers/rendering/renderer_rd/effects/ss_effects.h"
 #include "servers/rendering/renderer_rd/effects/taa.h"
 #include "servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h"
@@ -787,12 +788,15 @@ private:
 	RendererRD::FSR2Effect *fsr2_effect = nullptr;
 	RendererRD::FSR3Effect *fsr3_effect = nullptr;
 	RendererRD::FSR4Effect *fsr4_effect = nullptr;
+	RendererRD::ReactiveMask *reactive_mask = nullptr;
 	RendererRD::SSEffects *ss_effects = nullptr;
 
 #ifdef METAL_MFXTEMPORAL_ENABLED
 	RendererRD::MFXTemporalEffect *mfx_temporal_effect = nullptr;
 #endif
 	RendererRD::MotionVectorsStore *motion_vectors_store = nullptr;
+
+	RID _get_reactive_mask(const Ref<RenderSceneBuffersRD> &p_render_buffers, uint32_t p_view);
 
 	/* Cluster builder */
 

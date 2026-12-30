@@ -1868,6 +1868,21 @@ void RenderForwardClustered::_process_sss(Ref<RenderSceneBuffersRD> p_render_buf
 	}
 }
 
+RID RenderForwardClustered::_get_reactive_mask(const Ref<RenderSceneBuffersRD> &p_render_buffers, uint32_t p_view) {
+	if (!scene_state.used_screen_texture) {
+		return p_render_buffers->get_internal_texture_reactive(p_view); // the see-through surfaces' alpha
+	}
+
+	const StringName texture = SNAME("reactive_mask");
+	if (!p_render_buffers->has_texture(RB_SCOPE_BUFFERS, texture)) {
+		p_render_buffers->create_texture(RB_SCOPE_BUFFERS, texture, RD::DATA_FORMAT_R8_UNORM, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT, RD::TEXTURE_SAMPLES_1);
+	}
+	const StringName opaque = p_render_buffers->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_COLOR) ? RB_TEX_BACK_COLOR : RB_TEX_BLUR_0;
+	RID mask = p_render_buffers->get_texture_slice(RB_SCOPE_BUFFERS, texture, p_view, 0);
+	reactive_mask->make(p_render_buffers->get_internal_texture(p_view), p_render_buffers->get_texture_slice(RB_SCOPE_BUFFERS, opaque, p_view, 0), mask, p_render_buffers->get_internal_size());
+	return mask;
+}
+
 void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Color &p_default_bg_color) {
 	scene_state.used_uniform_buffer_count = 0;
 
@@ -2763,7 +2778,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			params.internal_size = rb->get_internal_size();
 			params.target_size = rb->get_target_size();
 			params.color = rb->get_internal_texture(0);
-			params.depth = rb->get_depth_texture(0);
+			params.depth = rb->get_opaque_depth_texture(0);
 			params.velocity = rb->get_velocity_buffer(false, 0);
 			params.output = rb->get_upscaled_texture(0);
 			if (RSG::camera_attributes->camera_attributes_uses_auto_exposure(p_render_data->camera_attributes)) {
@@ -2807,9 +2822,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			for (uint32_t v = 0; v < rb->get_view_count(); v++) {
 				params.context = rb_data->ensure_fsr3(fsr3_effect, v);
 				params.color = rb->get_internal_texture(v);
-				params.depth = rb->get_depth_texture(v);
+				params.depth = rb->get_opaque_depth_texture(v);
 				params.velocity = rb->get_velocity_buffer(false, v);
-				params.reactive = rb->get_internal_texture_reactive(v);
+				params.reactive = _get_reactive_mask(rb, v);
 				params.output = rb->get_upscaled_texture(v);
 				fsr3_effect->upscale(params);
 			}
@@ -2836,9 +2851,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 				params.internal_size = rb->get_internal_size();
 				params.sharpness = CLAMP(1.0f - (rb->get_fsr_sharpness() / 2.0f), 0.0f, 1.0f);
 				params.color = rb->get_internal_texture(v);
-				params.depth = rb->get_depth_texture(v);
+				params.depth = rb->get_opaque_depth_texture(v);
 				params.velocity = rb->get_velocity_buffer(false, v);
-				params.reactive = rb->get_internal_texture_reactive(v);
+				params.reactive = _get_reactive_mask(rb, v);
 				params.exposure = exposure;
 				params.output = rb->get_upscaled_texture(v);
 				params.z_near = p_render_data->scene_data->z_near;
@@ -5748,6 +5763,7 @@ RenderForwardClustered::RenderForwardClustered() {
 	fsr2_effect = memnew(RendererRD::FSR2Effect);
 	fsr3_effect = memnew(RendererRD::FSR3Effect);
 	fsr4_effect = memnew(RendererRD::FSR4Effect);
+	reactive_mask = memnew(RendererRD::ReactiveMask);
 	ss_effects = memnew(RendererRD::SSEffects);
 #ifdef METAL_MFXTEMPORAL_ENABLED
 	motion_vectors_store = memnew(RendererRD::MotionVectorsStore);
@@ -5779,6 +5795,11 @@ RenderForwardClustered::~RenderForwardClustered() {
 	if (fsr4_effect) {
 		memdelete(fsr4_effect);
 		fsr4_effect = nullptr;
+	}
+
+	if (reactive_mask) {
+		memdelete(reactive_mask);
+		reactive_mask = nullptr;
 	}
 
 #ifdef METAL_MFXTEMPORAL_ENABLED
