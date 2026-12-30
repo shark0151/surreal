@@ -1283,6 +1283,24 @@ float scene_exit(vec3 x, vec3 d) {
 	return max(min(min(far_t.x, far_t.y), far_t.z), 0.0) + 1.0;
 }
 
+// How far off a surface its rays start and the shadow rays to it end: what precision needs. Further off, light slips past
+// what stands on the surface.
+const float RAY_OFF = 0.002;
+// How far short of a light its shadow rays stop.
+const float LIGHT_GAP = 0.01;
+
+// Whether light from p_reach away along l gets to a surface at x (facing n). Traced from the light's side: where bodies
+// meet (a character standing in the floor), x lies inside one, and a ray leaving it doesn't see it.
+bool arrives(vec3 x, vec3 n, vec3 l, float p_reach) {
+	return !blocked(x + n * RAY_OFF + l * p_reach, -l, p_reach);
+}
+
+// Whether a ray from o along d that hit nothing within p_reach sees the sky.
+bool sees_sky(vec3 o, vec3 d, float p_reach) {
+	float exit = scene_exit(o, d);
+	return exit <= p_reach || !blocked(o + d * p_reach, d, exit - p_reach);
+}
+
 // Whether a traced shadow layer's light (f.shadow_light_pos) reaches world point x (1) or not (0), toward the point of
 // it xi picks (over a sun's angular size, a light's radius). 1 out of its range, where it gives nothing.
 float light_reaches(vec3 x, int layer, vec2 xi) {
@@ -1294,7 +1312,7 @@ float light_reaches(vec3 x, int layer, vec2 xi) {
 	}
 	float reach;
 	vec3 d = toward_light(to, dist, f.shadow_light_size[layer >> 2][layer & 3], xi, reach);
-	return blocked(x, d, lp.w <= 0.0 ? scene_exit(x, d) : reach - 0.01) ? 0.0 : 1.0;
+	return blocked(x, d, lp.w <= 0.0 ? scene_exit(x, d) : reach - LIGHT_GAP) ? 0.0 : 1.0;
 }
 
 @CACHE@
@@ -1460,19 +1478,6 @@ vec3 background_from(vec3 x, vec3 d) {
 	return background_light(d) * through + fog;
 }
 
-// Whether a ray that hit nothing within reach has left the scene (the box around every shape): only then does it see
-// the background. One that ran out of reach inside a large closed space (a long tunnel) doesn't.
-bool escapes(vec3 o, vec3 d, float reach) {
-	if (f.counts.y == 0) {
-		return true;
-	}
-	vec3 inv = inverse_dir(d);
-	vec3 t0 = (f.tree_lo.xyz - o) * inv;
-	vec3 t1 = (f.tree_lo.xyz + 65535.0 * f.tree_step.xyz - o) * inv;
-	vec3 far_t = max(t0, t1);
-	return min(min(far_t.x, far_t.y), far_t.z) <= reach;
-}
-
 // Of the light a sphere light of radius p_size p_dist away (a sun: 1 away, as big as the sine of its angular radius)
 // would give a surface facing it, the share it gives one it stands at cosine p_nl to: as Godot's shading does
 // (sphere_light_NdotL).
@@ -1495,11 +1500,9 @@ float sized_nl(float p_nl, float p_size, float p_dist) {
 
 // The light a surface patch receives straight from the sun and the omni lights (shadowed by the shapes), and the
 // ambient light: what it shows times its albedo, before any bounce light. As Godot draws it, so what a ray reads off
-// the screen and what it works out off it agree. The shadow rays are traced from the lights' side: just off the floor
-// a character stands on lies inside the character, and a ray leaving it doesn't see it.
+// the screen and what it works out off it agree.
 vec3 direct_light(vec3 x, vec3 n) {
 	vec3 light = f.ambient.rgb;
-	vec3 o = x + n * 0.002; // further off, the sun slips past what stands on the surface
 	int k = -1; // the sun, then the omni lights, then the spot lights
 	while (true) {
 		// The next light that gives x some, on to it at once: the threads trace their shadow rays together (one blocked
@@ -1513,7 +1516,7 @@ vec3 direct_light(vec3 x, vec3 n) {
 				float lit = sized_nl(dot(n, l), f.light_size[4].x, 1.0);
 				if (lit > 0.0 && f.sun_direction.w > 0.5) {
 					given = f.sun_color.rgb * lit * sun_left(x);
-					reach = scene_exit(o, l);
+					reach = scene_exit(x, l);
 				}
 				continue;
 			}
@@ -1542,12 +1545,12 @@ vec3 direct_light(vec3 x, vec3 n) {
 				falloff *= 1.0 - pow(rim, f.spot_cone[i].x);
 			}
 			given = color.rgb * max(nl * falloff, 0.0);
-			reach = dist - 0.05;
+			reach = dist - LIGHT_GAP;
 		}
 		if (given == vec3(0.0)) {
 			return light;
 		}
-		if (!blocked(o + l * reach, -l, reach)) {
+		if (arrives(x, n, l, reach)) {
 			light += given;
 		}
 	}
@@ -1983,16 +1986,18 @@ vec3 emissive_candidate(vec3 x, vec3 n, vec2 xi, float pick, int first, int coun
 	return emissive_point(x, n, xi, i, r_dir, r_dist) / share;
 }
 
-// Whether something lies between x and the point on emissive p_index. The shadow ray stops where it enters the emissive's
-// box (a little grown): collision is often coarser than what is drawn, and a lamp mounted on a wall or ceiling sits partly
-// inside it. That collision would hide part of the lamp from its own sample points, a different part each frame (a
-// flicker); a real occluder lies outside the box.
+// How far the shadow ray from x along l to the point on emissive p_index goes (0 or less: up against it). It stops where it
+// enters the emissive's box (a little grown): collision is often coarser than what is drawn, and a lamp mounted on a wall or
+// ceiling sits partly inside it. That collision would hide part of the lamp from its own sample points, a different part
+// each frame (a flicker); a real occluder lies outside the box.
+float emissive_reach(vec3 x, vec3 l, float dist, int p_index) {
+	return min(dist - 0.05, emissive_entry(x, l, p_index, 0.05) - LIGHT_GAP);
+}
+
+// Whether something lies between x and the point on emissive p_index.
 bool emissive_blocked(vec3 x, vec3 n, vec3 l, float dist, int p_index) {
-	float reach = min(dist - 0.05, emissive_entry(x, l, p_index, 0.05) - 0.01);
-	// Traced from the emissive's side: the start may lie inside a shape (the floor where a character stands in it), which
-	// a ray leaving it doesn't see.
-	vec3 o = x + n * 0.03;
-	return reach > 0.0 && blocked(o + l * reach, -l, reach);
+	float reach = emissive_reach(x, l, dist, p_index);
+	return reach > 0.0 && !arrives(x, n, l, reach);
 }
 
 // One bright sample mustn't light its surroundings for many frames.
@@ -2494,7 +2499,7 @@ bool probe_source(vec3 x, vec3 n, int hit, out vec3 seen) {
 			continue;
 		}
 		trace_static_only = true;
-		bool hidden = blocked(x + n * 0.02, to / dist, dist - 0.05);
+		bool hidden = !arrives(x, n, to / dist, dist - LIGHT_GAP);
 		trace_static_only = false;
 		if (hidden) {
 			continue;
@@ -2635,7 +2640,7 @@ void main() {
 	if (!found && int(f.reflect.x) >= 2 && f.counts.x > 0) {
 		vec3 world_origin = (f.view_to_world * vec4(origin, 1.0)).xyz;
 		vec3 world_dir = mat3(f.view_to_world) * dir;
-		float far = 60.0;
+		float far = scene_exit(world_origin, world_dir);
 		vec3 wn;
 		int hit = trace_world(world_origin, world_dir, far, wn);
 		if (hit >= 0) {
@@ -3062,7 +3067,7 @@ void main() {
 	cell.sources.rgb *= exposure;
 	cell.outgoing.w *= exposure;
 	vec3 n = normalize(cell.normal.xyz);
-	vec3 origin = cell.pos.xyz + n * 0.03;
+	vec3 origin = cell.pos.xyz + n * RAY_OFF;
 	// Inside an emissive (a lamp shown or moved where the cell was made): its rays would start in the lamp, and its samples
 	// of the lamp all but touch it, each as bright as a sample may be.
 	for (int i = 0; i < int(f.reflect.z); i++) {
@@ -3102,8 +3107,7 @@ void main() {
 		} else {
 			// Past the GI's reach the sky's only an any-hit test away: a shallow ray in a wide world (a door's light)
 			// leaves the scene's box far out.
-			float exit = scene_exit(origin, dir);
-			if (exit <= f.ambient.w || !blocked(origin + dir * f.ambient.w, dir, exit - f.ambient.w)) {
+			if (sees_sky(origin, dir, f.ambient.w)) {
 				sources_now += background_from(origin, dir);
 			}
 		}
@@ -3879,7 +3883,7 @@ vec4 path(vec3 x, vec3 n, vec3 dir, bool reflection) {
 				float through;
 				light += fog_over(x, dir, through);
 				first_hit = 1.0 - through;
-			} else if (escapes(x, dir, 1e4)) {
+			} else if (scene_exit(x, dir) <= 1e4) { // else it ran out of reach in the scene (a long tunnel)
 				light += weight * background_from(x, dir);
 			}
 			break;
@@ -4147,7 +4151,7 @@ void main() {
 			}
 			weight = dot(xn, l);
 		}
-		float reach = emissive ? min(dist - 0.05, emissive_entry(x, l, e, 0.05) - 0.01) : (lp.w <= 0.0 ? scene_exit(x, l) : dist - 0.01);
+		float reach = emissive ? emissive_reach(x, l, dist, e) : (lp.w <= 0.0 ? scene_exit(x, l) : dist - LIGHT_GAP);
 		float lit = 1.0;
 		float blocker = 0.0;
 		if (emissive && !reached) {
@@ -4997,20 +5001,15 @@ void main() {
 	if (shorts > 0.0) {
 		rng_state ^= hash_u(uint(thread) + 1u);
 		int emissives = int(f.reflect.z);
-		vec3 o;
-		vec3 d;
+		vec3 d; // to the light
 		float reach = 0.0;
 		vec3 carried;
 		if (thread == 0 && emissives > 0) {
 			int i;
-			vec3 l;
 			float dist;
-			carried = emissive_candidate(short_pos, short_n, vec2(rng(), rng()), rng(), 0, emissives, i, l, dist);
+			carried = emissive_candidate(short_pos, short_n, vec2(rng(), rng()), rng(), 0, emissives, i, d, dist);
 			if (dist > 0.0) {
-				// As emissive_blocked.
-				reach = min(dist - 0.05, emissive_entry(short_pos, l, i, 0.05) - 0.01);
-				o = short_pos + short_n * 0.03 + l * reach;
-				d = -l;
+				reach = emissive_reach(short_pos, d, dist, i);
 				carried = emissive_clamped(carried);
 			}
 		} else if (thread > 0) {
@@ -5018,14 +5017,10 @@ void main() {
 			float u = (float(thread - 1) + rng()) / SKY_RAYS;
 			float phi = 6.2831853 * rng();
 			d = normalize(sb[0] * (sqrt(u) * cos(phi)) + sb[1] * (sqrt(u) * sin(phi)) + short_n * sqrt(max(0.0, 1.0 - u)));
-			o = short_pos + short_n * 0.002;
-			reach = scene_exit(o, d);
+			reach = scene_exit(short_pos, d);
 			carried = background_from(short_pos, d) / SKY_RAYS;
-			// From the sky's side, as the emissives'.
-			o += d * reach;
-			d = -d;
 		}
-		if (reach > 0.0 && !blocked(o, d, reach)) {
+		if (reach > 0.0 && arrives(short_pos, short_n, d, reach)) {
 			bounced = carried * short_weight * (shorts / float(RAYS));
 		}
 	}
@@ -5563,8 +5558,7 @@ void main() {
 		if (hit >= 0 && dot(wn, d) < 0.0) {
 			light = world_light(x + d * far, wn, hit, depth_tex, color_tex, false, !sample_emissives, false);
 		} else if (hit < 0) {
-			float exit = scene_exit(x, d);
-			if (exit <= f.ambient.w || !blocked(x + d * f.ambient.w, d, exit - f.ambient.w)) {
+			if (sees_sky(x, d, f.ambient.w)) {
 				light = background_from(x, d);
 			}
 		}
@@ -5944,7 +5938,7 @@ vec3 fog_source(vec3 x, vec3 d, vec2 xi, vec3 p_gi) {
 		float falloff = nd * nd * pow(max(dist, 1e-4), -f.omni_color[i].w);
 		float reach;
 		vec3 l = toward_light(to, dist, f.light_size[i >> 2][i & 3], xi, reach);
-		if (falloff > 0.0 && !blocked(x, l, reach - 0.05)) {
+		if (falloff > 0.0 && !blocked(x, l, reach - LIGHT_GAP)) {
 			light += f.omni_color[i].rgb * energy * falloff * henyey_greenstein(dot(d, to / max(dist, 1e-4)), g);
 		}
 	}
@@ -5966,7 +5960,7 @@ vec3 fog_source(vec3 x, vec3 d, vec2 xi, vec3 p_gi) {
 		float falloff = nd * nd * pow(max(dist, 1e-4), -f.spot_color[i].w) * (1.0 - pow(rim, f.spot_cone[i].x));
 		float reach;
 		vec3 l = toward_light(to, dist, f.light_size[2 + (i >> 2)][i & 3], xi, reach);
-		if (falloff > 0.0 && !blocked(x, l, reach - 0.05)) {
+		if (falloff > 0.0 && !blocked(x, l, reach - LIGHT_GAP)) {
 			light += f.spot_color[i].rgb * energy * falloff * henyey_greenstein(dot(d, l0), g);
 		}
 	}
