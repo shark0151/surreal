@@ -56,7 +56,6 @@ class PXTGI3D : public Node3D {
 	static uint64_t versions;
 
 	float intensity = 1.0f;
-	float max_distance = 8.0f;
 	float world_ray_distance = 60.0f;
 	int debug = 0;
 	static constexpr int DEBUG_GI_ONLY = 6;
@@ -82,6 +81,7 @@ class PXTGI3D : public Node3D {
 	float filter_width = 1.0f;
 	int cache_history = 32;
 	int reflection_mode = 2;
+	float reflection_screen_distance = 24.0f;
 	float reflection_cutoff = 0.5f;
 	int fog_resolution = 8;
 	bool fog_traced = true;
@@ -316,8 +316,6 @@ public:
 
 	void set_intensity(float p_value) { intensity = MAX(p_value, 0.0f); }
 	float get_intensity() const { return intensity; }
-	void set_max_distance(float p_value) { max_distance = MAX(p_value, 0.1f); }
-	float get_max_distance() const { return max_distance; }
 	void set_world_ray_distance(float p_value) { world_ray_distance = MAX(p_value, 0.1f); }
 	float get_world_ray_distance() const { return world_ray_distance; }
 	void set_update_fraction(int p_value);
@@ -345,6 +343,8 @@ public:
 	int get_reflection_mode() const { return reflection_mode; }
 	void set_reflection_roughness_cutoff(float p_value) { reflection_cutoff = CLAMP(p_value, 0.0f, 1.0f); }
 	float get_reflection_roughness_cutoff() const { return reflection_cutoff; }
+	void set_reflection_screen_distance(float p_value) { reflection_screen_distance = MAX(p_value, 0.1f); }
+	float get_reflection_screen_distance() const { return reflection_screen_distance; }
 	void set_fog_resolution(int p_value);
 	int get_fog_resolution() const { return fog_resolution; }
 	void set_fog_traced(bool p_value) { fog_traced = p_value; }

@@ -63,9 +63,6 @@
 		<member name="intensity" type="float" setter="set_intensity" getter="get_intensity" default="1.0">
 			How strong the bounce light is: [code]1.0[/code] is physically based; higher brightens it artistically.
 		</member>
-		<member name="max_distance" type="float" setter="set_max_distance" getter="get_max_distance" default="8.0">
-			How far reflection rays follow what is on screen (three times this, in meters) before continuing against the traced scene.
-		</member>
 		<member name="measure_passes" type="bool" setter="set_measure_passes" getter="get_measure_passes" default="false">
 			If [code]true[/code], PXTGI's passes run one after another, each with a GPU timestamp of its own (named [code]PXTGI[/code] and the pass, see [method RenderingDevice.capture_timestamp]), to compare what each costs. The frame is slower for it: otherwise the passes that don't need each other run at the same time, with a timestamp for each such group, named after its passes.
 		</member>
@@ -85,6 +82,9 @@
 		<member name="reflection_roughness_cutoff" type="float" setter="set_reflection_roughness_cutoff" getter="get_reflection_roughness_cutoff" default="0.5">
 			Surfaces below this roughness get traced reflections ([member reflection_mode]); rougher ones reflect the bounce light found around them, leaning to the side they look, and the sky only by the share of it they see. The traced reflection fades into that over the last quarter of the cutoff (from [code]0.375[/code] to [code]0.5[/code] at the default), so materials on either side of it don't look abruptly different. Traced reflections cost per pixel, so a cutoff that includes many common materials costs a lot: at [code]0.5[/code], glossy and mirror-like surfaces are traced, while the broad, blurry reflections of rougher surfaces look the same from a probe.
 		</member>
+		<member name="reflection_screen_distance" type="float" setter="set_reflection_screen_distance" getter="get_reflection_screen_distance" default="24.0">
+			How far, in meters, a reflection looks for what it shows in the image on screen. What it doesn't find there is traced against the scene, to any distance, or left to Godot with [member reflection_mode] at [code]1[/code] (Screen Space). Farther finds more on screen, with its textures, but takes longer steps, which can miss thin things. Unless [member reflection_mode] is Screen Space, mirror-like surfaces (a roughness under about [code]0.2[/code]) are always traced, whatever this is.
+		</member>
 		<member name="traced_mesh_full_distance" type="float" setter="set_traced_mesh_full_distance" getter="get_traced_mesh_full_distance" default="5.0">
 			How far from the camera a traced mesh or character (see above) keeps [member traced_mesh_triangles]. Farther away, the triangles it is traced with fall with the square of the distance, as its size on screen does: a quarter at twice this distance, down to its meshes' coarsest LODs. A character changes level only once its distance is 10% past the step, so it doesn't flicker on a boundary.
 		</member>
@@ -101,7 +101,7 @@
 			The share of the pixels traced each frame, as how many frames it takes them all: [code]1[/code] (all, every frame), [code]2[/code], [code]3[/code], [code]4[/code], [code]6[/code], [code]8[/code], [code]9[/code] or [code]16[/code] (other values take the next lower of these). The pixels of each tile of that many take turns in an ordered-dither order; the others keep the light of their last trace, from where their surface was last frame, no older than that many frames. Fewer a frame costs less, so more rays a pixel for the same time, but a change in the bounce light takes up to that many frames to show everywhere (a light or emissive switched on or off: the same frame, every pixel being traced then). A pixel whose rays bounced off a small bright spot (not an emitter seen directly) is held to a few times its neighbors' light, and the spatial filter ([member filter_width]) smooths them. While the camera moves, a pixel's light is averaged with its surface's earlier traces, which lessens shimmer: a change then shows up to 11 frames late ([code]16[/code], later than that by itself, averages nothing more).
 		</member>
 		<member name="world_ray_distance" type="float" setter="set_world_ray_distance" getter="get_world_ray_distance" default="60.0">
-			How far, in meters, rays go against the traced scene. Shorter is cheaper in large, cluttered scenes, but light from surfaces further than this is not bounced (it falls back to the environment's ambient light). Indoor scenes may look darker if this is shorter than the room.
+			How far, in meters, the bounce light's rays go against the traced scene (reflections go to its edge). Shorter is cheaper in large, cluttered scenes, but light from surfaces further than this is not bounced (it falls back to the environment's ambient light). Indoor scenes may look darker if this is shorter than the room.
 		</member>
 	</members>
 </class>

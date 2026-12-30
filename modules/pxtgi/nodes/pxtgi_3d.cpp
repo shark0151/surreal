@@ -2953,7 +2953,6 @@ void PXTGI3D::_publish() {
 	}
 	PhysXGIEffect::Snapshot s;
 	s.intensity = intensity;
-	s.max_distance = max_distance;
 	s.world_distance = world_ray_distance;
 	// GI Only: the viewport shows its GI buffer (the light PXTGI gives, on white), the trace itself runs as normal.
 	if (Viewport *vp = Engine::get_singleton()->is_editor_hint() ? nullptr : get_viewport()) {
@@ -2980,6 +2979,7 @@ void PXTGI3D::_publish() {
 	s.filter_width = filter_width;
 	s.cache_history = cache_history;
 	s.reflection_mode = reflection_mode;
+	s.reflection_screen_distance = reflection_screen_distance;
 	s.reflection_cutoff = reflection_cutoff;
 	s.fog_traced = fog_traced;
 	s.fog_scale = fog_resolution;
@@ -3225,7 +3225,7 @@ void PXTGI3D::_publish() {
 	// Anything that changes the light (shapes moved, lights, settings) means converging again.
 	uint32_t h = hash_murmur3_one_64(s.primitives_version);
 	h = hash_murmur3_one_float(s.intensity, h);
-	h = hash_murmur3_one_float(s.max_distance, h);
+	h = hash_murmur3_one_float(s.reflection_screen_distance, h);
 	h = hash_murmur3_one_float(s.world_distance, h);
 	h = hash_murmur3_one_float(s.filter_width, h);
 	h = hash_murmur3_one_32(s.cache_history, h);
@@ -3409,8 +3409,6 @@ void PXTGI3D::set_update_fraction(int p_value) {
 void PXTGI3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_intensity", "intensity"), &PXTGI3D::set_intensity);
 	ClassDB::bind_method(D_METHOD("get_intensity"), &PXTGI3D::get_intensity);
-	ClassDB::bind_method(D_METHOD("set_max_distance", "distance"), &PXTGI3D::set_max_distance);
-	ClassDB::bind_method(D_METHOD("get_max_distance"), &PXTGI3D::get_max_distance);
 	ClassDB::bind_method(D_METHOD("set_world_ray_distance", "distance"), &PXTGI3D::set_world_ray_distance);
 	ClassDB::bind_method(D_METHOD("get_world_ray_distance"), &PXTGI3D::get_world_ray_distance);
 	ClassDB::bind_method(D_METHOD("set_update_fraction", "frames"), &PXTGI3D::set_update_fraction);
@@ -3435,6 +3433,8 @@ void PXTGI3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_reflection_mode"), &PXTGI3D::get_reflection_mode);
 	ClassDB::bind_method(D_METHOD("set_reflection_roughness_cutoff", "roughness"), &PXTGI3D::set_reflection_roughness_cutoff);
 	ClassDB::bind_method(D_METHOD("get_reflection_roughness_cutoff"), &PXTGI3D::get_reflection_roughness_cutoff);
+	ClassDB::bind_method(D_METHOD("set_reflection_screen_distance", "distance"), &PXTGI3D::set_reflection_screen_distance);
+	ClassDB::bind_method(D_METHOD("get_reflection_screen_distance"), &PXTGI3D::get_reflection_screen_distance);
 	ClassDB::bind_method(D_METHOD("set_fog_resolution", "pixels"), &PXTGI3D::set_fog_resolution);
 	ClassDB::bind_method(D_METHOD("get_fog_resolution"), &PXTGI3D::get_fog_resolution);
 	ClassDB::bind_method(D_METHOD("set_fog_traced", "enabled"), &PXTGI3D::set_fog_traced);
@@ -3457,7 +3457,6 @@ void PXTGI3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_debug_stats"), &PXTGI3D::get_debug_stats);
 	ADD_GROUP("GI", "");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "intensity", PROPERTY_HINT_RANGE, "0,4,0.01,or_greater"), "set_intensity", "get_intensity");
-	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "max_distance", PROPERTY_HINT_RANGE, "0.1,20,0.1,or_greater"), "set_max_distance", "get_max_distance");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "world_ray_distance", PROPERTY_HINT_RANGE, "1,100,0.5,or_greater,suffix:m"), "set_world_ray_distance", "get_world_ray_distance");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "update_fraction", PROPERTY_HINT_ENUM, "All:1,1/2:2,1/3:3,1/4:4,1/6:6,1/8:8,1/9:9,1/16:16"), "set_update_fraction", "get_update_fraction");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "trace_resolution", PROPERTY_HINT_ENUM, "Full,Half,Quarter"), "set_trace_resolution", "get_trace_resolution");
@@ -3474,6 +3473,7 @@ void PXTGI3D::_bind_methods() {
 	ADD_GROUP("Reflections", "reflection_");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "reflection_mode", PROPERTY_HINT_ENUM, "Godot,Screen Space,Traced,Traced + Probes"), "set_reflection_mode", "get_reflection_mode");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "reflection_roughness_cutoff", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_reflection_roughness_cutoff", "get_reflection_roughness_cutoff");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "reflection_screen_distance", PROPERTY_HINT_RANGE, "0.5,60,0.5,or_greater,suffix:m"), "set_reflection_screen_distance", "get_reflection_screen_distance");
 	ADD_GROUP("Fog", "fog_");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "fog_traced"), "set_fog_traced", "get_fog_traced");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "fog_resolution", PROPERTY_HINT_ENUM, "Full:1,Half:2,Quarter:4,Eighth:8"), "set_fog_resolution", "get_fog_resolution");

@@ -79,7 +79,7 @@ layout(set = 0, binding = 9, std140) uniform Frame {
 	vec4 shift; // xy: how much further than last frame a temporal anti-aliasing shifted the picture, in pixels
 	vec4 clip; // near, far, previous near, previous far
 	ivec4 sizes; // xy: the frame, zw: the trace
-	vec4 misc; // frame index, max ray distance, intensity, debug mode
+	vec4 misc; // frame index, how far reflections search on screen, intensity, debug mode
 	vec4 sun_direction; // toward the sun, world space
 	vec4 sun_color; // w: the camera's exposure, which the shapes' glow is scaled by
 	vec4 ambient; // w: how far a GI ray goes against the collision shapes
@@ -2579,7 +2579,7 @@ void main() {
 
 	vec3 origin = p + n * (0.02 + 0.002 * -p.z);
 	const int STEPS = 32;
-	float reach = 3.0 * f.misc.y;
+	float reach = f.misc.y;
 	float jitter = fract(ign(vec2(px) + vec2(13.0, 101.0)) + f.misc.x * 0.6180339887);
 	mirror_like = fract(ign(vec2(px) + vec2(71.0, 29.0)) + f.misc.x * 0.3819660113) < 1.0 - smoothstep(0.15, 0.25, rough);
 	mirror_hit = rough < 0.06;
@@ -7462,7 +7462,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	data.sizes[2] = v.trace_size.x;
 	data.sizes[3] = v.trace_size.y;
 	data.misc[0] = (float)(frame++ % 4096);
-	data.misc[1] = s.max_distance;
+	data.misc[1] = s.reflection_screen_distance;
 	data.misc[2] = s.intensity;
 	data.misc[3] = (float)s.debug;
 	data.sun_direction[0] = s.sun_direction.x;

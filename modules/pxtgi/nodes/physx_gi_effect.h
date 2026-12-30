@@ -239,7 +239,6 @@ public:
 		float spot_size[MAX_SPOTS] = {};
 		float spot_fog[MAX_SPOTS] = {};
 		float intensity = 1.0f;
-		float max_distance = 8.0f;
 		float world_distance = 60.0f; // how far a GI ray goes against the collision shapes
 		int rays_per_texel = 16;
 		int update_fraction = 8; // each pixel is traced every this many frames
@@ -261,6 +260,7 @@ public:
 		int emissive_lights = 0; // the first emissives (the brightest) lit as lights: exactly, with traced shadows
 		bool multi_bounce = true; // off-screen hits light from the radiance cache
 		int light_change_age = 1 << 20; // frames since the light sources changed (0: this frame): the GI follows quickly for a while
+		float reflection_screen_distance = 24.0f; // how far a reflection ray is searched for on screen
 		int reflection_mode = 2; // 0: Godot's own, 1: screen space, 2: screen space then the collision shapes, 3: and the probes
 		float reflection_cutoff = 0.5f; // rougher surfaces reflect the bounce light around them
 		bool fog_traced = true; // off: the scene's shaders draw a planet's fog themselves, without shadows in it
