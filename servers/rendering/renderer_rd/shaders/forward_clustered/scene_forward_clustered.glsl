@@ -1119,14 +1119,11 @@ vec4 volumetric_fog_process(vec2 screen_uv, float z) {
 			float past = clamp(far.a / max(near.a, 1e-6), 1e-6, 1.0); // what the fog between the two lets through
 			float through = pow(past, share);
 			return vec4(mix(near.rgb, far.rgb, past < 0.999 ? (1.0 - through) / (1.0 - past) : share), near.a * through);
+		} else if (sides[0].x > 0.0 && z * sides[0].x < 2.0 * sides[0].y) {
+			return fog_farther(near, z * sides[0].x / sides[0].y);
 		}
-		// On one side alone: its fog, if about as deep. A window's frame says nothing about the street's fog before a far
-		// roof, nor a far roof about the room's: the map knows both.
-		vec2 side = sides[0].x > 0.0 ? sides[0] : sides[1];
-		float ratio = z * side.x / max(side.y, 1e-9);
-		if (ratio > 0.5 && ratio < 2.0) {
-			return fog_farther(sides[0].x > 0.0 ? near : far, ratio);
-		}
+		// Only much nearer ones, as a window's frame before a far roof, or only farther ones, as a dark room behind a window's
+		// bar: their light isn't the fog's before this surface. The map knows it.
 	}
 	vec3 fog_pos = vec3(screen_uv, z * implementation_data.volumetric_fog_inv_length);
 	if (fog_pos.z < 0.0) {
