@@ -35,7 +35,7 @@ layout(location = 1) out vec4 offset[3];
 layout(push_constant, std430) uniform Params {
 	vec2 inv_size;
 	float threshold;
-	float reserved;
+	uint linear_color;
 }
 params;
 
@@ -69,23 +69,33 @@ layout(location = 0) out vec2 edges;
 layout(push_constant, std430) uniform Params {
 	vec2 inv_size;
 	float threshold;
-	float reserved;
+	uint linear_color;
 }
 params;
 
 #define SMAA_LOCAL_CONTRAST_ADAPTATION_FACTOR 2.0
 
+// The threshold is meant for nonlinear colors: on linear ones it misses dark edges.
+vec3 get_color(vec2 uv) {
+	vec3 color = texture(color_tex, uv).rgb;
+	if (bool(params.linear_color)) {
+		color = max(color, vec3(0.0));
+		color = mix(1.055 * pow(color, vec3(1.0 / 2.4)) - 0.055, 12.92 * color, lessThan(color, vec3(0.0031308)));
+	}
+	return color;
+}
+
 void main() {
 	vec2 threshold = vec2(params.threshold);
 
 	vec4 delta;
-	vec3 C = texture(color_tex, tex_coord).rgb;
+	vec3 C = get_color(tex_coord);
 
-	vec3 Cleft = texture(color_tex, offset[0].xy).rgb;
+	vec3 Cleft = get_color(offset[0].xy);
 	vec3 t = abs(C - Cleft);
 	delta.x = max(max(t.r, t.g), t.b);
 
-	vec3 Ctop = texture(color_tex, offset[0].zw).rgb;
+	vec3 Ctop = get_color(offset[0].zw);
 	t = abs(C - Ctop);
 	delta.y = max(max(t.r, t.g), t.b);
 
@@ -95,21 +105,21 @@ void main() {
 		discard;
 	}
 
-	vec3 Cright = texture(color_tex, offset[1].xy).rgb;
+	vec3 Cright = get_color(offset[1].xy);
 	t = abs(C - Cright);
 	delta.z = max(max(t.r, t.g), t.b);
 
-	vec3 Cbottom = texture(color_tex, offset[1].zw).rgb;
+	vec3 Cbottom = get_color(offset[1].zw);
 	t = abs(C - Cbottom);
 	delta.w = max(max(t.r, t.g), t.b);
 
 	vec2 max_delta = max(delta.xy, delta.zw);
 
-	vec3 Cleftleft = texture(color_tex, offset[2].xy).rgb;
+	vec3 Cleftleft = get_color(offset[2].xy);
 	t = abs(Cleft - Cleftleft);
 	delta.z = max(max(t.r, t.g), t.b);
 
-	vec3 Ctoptop = texture(color_tex, offset[2].zw).rgb;
+	vec3 Ctoptop = get_color(offset[2].zw);
 	t = abs(Ctop - Ctoptop);
 	delta.w = max(max(t.r, t.g), t.b);
 

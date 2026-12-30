@@ -68,7 +68,7 @@ layout(location = 0) out vec4 out_color;
 layout(push_constant, std430) uniform Params {
 	vec2 inv_size;
 	uint use_debanding;
-	float pad;
+	uint linear_color;
 }
 params;
 
@@ -133,9 +133,14 @@ void main() {
 
 		vec4 blending_coord = fma(blending_offset, vec4(params.inv_size.xy, -params.inv_size.xy), tex_coord.xyxy);
 
-		out_color.rgb = blending_weight.x * textureLinear(color_tex, blending_coord.xy);
-		out_color.rgb += blending_weight.y * textureLinear(color_tex, blending_coord.zw);
-		out_color.rgb = linear_to_srgb(out_color.rgb);
+		if (bool(params.linear_color)) {
+			out_color.rgb = blending_weight.x * textureLod(color_tex, blending_coord.xy, 0.0).rgb;
+			out_color.rgb += blending_weight.y * textureLod(color_tex, blending_coord.zw, 0.0).rgb;
+		} else {
+			out_color.rgb = blending_weight.x * textureLinear(color_tex, blending_coord.xy);
+			out_color.rgb += blending_weight.y * textureLinear(color_tex, blending_coord.zw);
+			out_color.rgb = linear_to_srgb(out_color.rgb);
+		}
 		out_color.a = texture(color_tex, tex_coord).a;
 	}
 	if (bool(params.use_debanding)) {

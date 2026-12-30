@@ -859,7 +859,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 				}
 				dest_fb = FramebufferCacheRD::get_singleton()->get_cache(dest_texture);
 
-				smaa->process(rb, source_texture, dest_fb, rb->get_use_debanding() && !using_hdr);
+				smaa->process(rb, source_texture, dest_fb, rb->get_use_debanding() && !using_hdr, using_hdr);
 			}
 		} else {
 			RID source_texture = rb->get_texture(SNAME("Tonemapper"), SNAME("destination"));
@@ -876,7 +876,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 				}
 			}
 
-			smaa->process(rb, source_texture, dest_fb, rb->get_use_debanding() && !using_hdr);
+			smaa->process(rb, source_texture, dest_fb, rb->get_use_debanding() && !using_hdr, using_hdr);
 		}
 
 		RD::get_singleton()->draw_command_end_label();

@@ -56,7 +56,7 @@ private:
 	struct SMAAEdgePushConstant {
 		float inv_size[2];
 		float threshold;
-		float pad;
+		uint32_t linear_color;
 	};
 
 	struct SMAAWeightPushConstant {
@@ -69,7 +69,7 @@ private:
 	struct SMAABlendPushConstant {
 		float inv_size[2];
 		uint32_t use_debanding;
-		float pad;
+		uint32_t linear_color;
 	};
 
 	enum SMAABlendFlags {
@@ -105,7 +105,7 @@ public:
 	~SMAA();
 
 	void allocate_render_targets(Ref<RenderSceneBuffersRD> p_render_buffers);
-	void process(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_source_color, RID p_dst_framebuffer, bool p_use_debanding);
+	void process(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_source_color, RID p_dst_framebuffer, bool p_use_debanding, bool p_linear_color);
 };
 
 } // namespace RendererRD
