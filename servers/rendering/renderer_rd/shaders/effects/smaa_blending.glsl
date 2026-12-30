@@ -55,10 +55,14 @@ void main() {
 #[fragment]
 #version 450
 
+#VERSION_DEFINES
+
 layout(location = 0) in vec2 tex_coord;
 layout(location = 1) in vec4 offset;
 layout(set = 0, binding = 0) uniform sampler2D color_tex;
+#ifndef MODE_OUTPUT
 layout(set = 1, binding = 0) uniform sampler2D blend_tex;
+#endif
 
 layout(location = 0) out vec4 out_color;
 
@@ -114,6 +118,13 @@ vec3 screen_space_dither(vec2 frag_coord, float bit_alignment_diviser) {
 }
 
 void main() {
+#ifdef MODE_OUTPUT
+	// Linear colors, already smoothed.
+	out_color = texelFetch(color_tex, ivec2(gl_FragCoord.xy), 0);
+	if (!bool(params.linear_color)) {
+		out_color.rgb = linear_to_srgb(out_color.rgb);
+	}
+#else
 	vec4 a;
 	a.x = texture(blend_tex, offset.xy).a;
 	a.y = texture(blend_tex, offset.zw).g;
@@ -143,6 +154,7 @@ void main() {
 		}
 		out_color.a = texture(color_tex, tex_coord).a;
 	}
+#endif
 	if (bool(params.use_debanding)) {
 		// Divide by 255 to align to 8-bit quantization.
 		out_color.rgb += screen_space_dither(gl_FragCoord.xy, 255.0);

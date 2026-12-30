@@ -245,6 +245,12 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 				use_taa = false;
 			}
 
+			RSE::ViewportScreenSpaceAA screen_space_aa = p_viewport->screen_space_aa;
+			if (screen_space_aa == RSE::VIEWPORT_SCREEN_SPACE_AA_SMAA_FILMIC_T2X && (use_taa || scaling_type == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL || OS::get_singleton()->get_current_rendering_method() != "forward_plus")) {
+				WARN_PRINT_ONCE("Filmic SMAA T2x needs the Forward+ renderer and can't be used with TAA or a temporal upscaler. Falling back to Filmic SMAA.");
+				screen_space_aa = RSE::VIEWPORT_SCREEN_SPACE_AA_SMAA_FILMIC;
+			}
+
 			int target_width;
 			int target_height;
 			int render_width;
@@ -297,6 +303,8 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 			} else if (use_taa) {
 				// Default jitter count for TAA.
 				jitter_phase_count = 16;
+			} else if (screen_space_aa == RSE::VIEWPORT_SCREEN_SPACE_AA_SMAA_FILMIC_T2X) {
+				jitter_phase_count = 2;
 			}
 
 			p_viewport->internal_size = Size2(render_width, render_height);
@@ -313,7 +321,7 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 			rb_config.set_view_count(p_viewport->view_count);
 			rb_config.set_scaling_3d_mode(scaling_3d_mode);
 			rb_config.set_msaa_3d(msaa_3d);
-			rb_config.set_screen_space_aa(p_viewport->screen_space_aa);
+			rb_config.set_screen_space_aa(screen_space_aa);
 			rb_config.set_fsr_sharpness(p_viewport->fsr_sharpness);
 			rb_config.set_texture_mipmap_bias(texture_mipmap_bias);
 			rb_config.set_anisotropic_filtering_level(p_viewport->anisotropic_filtering_level);
@@ -1168,7 +1176,7 @@ void RendererViewport::_viewport_set_size(Viewport *p_viewport, int p_width, int
 }
 
 bool RendererViewport::_viewport_requires_motion_vectors(Viewport *p_viewport) {
-	return p_viewport->use_taa ||
+	return p_viewport->use_taa || p_viewport->screen_space_aa == RSE::VIEWPORT_SCREEN_SPACE_AA_SMAA_FILMIC_T2X ||
 			RSE::scaling_3d_mode_type(p_viewport->scaling_3d_mode) == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL ||
 			p_viewport->debug_draw == RSE::VIEWPORT_DEBUG_DRAW_MOTION_VECTORS || p_viewport->force_motion_vectors;
 }
@@ -1488,7 +1496,15 @@ void RendererViewport::viewport_set_screen_space_aa(RID p_viewport, RSE::Viewpor
 	if (viewport->screen_space_aa == p_mode) {
 		return;
 	}
+
+	bool motion_vectors_before = _viewport_requires_motion_vectors(viewport);
 	viewport->screen_space_aa = p_mode;
+
+	bool motion_vectors_after = _viewport_requires_motion_vectors(viewport);
+	if (motion_vectors_before != motion_vectors_after) {
+		num_viewports_with_motion_vectors += motion_vectors_after ? 1 : -1;
+	}
+
 	_configure_3d_render_buffers(viewport);
 }
 

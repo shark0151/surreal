@@ -5560,7 +5560,14 @@
 		<constant name="VIEWPORT_SCREEN_SPACE_AA_SMAA" value="2" enum="ViewportScreenSpaceAA">
 			Use subpixel morphological antialiasing. SMAA may produce clearer results than FXAA, but at a slightly higher performance cost.
 		</constant>
-		<constant name="VIEWPORT_SCREEN_SPACE_AA_MAX" value="3" enum="ViewportScreenSpaceAA">
+		<constant name="VIEWPORT_SCREEN_SPACE_AA_SMAA_FILMIC" value="3" enum="ViewportScreenSpaceAA">
+			Use Filmic SMAA, a later version of SMAA. It finds edges by the pattern around them, so it blurs less of the detail in textures at the same cost.
+		</constant>
+		<constant name="VIEWPORT_SCREEN_SPACE_AA_SMAA_FILMIC_T2X" value="4" enum="ViewportScreenSpaceAA">
+			Use Filmic SMAA T2x, which also shifts the camera by a fraction of a pixel every other frame and averages each two frames. Fine details and slow movement flicker less, and it stays sharper in motion than TAA.
+			[b]Note:[/b] Only supported in the Forward+ renderer. It can't be used with TAA, FSR 2, FSR 3, FSR 4 or MetalFX Temporal. In both cases Filmic SMAA is used instead.
+		</constant>
+		<constant name="VIEWPORT_SCREEN_SPACE_AA_MAX" value="5" enum="ViewportScreenSpaceAA">
 			Represents the size of the [enum ViewportScreenSpaceAA] enum.
 		</constant>
 		<constant name="VIEWPORT_OCCLUSION_BUILD_QUALITY_LOW" value="0" enum="ViewportOcclusionCullingBuildQuality">

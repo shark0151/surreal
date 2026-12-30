@@ -483,7 +483,9 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 	}
 
 	bool use_fxaa = rb->get_screen_space_aa() == RSE::VIEWPORT_SCREEN_SPACE_AA_FXAA;
-	bool use_smaa = smaa && rb->get_screen_space_aa() == RSE::VIEWPORT_SCREEN_SPACE_AA_SMAA;
+	const bool use_smaa_t2x = rb->get_screen_space_aa() == RSE::VIEWPORT_SCREEN_SPACE_AA_SMAA_FILMIC_T2X;
+	const bool use_filmic_smaa = use_smaa_t2x || rb->get_screen_space_aa() == RSE::VIEWPORT_SCREEN_SPACE_AA_SMAA_FILMIC;
+	bool use_smaa = smaa && (use_filmic_smaa || rb->get_screen_space_aa() == RSE::VIEWPORT_SCREEN_SPACE_AA_SMAA);
 	// If doing bilinear or nearest scaling + FXAA / SMAA, the framebuffer must be scaled in a framebuffer copy after AA is applied.
 	bool using_scaling_pass = spatial_upscaler || ((use_fxaa || use_smaa) && (scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_BILINEAR || scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_NEAREST));
 
@@ -843,6 +845,25 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 
 		bool using_hdr = texture_storage->render_target_is_using_hdr(render_target);
 
+		RendererRD::SMAA::TemporalParameters temporal;
+		if (use_smaa_t2x) {
+			temporal.orthogonal = p_render_data->scene_data->cam_orthogonal;
+			temporal.delta_time = float(time_step);
+		}
+		auto process_smaa = [&](RID p_source, RID p_framebuffer, uint32_t p_view) {
+			if (use_smaa_t2x) {
+				const RenderSceneDataRD *scene_data = p_render_data->scene_data;
+				Projection correction;
+				correction.set_depth_correction(true, true, false);
+				temporal.reprojection = (correction * scene_data->prev_view_projection[p_view]) * scene_data->prev_cam_transform.affine_inverse() * scene_data->cam_transform * (correction * scene_data->view_projection[p_view]).inverse();
+				temporal.z_near = scene_data->view_projection[p_view].get_z_near();
+				temporal.z_far = scene_data->view_projection[p_view].get_z_far();
+				temporal.depth = rb->get_opaque_depth_texture(p_view);
+				temporal.velocity = rb->get_velocity_buffer(false, p_view);
+			}
+			smaa->process(rb, p_source, p_framebuffer, rb->get_use_debanding() && !using_hdr, using_hdr, use_filmic_smaa, p_view, use_smaa_t2x ? &temporal : nullptr);
+		};
+
 		RID dest_fb;
 		if (using_scaling_pass) {
 			rb->create_texture(SNAME("SMAA"), SNAME("destination"), rb->get_base_data_format(), RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT, RD::TEXTURE_SAMPLES_1, Size2i(), 0, 1, true, true);
@@ -859,7 +880,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 				}
 				dest_fb = FramebufferCacheRD::get_singleton()->get_cache(dest_texture);
 
-				smaa->process(rb, source_texture, dest_fb, rb->get_use_debanding() && !using_hdr, using_hdr);
+				process_smaa(source_texture, dest_fb, v);
 			}
 		} else {
 			RID source_texture = rb->get_texture(SNAME("Tonemapper"), SNAME("destination"));
@@ -876,7 +897,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 				}
 			}
 
-			smaa->process(rb, source_texture, dest_fb, rb->get_use_debanding() && !using_hdr, using_hdr);
+			process_smaa(source_texture, dest_fb, 0);
 		}
 
 		RD::get_singleton()->draw_command_end_label();

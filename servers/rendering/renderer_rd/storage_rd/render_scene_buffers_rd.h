@@ -334,6 +334,13 @@ public:
 	RID get_depth_texture();
 	RID get_depth_texture(const uint32_t p_layer);
 
+	// Without the see-through surfaces that write depth (refraction does), if there may be any: what shows through them
+	// doesn't move as they do.
+	bool opaque_depth_copied = false; // this frame, to RB_TEX_BACK_DEPTH
+	RID get_opaque_depth_texture(const uint32_t p_layer) {
+		return opaque_depth_copied ? get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, p_layer, 0) : get_depth_texture(p_layer);
+	}
+
 	RID get_depth_msaa() const {
 		return get_texture(RB_SCOPE_BUFFERS, RB_TEX_DEPTH_MSAA);
 	}

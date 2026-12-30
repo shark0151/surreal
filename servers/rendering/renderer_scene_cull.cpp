@@ -2715,7 +2715,12 @@ void RendererSceneCull::render_camera(const Ref<RenderSceneBuffers> &p_render_bu
 
 	Vector2 jitter;
 	float taa_frame_count = 0.0f;
-	if (p_jitter_phase_count > 0) {
+	if (p_jitter_phase_count == 2) {
+		// Filmic SMAA T2x: a quarter of a pixel one way, then the other.
+		const bool odd = RSG::rasterizer->get_frame_number() % 2;
+		jitter = (odd ? Vector2(-0.5, 0.5) : Vector2(0.5, -0.5)) / p_viewport_size;
+		taa_frame_count = odd;
+	} else if (p_jitter_phase_count > 0) {
 		uint32_t current_jitter_count = camera_jitter_array.size();
 		if (p_jitter_phase_count != current_jitter_count) {
 			// Resize the jitter array and fill it with the pre-computed Halton sequence.

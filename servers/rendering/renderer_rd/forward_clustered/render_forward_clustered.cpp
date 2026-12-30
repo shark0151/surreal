@@ -1978,6 +1978,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	}
 
 	bool using_upscaling = scale_type != SCALE_NONE;
+	const bool using_smaa_t2x = rb->get_screen_space_aa() == RSE::VIEWPORT_SCREEN_SPACE_AA_SMAA_FILMIC_T2X;
 
 	// check if we need motion vectors
 	bool motion_vectors_required;
@@ -1987,7 +1988,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		motion_vectors_required = true;
 	} else if (!is_reflection_probe && using_taa) {
 		motion_vectors_required = true;
-	} else if (!is_reflection_probe && using_upscaling) {
+	} else if (!is_reflection_probe && (using_upscaling || using_smaa_t2x)) {
 		motion_vectors_required = true;
 	} else {
 		motion_vectors_required = false;
@@ -2017,7 +2018,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	bool using_external_gi = false; // a pre-opaque effect writes the GI buffers (COMPOSITOR_EFFECT_FLAG_PROVIDES_GI)
 	bool reverse_cull = p_render_data->scene_data->cam_transform.basis.determinant() < 0;
 	bool using_ssil = !is_reflection_probe && p_render_data->environment.is_valid() && environment_get_ssil_enabled(p_render_data->environment);
-	bool using_motion_pass = rb_data.is_valid() && using_upscaling;
+	bool using_motion_pass = rb_data.is_valid() && (using_upscaling || using_smaa_t2x);
 
 	if (is_reflection_probe) {
 		uint32_t resolution = light_storage->reflection_probe_instance_get_resolution(p_render_data->reflection_probe);
@@ -2470,7 +2471,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	// Shadow pass can change the base uniform set samplers.
 	_update_render_base_uniform_set();
 
-	uint32_t opaque_pass_uniform_buffer_index = _setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, true, using_motion_pass);
+	uint32_t opaque_pass_uniform_buffer_index = _setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, true, rb_data.is_valid() && using_upscaling);
 
 	RID rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE, p_render_data, is_multiview, radiance_texture, samplers, opaque_pass_uniform_buffer_index, true);
 
@@ -2658,6 +2659,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			_render_buffers_copy_depth_texture(p_render_data);
 		}
 	}
+	if (rb_data.is_valid()) {
+		rb->opaque_depth_copied = scene_state.used_depth_texture;
+	}
 
 	{
 		if (using_separate_specular) {
@@ -2708,8 +2712,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 		bool compositor_needs_resolved_depth = _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_ACCESS_RESOLVED_DEPTH, RSE::CompositorEffectCallbackType::COMPOSITOR_EFFECT_CALLBACK_TYPE_POST_TRANSPARENT);
 		bool using_dof = RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes);
-		bool resolve_transparent_depth = (using_taa || using_upscaling || using_dof || compositor_needs_resolved_depth);
-		bool resolve_velocity_buffer = (using_taa || using_upscaling || ce_needs_motion_vectors) && (color_pass_flags & COLOR_PASS_FLAG_MOTION_VECTORS) && rb->has_velocity_buffer(true);
+		bool resolve_transparent_depth = (using_taa || using_upscaling || using_smaa_t2x || using_dof || compositor_needs_resolved_depth);
+		bool resolve_velocity_buffer = (using_taa || using_upscaling || using_smaa_t2x || ce_needs_motion_vectors) && (color_pass_flags & COLOR_PASS_FLAG_MOTION_VECTORS) && rb->has_velocity_buffer(true);
 
 		RENDER_TIMESTAMP("Resolve Color");
 		for (uint32_t v = 0; v < rb->get_view_count(); v++) {
