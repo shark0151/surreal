@@ -1499,7 +1499,7 @@ float sized_nl(float p_nl, float p_size, float p_dist) {
 // a character stands on lies inside the character, and a ray leaving it doesn't see it.
 vec3 direct_light(vec3 x, vec3 n) {
 	vec3 light = f.ambient.rgb;
-	vec3 o = x + n * 0.02;
+	vec3 o = x + n * 0.002; // further off, the sun slips past what stands on the surface
 	int k = -1; // the sun, then the omni lights, then the spot lights
 	while (true) {
 		// The next light that gives x some, on to it at once: the threads trace their shadow rays together (one blocked
@@ -4959,6 +4959,13 @@ void main() {
 	glow = false;
 	rng_state = hash_u(uint(px.x) | (uint(px.y) << 16u)) ^ 0x3c6ef372u; // the same for all its threads
 	for (int k = 0; k < THREADS; k++) {
+		shorts += part_pos[share_of(k)].w;
+	}
+	// The short hits' sky light: a ray each for the threads but the first, at hits spread evenly over them all.
+	const float SKY_RAYS = float(THREADS - 1);
+	float nth_short = thread > 0 ? (float(thread - 1) + rng()) / SKY_RAYS * shorts : -1.0;
+	shorts = 0.0;
+	for (int k = 0; k < THREADS; k++) {
 		uint at = share_of(k);
 		light += part_light[at];
 		near += part_near[at];
@@ -4966,9 +4973,10 @@ void main() {
 		rays_lean += part_lean[at];
 		spread += part_spread[at];
 		glow = glow || part_n[at].w > 0.0;
-		// One of the short hits, by chance, takes the emissives' and the sky's light for all.
+		// One of the short hits, by chance, takes the emissives' light for all.
+		float before = shorts;
 		shorts += part_pos[at].w;
-		if (part_pos[at].w > 0.0 && rng() * shorts < part_pos[at].w) {
+		if (part_pos[at].w > 0.0 && (thread == 0 ? rng() * shorts < part_pos[at].w : nth_short >= before)) {
 			short_pos = part_pos[at].xyz;
 			short_n = part_n[at].xyz;
 			short_weight = part_weight[at];
@@ -4984,9 +4992,9 @@ void main() {
 	slope.xy = slope.xy / float(RAYS) - rays_lean * dot(light.rgb, LUM);
 	slope.zw = -slope.zw / float(max(cosine_rays, 1));
 	// For a short hit, as a bounce: the emissives' light (all of them, lit as lights too: no shading of Godot's there) and
-	// the sky's, a ray each, a thread each.
+	// the sky's, a thread for the first, the others for the second.
 	vec3 bounced = vec3(0.0);
-	if (shorts > 0.0 && thread < 2) {
+	if (shorts > 0.0) {
 		rng_state ^= hash_u(uint(thread) + 1u);
 		int emissives = int(f.reflect.z);
 		vec3 o;
@@ -5005,14 +5013,14 @@ void main() {
 				d = -l;
 				carried = emissive_clamped(carried);
 			}
-		} else if (thread == 1) {
+		} else if (thread > 0) {
 			mat2x3 sb = across(short_n);
-			float u = rng();
+			float u = (float(thread - 1) + rng()) / SKY_RAYS;
 			float phi = 6.2831853 * rng();
 			d = normalize(sb[0] * (sqrt(u) * cos(phi)) + sb[1] * (sqrt(u) * sin(phi)) + short_n * sqrt(max(0.0, 1.0 - u)));
-			o = short_pos + short_n * 0.02;
+			o = short_pos + short_n * 0.002;
 			reach = scene_exit(o, d);
-			carried = background_from(short_pos, d);
+			carried = background_from(short_pos, d) / SKY_RAYS;
 			// From the sky's side, as the emissives'.
 			o += d * reach;
 			d = -d;
@@ -5026,7 +5034,10 @@ void main() {
 	if (thread != 0 || !inside) {
 		return;
 	}
-	bounced = part_bounced[share_of(0)] + part_bounced[share_of(1)];
+	bounced = vec3(0.0);
+	for (int k = 0; k < THREADS; k++) {
+		bounced += part_bounced[share_of(k)];
+	}
 	light.rgb += bounced;
 	if (shorts > 0.0) {
 		slope.xy += slope_of(normalize(short_pos - x), xn, tb) * dot(bounced, LUM);
