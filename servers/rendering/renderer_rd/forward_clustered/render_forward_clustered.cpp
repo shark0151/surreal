@@ -4714,7 +4714,8 @@ void RenderForwardClustered::_geometry_instance_add_surface_with_material(Geomet
 		flags |= GeometryInstanceSurfaceDataCache::FLAG_USES_PARTICLE_TRAILS;
 	}
 
-	if (p_material->shader_data->is_animated()) {
+	// Where a shader puts its vertices itself, the depth doesn't tell how they moved.
+	if (p_material->shader_data->is_animated() || p_material->shader_data->uses_position) {
 		flags |= GeometryInstanceSurfaceDataCache::FLAG_USES_MOTION_VECTOR;
 	}
 

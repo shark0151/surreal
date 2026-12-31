@@ -358,6 +358,9 @@ void SMAA::process_temporal(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_ds
 
 	TemporalPushConstant push_constant = {};
 	MaterialStorage::store_camera(p_temporal.reprojection, push_constant.reprojection);
+	for (int i = 0; i < 4; i++) {
+		push_constant.translation[i] = p_temporal.translation[i];
+	}
 	push_constant.size[0] = size.width;
 	push_constant.size[1] = size.height;
 	push_constant.z_near = p_temporal.z_near;

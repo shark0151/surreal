@@ -21,6 +21,7 @@ void main() {
 
 layout(push_constant, std430) uniform Params {
 	highp mat4 reprojection;
+	highp vec4 translation;
 	ivec2 size;
 	float z_near;
 	float z_far;
@@ -33,8 +34,8 @@ params;
 
 #ifdef MODE_MOTION
 
-// The motion, the depth, and the depth it had a frame ago of the nearest of every four pixels: smoothed edges reach past
-// what they belong to.
+// The motion, one over the distance, and what that was a frame ago, of the nearest of every four pixels: smoothed edges
+// reach past what they belong to.
 
 layout(set = 0, binding = 0) uniform sampler2D source_depth;
 layout(set = 0, binding = 1) uniform sampler2D source_velocity;
@@ -53,17 +54,21 @@ void main() {
 		}
 	}
 
+	// The sky is endlessly far away, not at the far plane: the camera's own movement doesn't move it.
+	float nearness = 0.0;
+	if (depth > 0.0) {
+		nearness = params.orthogonal ? 1.0 / mix(params.z_far, params.z_near, depth) : (params.z_near + depth * (params.z_far - params.z_near)) / (params.z_near * params.z_far);
+	}
+
 	// Only what moves by itself has drawn its motion, elsewhere it's -1.
 	vec2 uv = (vec2(nearest) + 0.5) / vec2(params.size);
-	vec4 previous = params.reprojection * vec4(uv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
+	vec4 previous = params.reprojection * vec4(uv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0) + params.translation * (params.orthogonal ? 1.0 : nearness);
 	vec2 velocity = texelFetch(source_velocity, nearest, 0).xy;
 	if (all(lessThanEqual(velocity, vec2(-1.0)))) {
 		velocity = 0.5 + previous.xy / previous.w * 0.5 - uv;
 	}
 
-	float linear_depth = params.orthogonal ? mix(params.z_far, params.z_near, depth) : params.z_near * params.z_far / (params.z_near + depth * (params.z_far - params.z_near));
-	float previous_depth = params.orthogonal ? linear_depth : linear_depth * previous.w;
-	out_motion = vec4(velocity, linear_depth, previous_depth);
+	out_motion = vec4(velocity, nearness, params.orthogonal ? nearness : nearness / previous.w);
 }
 
 #endif // MODE_MOTION
@@ -82,7 +87,7 @@ void main() {
 	vec4 nearest = texelFetch(motion, pos, 0);
 	for (int i = 0; i < 9; i++) {
 		vec4 neighbor = texelFetch(motion, clamp(pos + ivec2(i % 3, i / 3) - 1, ivec2(0), half_size - 1), 0);
-		nearest = neighbor.z < nearest.z ? neighbor : nearest;
+		nearest = neighbor.z > nearest.z ? neighbor : nearest;
 	}
 
 	// Hidden behind something nearer that moved another way.
@@ -91,9 +96,9 @@ void main() {
 	front.z = nearest.w;
 	for (int i = 0; i < 4; i++) {
 		vec4 neighbor = texelFetch(previous_motion, clamp(ivec2(floor(previous_pos)) + ivec2(i & 1, i >> 1), ivec2(0), half_size - 1), 0);
-		front = neighbor.z < front.z ? neighbor : front;
+		front = neighbor.z > front.z ? neighbor : front;
 	}
-	float hidden = smoothstep(0.02, 0.05, 1.0 - front.z / nearest.w);
+	float hidden = smoothstep(0.02, 0.05, (front.z - nearest.w) / max(front.z, 1e-7));
 	hidden *= smoothstep(0.1, 0.5, length((front.xy - nearest.xy) * vec2(params.size)));
 	out_reprojection = vec4(nearest.xy, params.reset ? 0.0 : 1.0 - hidden, 0.0);
 }

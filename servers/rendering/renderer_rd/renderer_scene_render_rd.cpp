@@ -855,7 +855,10 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 				const RenderSceneDataRD *scene_data = p_render_data->scene_data;
 				Projection correction;
 				correction.set_depth_correction(true, true, false);
-				temporal.reprojection = (correction * scene_data->prev_view_projection[p_view]) * scene_data->prev_cam_transform.affine_inverse() * scene_data->cam_transform * (correction * scene_data->view_projection[p_view]).inverse();
+				const Projection previous_projection = correction * scene_data->prev_view_projection[p_view];
+				const Transform3D moved = scene_data->prev_cam_transform.affine_inverse() * scene_data->cam_transform;
+				temporal.reprojection = previous_projection * Transform3D(moved.basis) * (correction * scene_data->view_projection[p_view]).inverse();
+				temporal.translation = previous_projection.xform(Vector4(moved.origin.x, moved.origin.y, moved.origin.z, 0.0));
 				temporal.z_near = scene_data->view_projection[p_view].get_z_near();
 				temporal.z_far = scene_data->view_projection[p_view].get_z_far();
 				temporal.depth = rb->get_opaque_depth_texture(p_view);

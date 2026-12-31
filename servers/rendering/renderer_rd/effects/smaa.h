@@ -89,6 +89,7 @@ private:
 	// Filmic SMAA T2x.
 	struct TemporalPushConstant {
 		float reprojection[16];
+		float translation[4];
 		int32_t size[2];
 		float z_near;
 		float z_far;
@@ -129,7 +130,10 @@ public:
 	struct TemporalParameters {
 		RID depth;
 		RID velocity;
-		Projection reprojection; // From this frame's clip space to the previous one's, without the camera's shift.
+		// From this frame's clip space to the previous one's, without the camera's shift: how the camera turned, and how it
+		// moved, which counts by one over the distance.
+		Projection reprojection;
+		Vector4 translation;
 		float z_near = 0.0f;
 		float z_far = 0.0f;
 		bool orthogonal = false;
