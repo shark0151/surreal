@@ -194,6 +194,7 @@ public:
 	static constexpr int NODE_FLOATS = 8;
 
 	struct Snapshot {
+		ObjectID world; // the World3D the node is in
 		Vector<float> primitives;
 		int primitive_count = 0;
 		uint64_t primitives_version = 0; // primitives and nodes: uploaded only when this changes
@@ -367,16 +368,24 @@ private:
 	// Traced shadows: the lights a view draws whose shadows are traced (PXTGI3D marks them), at most this many (the
 	// suns, then the nearest); a layer of the mask each.
 	static constexpr int MAX_TRACED_SHADOWS = 8;
-	RID shaders[PASS_COUNT];
-	RID pipelines[PASS_COUNT];
+	// The shaders and samplers, shared by every world's effect.
+	static RID shaders[PASS_COUNT];
+	static RID pipelines[PASS_COUNT];
 	// The tracing passes again, built to walk the shapes and the meshes in one loop (Snapshot::mesh_walk).
-	RID mesh_walk_shaders[PASS_COUNT];
-	RID mesh_walk_pipelines[PASS_COUNT];
+	static RID mesh_walk_shaders[PASS_COUNT];
+	static RID mesh_walk_pipelines[PASS_COUNT];
+	static RID linear_sampler;
+	static RID mip_sampler;
+	static RID repeat_sampler; // as mip_sampler, repeating
+	static RID nearest_sampler;
+	static bool shaders_failed;
+
+	// One effect a world, with that world's shapes and radiance cache.
+	static HashMap<ObjectID, Ref<PhysXGIEffect>> effects;
+	// The effect of the world PXTGI3D last left: hidden and shown again, the node goes on with its cache.
+	static Ref<PhysXGIEffect> parked_effect;
+	ObjectID world;
 	bool mesh_walk = false; // this frame's
-	RID linear_sampler;
-	RID mip_sampler;
-	RID repeat_sampler; // as mip_sampler, repeating
-	RID nearest_sampler;
 	RID data_buffer; // the frame's matrices
 	// Last frame's provided fog (screen, depth), bound for every pass at 60 and 61 (any texture when there was none).
 	RID prev_fog[2];
@@ -391,7 +400,6 @@ private:
 	int geometry_static_floats = 0; // where the dynamic part starts in the buffer
 	int geometry_dynamic_floats = 0;
 	int tree_capacity = 0; // floats, for the shapes' tree after them
-	bool failed = false;
 
 	// The radiance cache: surface patches the off-screen rays hit, hashed by position (cells growing with distance from
 	// the camera) and facing; each holds the light leaving it, bounce light included, refined a ray per frame.
@@ -411,6 +419,7 @@ private:
 
 	void _read_debug_cells(RenderingDevice *p_rd, const Vector3 &p_camera);
 
+	static bool _ensure_shaders(RenderingDevice *p_rd);
 	bool _ensure(RenderingDevice *p_rd);
 	// The frame's passes, collected by _dispatch, then run by stage. The passes of a stage run at the same time: none may
 	// use what another one of them writes (the cache's cells excepted: their passes claim and read them atomically).
@@ -450,7 +459,7 @@ public:
 	static void detach_world(const ObjectID &p_world);
 	static void install(World3D *p_world, Camera3D *p_camera);
 
-	static Ref<PhysXGIEffect> get_shared();
+	static Ref<PhysXGIEffect> get_effect(const ObjectID &p_world);
 	static void free_shared();
 
 	PhysXGIEffect();

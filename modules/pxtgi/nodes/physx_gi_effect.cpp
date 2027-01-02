@@ -61,10 +61,19 @@ LocalVector<PhysXGIEffect::DebugCell> PhysXGIEffect::debug_cells;
 uint64_t PhysXGIEffect::debug_cell_serial = 0;
 uint32_t PhysXGIEffect::debug_stats[PhysXGIEffect::STAT_COUNT] = {};
 uint64_t PhysXGIEffect::debug_stat_serial = 0;
+RID PhysXGIEffect::shaders[PASS_COUNT];
+RID PhysXGIEffect::pipelines[PASS_COUNT];
+RID PhysXGIEffect::mesh_walk_shaders[PASS_COUNT];
+RID PhysXGIEffect::mesh_walk_pipelines[PASS_COUNT];
+RID PhysXGIEffect::linear_sampler;
+RID PhysXGIEffect::mip_sampler;
+RID PhysXGIEffect::repeat_sampler;
+RID PhysXGIEffect::nearest_sampler;
+bool PhysXGIEffect::shaders_failed = false;
+HashMap<ObjectID, Ref<PhysXGIEffect>> PhysXGIEffect::effects;
+Ref<PhysXGIEffect> PhysXGIEffect::parked_effect;
 
 namespace {
-
-Ref<PhysXGIEffect> shared_effect;
 
 // The frame's camera, shared by every pass at binding 9, and the view-space helpers. Positions are rebuilt from depth
 // exactly as Godot's gi.glsl does (reverse-Z depth, linearised with the near / far planes); pixel_from_view is its
@@ -6965,24 +6974,55 @@ void PhysXGIEffect::detach_world(const ObjectID &p_world) {
 		return;
 	}
 	worlds.erase(p_world);
-	PhysXCompositorEffects::uninstall(p_world, get_shared());
+	if (const Ref<PhysXGIEffect> *effect = effects.getptr(p_world)) {
+		PhysXCompositorEffects::uninstall(p_world, *effect);
+		parked_effect = *effect;
+		effects.erase(p_world);
+	}
 }
 
 void PhysXGIEffect::install(World3D *p_world, Camera3D *p_camera) {
 	ERR_FAIL_NULL(p_world);
 	ERR_FAIL_COND(!worlds.has(p_world->get_instance_id()));
-	PhysXCompositorEffects::install(p_world, p_camera, get_shared(), PhysXCompositorEffects::ORDER_GI);
+	PhysXCompositorEffects::install(p_world, p_camera, get_effect(p_world->get_instance_id()), PhysXCompositorEffects::ORDER_GI);
 }
 
-Ref<PhysXGIEffect> PhysXGIEffect::get_shared() {
-	if (shared_effect.is_null()) {
-		shared_effect.instantiate();
+Ref<PhysXGIEffect> PhysXGIEffect::get_effect(const ObjectID &p_world) {
+	Ref<PhysXGIEffect> &effect = effects[p_world];
+	if (effect.is_null() && parked_effect.is_valid() && parked_effect->world == p_world) {
+		effect = parked_effect;
+		parked_effect.unref();
 	}
-	return shared_effect;
+	if (effect.is_null()) {
+		effect.instantiate();
+		effect->world = p_world;
+	}
+	return effect;
 }
 
 void PhysXGIEffect::free_shared() {
-	shared_effect.unref();
+	effects.clear();
+	parked_effect.unref();
+	godot_physx_run_on_render_thread([]() {
+		RenderingDevice *rd = RenderingServer::get_singleton() ? RenderingServer::get_singleton()->get_rendering_device() : nullptr;
+		if (rd == nullptr) {
+			return;
+		}
+		for (int i = 0; i < PASS_COUNT; i++) {
+			for (RID *r : { &pipelines[i], &shaders[i], &mesh_walk_pipelines[i], &mesh_walk_shaders[i] }) {
+				if (r->is_valid()) {
+					rd->free_rid(*r);
+					*r = RID();
+				}
+			}
+		}
+		for (RID *r : { &linear_sampler, &mip_sampler, &repeat_sampler, &nearest_sampler }) {
+			if (r->is_valid()) {
+				rd->free_rid(*r);
+				*r = RID();
+			}
+		}
+	});
 }
 
 PhysXGIEffect::PhysXGIEffect() {
@@ -7001,14 +7041,7 @@ PhysXGIEffect::~PhysXGIEffect() {
 		if (rd == nullptr) {
 			return;
 		}
-		for (int i = 0; i < PASS_COUNT; i++) {
-			for (RID r : { pipelines[i], shaders[i], mesh_walk_pipelines[i], mesh_walk_shaders[i] }) {
-				if (r.is_valid()) {
-					rd->free_rid(r);
-				}
-			}
-		}
-		for (RID r : { linear_sampler, mip_sampler, repeat_sampler, nearest_sampler, data_buffer, primitive_buffer, cache_keys, cache_cells, bright_cells, geometry_buffer, mesh_textures, stats_buffer }) {
+		for (RID r : { data_buffer, primitive_buffer, cache_keys, cache_cells, bright_cells, geometry_buffer, mesh_textures, stats_buffer }) {
 			if (r.is_valid()) {
 				rd->free_rid(r);
 			}
@@ -7016,14 +7049,14 @@ PhysXGIEffect::~PhysXGIEffect() {
 	});
 }
 
-bool PhysXGIEffect::_ensure(RenderingDevice *p_rd) {
-	if (shaders[PASS_RESOLVE].is_valid()) {
+bool PhysXGIEffect::_ensure_shaders(RenderingDevice *p_rd) {
+	if (nearest_sampler.is_valid()) { // made last
 		return true;
 	}
-	if (failed) {
+	if (shaders_failed) {
 		return false;
 	}
-	failed = true;
+	shaders_failed = true;
 	for (int i = 0; i < PASS_COUNT; i++) {
 		// The tracing passes twice: walking the shapes alone, and the shapes and the meshes in one loop.
 		const bool traces = i == PASS_REFLECT || i == PASS_CACHE || i == PASS_REFERENCE || i == PASS_SHADOW || i == PASS_PT_TRACE || i == PASS_VOLUME || i == PASS_FOG;
@@ -7069,6 +7102,17 @@ bool PhysXGIEffect::_ensure(RenderingDevice *p_rd) {
 	state.mag_filter = RD::SAMPLER_FILTER_NEAREST;
 	state.min_filter = RD::SAMPLER_FILTER_NEAREST;
 	nearest_sampler = p_rd->sampler_create(state);
+	shaders_failed = false;
+	return true;
+}
+
+bool PhysXGIEffect::_ensure(RenderingDevice *p_rd) {
+	if (!_ensure_shaders(p_rd)) {
+		return false;
+	}
+	if (data_buffer.is_valid()) {
+		return true;
+	}
 	data_buffer = p_rd->uniform_buffer_create(sizeof(FrameData));
 	{
 		Vector<uint8_t> zeros;
@@ -7089,7 +7133,6 @@ bool PhysXGIEffect::_ensure(RenderingDevice *p_rd) {
 		zeros.fill(0);
 		stats_buffer = p_rd->storage_buffer_create(zeros.size(), zeros);
 	}
-	failed = false;
 	return true;
 }
 
@@ -7354,10 +7397,17 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	Snapshot s;
 	{
 		MutexLock lock(mutex);
-		if (settings.is_empty()) {
+		const Snapshot *found = nullptr;
+		for (const KeyValue<ObjectID, Snapshot> &E : settings) {
+			if (E.value.world == world) {
+				found = &E.value;
+				break;
+			}
+		}
+		if (found == nullptr) {
 			return;
 		}
-		s = settings.begin()->value;
+		s = *found;
 	}
 	if (p_render_data == nullptr) {
 		return;

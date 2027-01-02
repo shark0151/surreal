@@ -218,6 +218,7 @@ class PXTGI3D : public Node3D {
 	// node_removed, so finding the shapes again never walks the whole scene.
 	HashSet<ObjectID> tracked;
 	ObjectID tracked_root; // the node they were found under (the edited scene in the editor); none: walk again
+	HashMap<ObjectID, ObjectID> viewport_worlds; // the viewports under it and their worlds: only nodes in this node's are tracked
 	bool tracked_changed = true; // a tracked node came or went (or a look or shape changed): find the shapes again
 	int frames_since_rescan = 0;
 	// Each tracked shape's and mesh's look (albedo, emission), worked out once and then again each frame for those that

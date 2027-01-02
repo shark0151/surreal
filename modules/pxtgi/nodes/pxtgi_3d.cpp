@@ -123,6 +123,7 @@ void PXTGI3D::_deactivate() {
 	get_tree()->disconnect("node_added", callable_mp(this, &PXTGI3D::_node_added));
 	get_tree()->disconnect("node_removed", callable_mp(this, &PXTGI3D::_node_removed));
 	tracked.clear();
+	viewport_worlds.clear();
 	looks.clear();
 	tracked_root = ObjectID();
 	_detach();
@@ -874,12 +875,22 @@ bool is_tracked(const Node *p_node) {
 	return Object::cast_to<MeshInstance3D>(p_node) != nullptr;
 }
 
-void collect(Node *p_node, HashSet<ObjectID> &r_tracked) {
-	if (is_tracked(p_node)) {
+ObjectID world_of(const Viewport *p_viewport) {
+	const Ref<World3D> world = p_viewport ? p_viewport->find_world_3d() : Ref<World3D>();
+	return world.is_valid() ? world->get_instance_id() : ObjectID();
+}
+
+// The tracked nodes in p_world under p_node, which is in p_node_world, and the worlds of the viewports there.
+void collect(Node *p_node, const ObjectID &p_world, ObjectID p_node_world, HashSet<ObjectID> &r_tracked, HashMap<ObjectID, ObjectID> &r_viewports) {
+	if (const Viewport *viewport = Object::cast_to<Viewport>(p_node)) {
+		p_node_world = world_of(viewport);
+		r_viewports.insert(p_node->get_instance_id(), p_node_world);
+	}
+	if (p_node_world == p_world && is_tracked(p_node)) {
 		r_tracked.insert(p_node->get_instance_id());
 	}
 	for (int i = 0; i < p_node->get_child_count(); i++) {
-		collect(p_node->get_child(i), r_tracked);
+		collect(p_node->get_child(i), p_world, p_node_world, r_tracked, r_viewports);
 	}
 }
 
@@ -1847,21 +1858,27 @@ void PXTGI3D::_track_all(Node *p_root) {
 	texture_averages.clear();
 	surface_areas.clear();
 	traced_builds.clear();
-	collect(p_root, tracked);
+	viewport_worlds.clear();
+	collect(p_root, attached_world, world_of(p_root->get_viewport()), tracked, viewport_worlds);
 	tracked_root = p_root->get_instance_id();
 	tracked_changed = true;
 }
 
 void PXTGI3D::_node_added(Node *p_node) {
-	if (tracked_root.is_null() || !is_tracked(p_node)) {
+	const Viewport *viewport = Object::cast_to<Viewport>(p_node);
+	if (tracked_root.is_null() || (viewport == nullptr && !is_tracked(p_node))) {
 		return;
 	}
 	const Node *root = ObjectDB::get_instance<Node>(tracked_root);
 	if (root == nullptr || (root != get_tree()->get_root() && !root->is_ancestor_of(p_node))) {
 		return;
 	}
-	tracked.insert(p_node->get_instance_id());
-	tracked_changed = true;
+	if (viewport != nullptr) {
+		viewport_worlds.insert(p_node->get_instance_id(), world_of(viewport));
+	} else if (world_of(p_node->get_viewport()) == attached_world) {
+		tracked.insert(p_node->get_instance_id());
+		tracked_changed = true;
+	}
 }
 
 void PXTGI3D::_node_removed(Node *p_node) {
@@ -1869,6 +1886,7 @@ void PXTGI3D::_node_removed(Node *p_node) {
 		looks.erase(p_node->get_instance_id());
 		tracked_changed = true;
 	}
+	viewport_worlds.erase(p_node->get_instance_id());
 }
 
 // A tracked shape's look (its body's mesh) or a mesh's own: albedo, emission.
@@ -2675,6 +2693,13 @@ int PXTGI3D::_range_state(Node *p_node, const Vector3 &p_eye, HashMap<ObjectID, 
 void PXTGI3D::_update_primitives(PhysXGIEffect::Snapshot &r_snapshot, const Vector3 &p_eye) {
 	constexpr int PF = PhysXGIEffect::PRIMITIVE_FLOATS;
 	bool rebuild = false;
+	// A viewport given another world (own_world_3d switched, say): its nodes come or go without a signal.
+	for (const KeyValue<ObjectID, ObjectID> &E : viewport_worlds) {
+		if (world_of(ObjectDB::get_instance<Viewport>(E.key)) != E.value) {
+			tracked_root = ObjectID();
+			break;
+		}
+	}
 	// The shapes found again when tracked nodes came or went, at most every 10 frames (a stream of spawned debris
 	// doesn't rebuild the tree every frame).
 	if (tracked_root.is_null() || (tracked_changed && ++frames_since_rescan >= 10)) {
@@ -2952,6 +2977,7 @@ void PXTGI3D::_publish() {
 		return;
 	}
 	PhysXGIEffect::Snapshot s;
+	s.world = attached_world;
 	s.intensity = intensity;
 	s.world_distance = world_ray_distance;
 	// GI Only: the viewport shows its GI buffer (the light PXTGI gives, on white), the trace itself runs as normal.
