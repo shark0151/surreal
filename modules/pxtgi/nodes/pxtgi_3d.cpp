@@ -36,9 +36,7 @@
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
 #include "core/io/file_access.h"
-#include "core/math/convex_hull.h"
 #include "core/math/geometry_3d.h"
-#include "core/math/triangle_mesh.h"
 #include "core/object/callable_mp.h"
 #include "core/templates/hashfuncs.h"
 #include "scene/3d/camera_3d.h"
@@ -47,7 +45,6 @@
 #include "scene/3d/physics/animatable_body_3d.h"
 #include "scene/3d/physics/area_3d.h"
 #include "scene/3d/physics/collision_object_3d.h"
-#include "scene/3d/physics/collision_shape_3d.h"
 #include "scene/3d/physics/physical_bone_3d.h"
 #include "scene/3d/reflection_probe.h"
 #include "scene/3d/skeleton_3d.h"
@@ -55,15 +52,8 @@
 #include "scene/main/scene_tree.h"
 #include "scene/main/viewport.h"
 #include "scene/main/window.h"
-#include "scene/resources/3d/box_shape_3d.h"
-#include "scene/resources/compressed_texture.h"
-#include "scene/resources/3d/capsule_shape_3d.h"
-#include "scene/resources/3d/concave_polygon_shape_3d.h"
-#include "scene/resources/3d/convex_polygon_shape_3d.h"
-#include "scene/resources/3d/cylinder_shape_3d.h"
-#include "scene/resources/3d/height_map_shape_3d.h"
-#include "scene/resources/3d/sphere_shape_3d.h"
 #include "scene/resources/3d/world_3d.h"
+#include "scene/resources/compressed_texture.h"
 #include "scene/resources/material.h"
 #include "scene/resources/world_2d.h"
 
@@ -106,7 +96,6 @@ void PXTGI3D::_activate() {
 	get_tree()->connect("node_added", callable_mp(this, &PXTGI3D::_node_added));
 	get_tree()->connect("node_removed", callable_mp(this, &PXTGI3D::_node_removed));
 	set_process_internal(true);
-	set_physics_process_internal(true);
 }
 
 // Out of the world or hidden: Godot's own GI back.
@@ -118,8 +107,6 @@ void PXTGI3D::_deactivate() {
 	_update_traced_shadows();
 	_clear_debug();
 	set_process_internal(false);
-	set_physics_process_internal(false);
-	moved_poses.clear();
 	get_tree()->disconnect("node_added", callable_mp(this, &PXTGI3D::_node_added));
 	get_tree()->disconnect("node_removed", callable_mp(this, &PXTGI3D::_node_removed));
 	tracked.clear();
@@ -256,8 +243,8 @@ const StringName &meta_traced() {
 	return name;
 }
 
-// The body a traced mesh is in (the nearest above it): its own shapes give way to the mesh.
-const CollisionObject3D *traced_body(const MeshInstance3D *p_mesh) {
+// The body a mesh is in (the nearest above it); none in an area or a ragdoll's bone.
+const CollisionObject3D *body_of(const MeshInstance3D *p_mesh) {
 	for (const Node *node = p_mesh->get_parent(); node != nullptr; node = node->get_parent()) {
 		if (const CollisionObject3D *body = Object::cast_to<CollisionObject3D>(node)) {
 			return Object::cast_to<Area3D>(body) || Object::cast_to<PhysicalBone3D>(body) ? nullptr : body;
@@ -277,7 +264,7 @@ Node *traced_root(const MeshInstance3D *p_mesh) {
 			return bool(node->get_meta(meta_traced())) ? node : nullptr;
 		}
 	}
-	if (const CollisionObject3D *body = traced_body(p_mesh)) {
+	if (const CollisionObject3D *body = body_of(p_mesh)) {
 		return const_cast<CollisionObject3D *>(body);
 	}
 	MeshInstance3D *mesh = const_cast<MeshInstance3D *>(p_mesh);
@@ -307,36 +294,6 @@ Node *static_root(const MeshInstance3D *p_mesh) {
 		}
 	}
 	return const_cast<MeshInstance3D *>(p_mesh);
-}
-
-// Whether a collision shape is covered by the given traced meshes' boxes (world space): together they span at least
-// half its bounds along its two longest axes (a floor's plane mesh covers its slab). Those meshes then stand for it;
-// a shape they don't cover (a car's hull, with only its driver traced) stays.
-bool covered_by(const CollisionShape3D *p_shape, const LocalVector<AABB> &p_boxes) {
-	const Ref<Shape3D> shape = p_shape->get_shape();
-	if (shape.is_null() || shape->get_debug_mesh().is_null()) {
-		return false;
-	}
-	const AABB bounds = p_shape->get_global_transform().xform(shape->get_debug_mesh()->get_aabb()).grow(0.01f);
-	AABB spanned;
-	bool any = false;
-	for (const AABB &box : p_boxes) {
-		const AABB part = bounds.intersection(box.grow(0.01f));
-		if (part.size.x > 0.0f && part.size.y > 0.0f && part.size.z > 0.0f) {
-			spanned = any ? spanned.merge(part) : part;
-			any = true;
-		}
-	}
-	if (!any) {
-		return false;
-	}
-	const int shortest = bounds.get_shortest_axis_index();
-	for (int a = 0; a < 3; a++) {
-		if (a != shortest && spanned.size[a] < 0.5f * bounds.size[a]) {
-			return false;
-		}
-	}
-	return true;
 }
 
 const StringName &meta_albedo() {
@@ -507,7 +464,7 @@ float mesh_opacity(const MeshInstance3D *p_mesh) {
 // Color in their metadata, averaged by their areas: a wall's thin trim colors it only as much as it covers) and the
 // light it gives off (its brightest surface: a lamp's housing and bulb are often one mesh). A "pxtgi_emission" Color
 // in the MeshInstance3D's own metadata stands for the whole mesh. The albedo's alpha is the mesh's opacity.
-void mesh_look(MeshInstance3D *p_mesh, Color &r_albedo, Color &r_emission) {
+void mesh_look(const MeshInstance3D *p_mesh, Color &r_albedo, Color &r_emission) {
 	r_albedo = Color(0.5, 0.5, 0.5);
 	r_emission = Color(0, 0, 0);
 	const Ref<Mesh> mesh = p_mesh->get_mesh();
@@ -560,256 +517,6 @@ void mesh_look(MeshInstance3D *p_mesh, Color &r_albedo, Color &r_emission) {
 	}
 }
 
-// Whether a mesh is drawn: a hidden marker gives no body its look.
-bool is_shown_mesh(const MeshInstance3D *p_mesh) {
-	return p_mesh->is_visible_in_tree() && p_mesh->get_mesh().is_valid();
-}
-
-// The first shown mesh (is_shown_mesh) among p_node's children.
-MeshInstance3D *first_mesh_child(const Node *p_node) {
-	for (int i = 0; i < p_node->get_child_count(); i++) {
-		MeshInstance3D *mesh = Object::cast_to<MeshInstance3D>(p_node->get_child(i));
-		if (mesh != nullptr && is_shown_mesh(mesh)) {
-			return mesh;
-		}
-	}
-	return nullptr;
-}
-
-// The nearest shown mesh under a body, not in another body: its own child, else one deeper in its model.
-MeshInstance3D *first_mesh_under(Node *p_body) {
-	LocalVector<Node *> queue;
-	queue.push_back(p_body);
-	for (uint32_t i = 0; i < queue.size() && i < 256; i++) {
-		if (MeshInstance3D *mesh = first_mesh_child(queue[i])) {
-			return mesh;
-		}
-		for (int j = 0; j < queue[i]->get_child_count(); j++) {
-			Node *child = queue[i]->get_child(j);
-			if (!Object::cast_to<CollisionObject3D>(child)) {
-				queue.push_back(child);
-			}
-		}
-	}
-	return nullptr;
-}
-
-// The mesh a body belongs to: the first shown mesh under it, else the mesh it sits under (a model with its collision body
-// as a child), else the first one beside it (in a group of up to 8), else none.
-MeshInstance3D *body_mesh(Node *p_body) {
-	MeshInstance3D *mesh = first_mesh_under(p_body);
-	if (mesh == nullptr) {
-		mesh = Object::cast_to<MeshInstance3D>(p_body->get_parent());
-		mesh = mesh != nullptr && is_shown_mesh(mesh) ? mesh : nullptr;
-	}
-	// A mesh beside it only in a small group (a model node holding its mesh and its body), not among the thousands of
-	// bodies a spawner keeps under one node.
-	if (mesh == nullptr && p_body->get_parent() && p_body->get_parent()->get_child_count() <= 8) {
-		mesh = first_mesh_child(p_body->get_parent());
-	}
-	return mesh;
-}
-
-// Whether body p_node has a collision shape that is traced (not a trigger volume, not hidden or disabled).
-bool body_has_traced_shape(const Node *p_node) {
-	if (!Object::cast_to<CollisionObject3D>(p_node) || Object::cast_to<Area3D>(p_node)) {
-		return false;
-	}
-	for (int i = 0; i < p_node->get_child_count(); i++) {
-		const CollisionShape3D *cs = Object::cast_to<CollisionShape3D>(p_node->get_child(i));
-		if (cs != nullptr && !cs->is_disabled() && cs->is_visible_in_tree() && cs->get_shape().is_valid()) {
-			return true;
-		}
-	}
-	return false;
-}
-
-// Whether a mesh has its own collision: a body under it, or one beside it that takes it as its mesh (body_mesh). Its
-// shapes then block the light and carry its glow, so it needs no box of its own, which would shadow by its bounds.
-bool mesh_has_collision(MeshInstance3D *p_mesh) {
-	for (int i = 0; i < p_mesh->get_child_count(); i++) {
-		if (body_has_traced_shape(p_mesh->get_child(i))) {
-			return true;
-		}
-	}
-	Node *parent = p_mesh->get_parent();
-	if (parent != nullptr && parent->get_child_count() <= 8) {
-		for (int i = 0; i < parent->get_child_count(); i++) {
-			Node *sibling = parent->get_child(i);
-			if (sibling != p_mesh && body_has_traced_shape(sibling) && body_mesh(sibling) == p_mesh) {
-				return true;
-			}
-		}
-	}
-	return false;
-}
-
-// The visible meshes at p_node and under it (not in another body).
-void collect_meshes(Node *p_node, LocalVector<MeshInstance3D *> &r_meshes) {
-	MeshInstance3D *mesh = Object::cast_to<MeshInstance3D>(p_node);
-	if (mesh != nullptr && mesh->is_visible_in_tree() && mesh->get_mesh().is_valid()) {
-		r_meshes.push_back(mesh);
-	}
-	for (int i = 0; i < p_node->get_child_count(); i++) {
-		Node *child = p_node->get_child(i);
-		if (!Object::cast_to<CollisionObject3D>(child)) {
-			collect_meshes(child, r_meshes);
-		}
-	}
-}
-
-// Everything drawn for a body whose mesh (body_mesh) is p_mesh: the meshes under it, and the mesh it sits under, or
-// those beside it in its small group.
-LocalVector<MeshInstance3D *> body_meshes(Node *p_body, MeshInstance3D *p_mesh) {
-	LocalVector<MeshInstance3D *> meshes;
-	collect_meshes(p_body, meshes);
-	Node *parent = p_body->get_parent();
-	if (p_mesh == parent) {
-		if (p_mesh->is_visible_in_tree() && p_mesh->get_mesh().is_valid()) {
-			meshes.push_back(p_mesh);
-		}
-	} else if (p_mesh->get_parent() == parent) {
-		for (int i = 0; i < parent->get_child_count(); i++) {
-			if (Object::cast_to<MeshInstance3D>(parent->get_child(i))) {
-				collect_meshes(parent->get_child(i), meshes);
-			}
-		}
-	}
-	return meshes;
-}
-
-// A see-through surface of a mesh drawn for a body.
-struct GlassSurface {
-	MeshInstance3D *mesh;
-	int surface;
-};
-
-// The see-through surfaces drawn for a body (a door's pane), but not those that glow: their shape is where their light
-// comes from. None for a body whose own tag says it's see-through as a whole.
-LocalVector<GlassSurface> body_glass(Node *p_body) {
-	LocalVector<GlassSurface> glass;
-	MeshInstance3D *mesh = body_mesh(p_body);
-	if (mesh == nullptr || (p_body->has_meta(meta_albedo()) && Color(p_body->get_meta(meta_albedo())).a < SEE_THROUGH_OPACITY)) {
-		return glass;
-	}
-	for (MeshInstance3D *drawn : body_meshes(p_body, mesh)) {
-		if (drawn->has_meta(meta_emission())) {
-			continue;
-		}
-		for (int i = 0; i < drawn->get_mesh()->get_surface_count(); i++) {
-			const Ref<Material> material = surface_material(drawn, i);
-			if (material_opacity(material) < SEE_THROUGH_OPACITY && material_glow(material).get_luminance() <= 0.0f) {
-				glass.push_back({ drawn, i });
-			}
-		}
-	}
-	return glass;
-}
-
-// Which surfaces they are, to tell when one turns solid or clear (0: none).
-uint32_t glass_signature(const LocalVector<GlassSurface> &p_glass) {
-	uint32_t signature = 0;
-	for (const GlassSurface &g : p_glass) {
-		signature = hash_murmur3_one_64(uint64_t(g.mesh->get_instance_id()), signature);
-		signature = hash_murmur3_one_64(uint64_t(g.mesh->get_mesh()->get_instance_id()), signature);
-		signature = hash_murmur3_one_32(g.surface, signature);
-	}
-	return signature;
-}
-
-// Takes out of a collision mesh's triangles (in the frame p_to_shape takes the world to) those lying on glass: where
-// a triangle's middle and a point near each corner are all within a millimeter of a see-through surface. The collision
-// is usually made from the drawn mesh; one much simpler than it (one face across a frame and its pane) stays whole.
-void cut_glass(Vector<Vector3> &r_corners, const LocalVector<GlassSurface> &p_glass, const Transform3D &p_to_shape) {
-	Vector<Vector3> faces;
-	for (const GlassSurface &g : p_glass) {
-		const Ref<Mesh> mesh = g.mesh->get_mesh();
-		if (mesh->surface_get_primitive_type(g.surface) != Mesh::PRIMITIVE_TRIANGLES) {
-			continue;
-		}
-		const Transform3D to_shape = p_to_shape * g.mesh->get_global_transform();
-		const Array arrays = mesh->surface_get_arrays(g.surface);
-		const PackedVector3Array vertices = arrays[Mesh::ARRAY_VERTEX];
-		const PackedInt32Array indices = arrays[Mesh::ARRAY_INDEX];
-		const int count = indices.is_empty() ? vertices.size() : indices.size();
-		for (int i = 0; i + 2 < count; i += 3) {
-			Vector3 v[3];
-			bool valid = true;
-			for (int c = 0; c < 3; c++) {
-				const int at = indices.is_empty() ? i + c : indices[i + c];
-				valid = valid && at >= 0 && at < vertices.size();
-				v[c] = valid ? to_shape.xform(vertices[at]) : Vector3();
-			}
-			if (valid) {
-				faces.push_back(v[0]);
-				faces.push_back(v[1]);
-				faces.push_back(v[2]);
-			}
-		}
-	}
-	if (faces.is_empty()) {
-		return;
-	}
-	Ref<TriangleMesh> glass;
-	glass.instantiate();
-	glass->create(faces);
-	Vector<Vector3> kept;
-	kept.reserve(r_corners.size());
-	for (int i = 0; i + 2 < r_corners.size(); i += 3) {
-		const Vector3 v[3] = { r_corners[i], r_corners[i + 1], r_corners[i + 2] };
-		const Vector3 middle = (v[0] + v[1] + v[2]) / 3.0f;
-		const Vector3 reach = (v[1] - v[0]).cross(v[2] - v[0]).normalized() * 0.001f;
-		bool on_glass = reach != Vector3();
-		for (int c = 0; c < 4 && on_glass; c++) {
-			const Vector3 at = c == 3 ? middle : v[c].lerp(middle, 0.1f);
-			Vector3 point;
-			Vector3 normal;
-			on_glass = glass->intersect_segment(at - reach, at + reach, point, normal);
-		}
-		if (!on_glass) {
-			kept.push_back(v[0]);
-			kept.push_back(v[1]);
-			kept.push_back(v[2]);
-		}
-	}
-	r_corners = kept;
-}
-
-// Whether light passes a body or mesh of this look: it's see-through, and doesn't glow (a glowing pane is kept, as its
-// shape is where its light comes from).
-bool lets_light_through(const Pair<Color, Color> &p_look) {
-	return p_look.first.a < SEE_THROUGH_OPACITY && p_look.second.get_luminance() <= 0.0f;
-}
-
-// The look of the mesh a body belongs to (body_mesh), else a neutral gray. A "pxtgi_albedo" or "pxtgi_emission" Color
-// in the body's own metadata says it outright. The albedo's alpha is the body's opacity: see-through only if everything
-// drawn for it is (a car isn't, though its first mesh may be its windscreen).
-void body_look(Node *p_body, Color &r_albedo, Color &r_emission) {
-	r_albedo = Color(0.5, 0.5, 0.5);
-	r_emission = Color(0, 0, 0);
-	MeshInstance3D *mesh = body_mesh(p_body);
-	if (mesh) {
-		mesh_look(mesh, r_albedo, r_emission);
-		if (r_albedo.a < SEE_THROUGH_OPACITY) {
-			for (const MeshInstance3D *drawn : body_meshes(p_body, mesh)) {
-				if (mesh_opacity(drawn) >= SEE_THROUGH_OPACITY) {
-					r_albedo.a = 1.0f;
-					break;
-				}
-			}
-		}
-	}
-	if (p_body->has_meta(meta_albedo())) {
-		const float opacity = r_albedo.a;
-		r_albedo = Color(p_body->get_meta(meta_albedo())).srgb_to_linear();
-		r_albedo.a *= opacity;
-	}
-	if (p_body->has_meta(meta_emission())) {
-		r_emission = Color(p_body->get_meta(meta_emission())).srgb_to_linear();
-		r_emission.a = 1.0f;
-	}
-}
-
 // Whether a material may give off light, now or once its emission energy is turned up: a glow in its metadata, or
 // emission on with a color (or texture) to give.
 bool material_may_glow(const Ref<Material> &p_material) {
@@ -823,24 +530,17 @@ bool material_may_glow(const Ref<Material> &p_material) {
 	return base.is_valid() && base->get_feature(BaseMaterial3D::FEATURE_EMISSION) && (base->get_emission().get_luminance() > 0.0f || base->get_texture(BaseMaterial3D::TEXTURE_EMISSION).is_valid());
 }
 
-// Whether a node's look may give off light, now or later: a glow in metadata, or a material that may glow (on the
-// mesh, or on the body's mesh, for a collision shape).
-bool may_glow(Node *p_node) {
-	MeshInstance3D *mesh = Object::cast_to<MeshInstance3D>(p_node);
-	if (mesh == nullptr && p_node->get_parent() != nullptr) {
-		if (p_node->get_parent()->has_meta(meta_emission())) {
-			return true;
-		}
-		mesh = body_mesh(p_node->get_parent());
-	}
-	if (mesh == nullptr || mesh->get_mesh().is_null()) {
+// Whether a mesh may give off light, now or later: a glow in its metadata, or a material that may glow.
+bool may_glow(const MeshInstance3D *p_mesh) {
+	const Ref<Mesh> mesh = p_mesh->get_mesh();
+	if (mesh.is_null()) {
 		return false;
 	}
-	if (mesh->has_meta(meta_emission())) {
+	if (p_mesh->has_meta(meta_emission())) {
 		return true;
 	}
-	for (int i = 0; i < mesh->get_mesh()->get_surface_count(); i++) {
-		if (material_may_glow(surface_material(mesh, i))) {
+	for (int i = 0; i < mesh->get_surface_count(); i++) {
+		if (material_may_glow(surface_material(p_mesh, i))) {
 			return true;
 		}
 	}
@@ -862,17 +562,9 @@ bool has_visibility_range(const GeometryInstance3D *p_node) {
 }
 
 // Whether the GI keeps track of a node: a light (which ones it uses is chosen each frame, as lights are often hidden
-// and shown rather than added and removed), a reflection probe, a collision shape of a body (an Area3D's are trigger
-// volumes, not surfaces: they neither block nor bounce light) or a mesh (traced as its triangles, or, when it glows and
-// isn't, as its bounding box outside any body).
+// and shown rather than added and removed), a reflection probe or a mesh.
 bool is_tracked(const Node *p_node) {
-	if (Object::cast_to<Light3D>(p_node) || Object::cast_to<ReflectionProbe>(p_node)) {
-		return true;
-	}
-	if (Object::cast_to<CollisionShape3D>(p_node)) {
-		return Object::cast_to<CollisionObject3D>(p_node->get_parent()) && !Object::cast_to<Area3D>(p_node->get_parent());
-	}
-	return Object::cast_to<MeshInstance3D>(p_node) != nullptr;
+	return Object::cast_to<Light3D>(p_node) || Object::cast_to<ReflectionProbe>(p_node) || Object::cast_to<MeshInstance3D>(p_node);
 }
 
 ObjectID world_of(const Viewport *p_viewport) {
@@ -946,7 +638,7 @@ struct BuildItem {
 };
 
 // The binned SAH split of p_items[p_from, p_to): 12 bins per axis over the centers, the split that minimizes both
-// sides' surface area times shape count; returns the split point (items partitioned), or p_from when the centers all
+// sides' surface area times mesh count; returns the split point (items partitioned), or p_from when the centers all
 // fall in one bin.
 uint32_t sah_split(LocalVector<BuildItem> &p_items, uint32_t p_from, uint32_t p_to, const AABB &p_centres) {
 	constexpr int BINS = 12;
@@ -1036,11 +728,11 @@ uint32_t sah_split(LocalVector<BuildItem> &p_items, uint32_t p_from, uint32_t p_
 	return uint32_t(mid - p_items.ptr());
 }
 
-// The tree: binned SAH splits (median where SAH finds none), leaves of up to p_max_leaf, depth first (an inner node's
-// left child right after it), the primitives in leaf order. At most p_levels deep (the shader's walk has a
-// stack of a fixed size): a split leaving a side more shapes than the levels below can part is a median one instead.
-int build_bvh(LocalVector<BuildItem> &p_items, uint32_t p_from, uint32_t p_to, const float *p_source, LocalVector<float> &r_nodes, LocalVector<float> &r_primitives, LocalVector<int> &r_order, uint32_t p_max_leaf, int p_levels) {
-	// The node's bounds and its shapes' centres' bounds, by plain min / max.
+// The meshes' tree: binned SAH splits (median where SAH finds none), leaves of one (the walk enters a mesh straight from
+// its leaf), depth first (an inner node's left child right after it), the primitives in leaf order. At most p_levels deep (the shader's walk has a
+// stack of a fixed size): a split leaving a side more meshes than the levels below can part is a median one instead.
+int build_bvh(LocalVector<BuildItem> &p_items, uint32_t p_from, uint32_t p_to, const float *p_source, LocalVector<float> &r_nodes, LocalVector<float> &r_primitives, LocalVector<int> &r_order, int p_levels) {
+	// The node's bounds and its meshes' centres' bounds, by plain min / max.
 	Vector3 lo = p_items[p_from].lo;
 	Vector3 hi = p_items[p_from].hi;
 	Vector3 c_lo = p_items[p_from].center;
@@ -1064,9 +756,9 @@ int build_bvh(LocalVector<BuildItem> &p_items, uint32_t p_from, uint32_t p_to, c
 	out[6] = hi.z;
 	const uint32_t count = p_to - p_from;
 	uint32_t mid = p_from;
-	if (count > p_max_leaf && p_levels > 0) {
+	if (count > 1 && p_levels > 0) {
 		mid = sah_split(p_items, p_from, p_to, centers);
-		const uint32_t side_max = p_max_leaf << (p_levels - 1);
+		const uint32_t side_max = 1u << (p_levels - 1);
 		if (mid == p_from || mid == p_to || MAX(mid - p_from, p_to - mid) > side_max) {
 			const int axis = centers.get_longest_axis_index();
 			mid = p_from + count / 2;
@@ -1089,8 +781,8 @@ int build_bvh(LocalVector<BuildItem> &p_items, uint32_t p_from, uint32_t p_to, c
 		memcpy(&out[7], &leaf_count, sizeof(int));
 		return node;
 	}
-	build_bvh(p_items, p_from, mid, p_source, r_nodes, r_primitives, r_order, p_max_leaf, p_levels - 1);
-	const int right = build_bvh(p_items, mid, p_to, p_source, r_nodes, r_primitives, r_order, p_max_leaf, p_levels - 1);
+	build_bvh(p_items, p_from, mid, p_source, r_nodes, r_primitives, r_order, p_levels - 1);
+	const int right = build_bvh(p_items, mid, p_to, p_source, r_nodes, r_primitives, r_order, p_levels - 1);
 	out = &r_nodes[node * PhysXGIEffect::NODE_FLOATS];
 	memcpy(&out[3], &right, sizeof(int));
 	const int zero = 0;
@@ -1110,7 +802,7 @@ Vector<float> pack_tree(const float *p_nodes, int p_count) {
 		memcpy(&w, &p_nodes[p_node * PhysXGIEffect::NODE_FLOATS + p_at], sizeof(w));
 		return w;
 	};
-	// An inner node's children's place, the inner nodes in order; a leaf's shapes.
+	// An inner node's children's place, the inner nodes in order; a leaf's meshes or triangles.
 	LocalVector<uint32_t> links;
 	links.resize(p_count);
 	uint32_t next = 2;
@@ -1155,7 +847,7 @@ Vector<float> pack_tree(const float *p_nodes, int p_count) {
 	return packed;
 }
 
-// A mesh's triangles are split like the scene's shapes (binned SAH).
+// A mesh's triangles are split like the scene's meshes (binned SAH).
 using TriangleItem = BuildItem;
 
 void store_int(float *r_at, int p_value) {
@@ -1220,114 +912,6 @@ int build_triangle_tree(LocalVector<TriangleItem> &p_items, uint32_t p_from, uin
 
 } // namespace
 
-// The planes of a convex hull, or a triangle mesh's (or height map's) tree and triangles, in the shape's local space;
-// built the first time the shape is seen. A triangle mesh leaves out its body's glass (unless p_whole): the same mesh
-// under bodies with different glass has a block for each (r_key, what tells them apart).
-const PXTGI3D::GeometryBlock *PXTGI3D::_geometry_for(const CollisionShape3D *p_node, uint64_t &r_key, bool p_whole) {
-	const Ref<Shape3D> shape = p_node->get_shape();
-	r_key = uint64_t(shape->get_instance_id());
-	LocalVector<GlassSurface> glass;
-	Transform3D to_shape;
-	if (!p_whole && Object::cast_to<ConcavePolygonShape3D>(shape.ptr())) {
-		glass = body_glass(p_node->get_parent());
-		if (!glass.is_empty()) {
-			to_shape = p_node->get_global_transform().affine_inverse();
-			uint32_t low = hash_murmur3_one_64(r_key, 1);
-			uint32_t high = hash_murmur3_one_64(r_key, 2);
-			for (const GlassSurface &g : glass) {
-				const uint64_t mesh = uint64_t(g.mesh->get_mesh()->get_instance_id()) + g.surface;
-				low = hash_murmur3_one_64(mesh, low);
-				high = hash_murmur3_one_64(mesh, high);
-				// Where the mesh is on the shape, to a centimeter (it wobbles as a body far from the origin moves).
-				const Transform3D at = to_shape * g.mesh->get_global_transform();
-				for (const Vector3 &v : { at.origin, at.basis.rows[0], at.basis.rows[1], at.basis.rows[2] }) {
-					for (int a = 0; a < 3; a++) {
-						const int32_t step = int32_t(Math::round(v[a] * 100.0f));
-						low = hash_murmur3_one_32(uint32_t(step), low);
-						high = hash_murmur3_one_32(uint32_t(step), high);
-					}
-				}
-			}
-			r_key = (uint64_t(high) << 32) | low;
-		}
-	}
-	if (const GeometryBlock *known = geometry_blocks.getptr(r_key)) {
-		return known->type ? known : nullptr;
-	}
-	GeometryBlock block;
-	Vector<Vector3> corners;
-	if (Ref<ConvexPolygonShape3D> convex = shape; convex.is_valid()) {
-		const Vector<Vector3> points = convex->get_points();
-		Geometry3D::MeshData hull;
-		if (points.size() >= 4 && ConvexHullComputer::convex_hull(points, hull) == OK && hull.faces.size() >= 4) {
-			block.type = 4;
-			for (const Geometry3D::MeshData::Face &face : hull.faces) {
-				block.planes.push_back(face.plane.normal.x);
-				block.planes.push_back(face.plane.normal.y);
-				block.planes.push_back(face.plane.normal.z);
-				block.planes.push_back(face.plane.d);
-			}
-			block.bounds = AABB(points[0], Vector3());
-			for (const Vector3 &v : points) {
-				block.bounds.expand_to(v);
-			}
-		}
-	} else if (Ref<ConcavePolygonShape3D> concave = shape; concave.is_valid()) {
-		corners = concave->get_faces();
-		if (!glass.is_empty()) {
-			const int whole = corners.size();
-			cut_glass(corners, glass, to_shape);
-			block.cut = corners.size() < whole;
-		}
-	} else if (Ref<HeightMapShape3D> height = shape; height.is_valid()) {
-		// Godot's height map: a grid one unit apart, centered on the shape's origin.
-		const int w = height->get_map_width();
-		const int d = height->get_map_depth();
-		const Vector<real_t> heights = height->get_map_data();
-		if (w >= 2 && d >= 2 && heights.size() >= w * d) {
-			auto corner = [&](int x, int z) {
-				return Vector3(x - (w - 1) * 0.5f, heights[z * w + x], z - (d - 1) * 0.5f);
-			};
-			// A triangle with a NaN corner is a hole in the collision too.
-			corners.reserve((w - 1) * (d - 1) * 6);
-			auto triangle = [&](const Vector3 &p_a, const Vector3 &p_b, const Vector3 &p_c) {
-				if (!Math::is_nan(p_a.y) && !Math::is_nan(p_b.y) && !Math::is_nan(p_c.y)) {
-					corners.push_back(p_a);
-					corners.push_back(p_b);
-					corners.push_back(p_c);
-				}
-			};
-			for (int z = 0; z < d - 1; z++) {
-				for (int x = 0; x < w - 1; x++) {
-					triangle(corner(x, z), corner(x + 1, z), corner(x, z + 1));
-					triangle(corner(x + 1, z), corner(x + 1, z + 1), corner(x, z + 1));
-				}
-			}
-		}
-	}
-	if (corners.size() >= 3) {
-		LocalVector<TriangleItem> items;
-		items.resize(corners.size() / 3);
-		for (uint32_t i = 0; i < items.size(); i++) {
-			AABB b(corners[i * 3], Vector3());
-			b.expand_to(corners[i * 3 + 1]);
-			b.expand_to(corners[i * 3 + 2]);
-			items[i] = { b, b.get_center(), int(i), b.position, b.position + b.size };
-		}
-		Vector<float> nodes;
-		build_triangle_tree(items, 0, items.size(), corners, nodes, block.triangles);
-		block.nodes = pack_tree(nodes.ptr(), nodes.size() / PhysXGIEffect::NODE_FLOATS);
-		block.type = 5;
-		block.bounds = AABB(corners[0], Vector3());
-		for (const Vector3 &v : corners) {
-			block.bounds.expand_to(v);
-		}
-	}
-	geometry_blocks.insert(r_key, block);
-	const GeometryBlock *stored = geometry_blocks.getptr(r_key);
-	return stored->type ? stored : nullptr;
-}
-
 // A mesh surface as traced: its vertices (with their bone influences, when skinned), its triangles at each detail
 // ([0] every one, then its LODs finer to coarser), and its color.
 struct SurfaceRead {
@@ -1346,19 +930,23 @@ struct SurfaceRead {
 	bool glows = false; // may give off light: its triangles glow with the mesh's emission when hit
 };
 
-// The solid triangle surfaces of a mesh (see-through ones let the light through: left out), read for tracing. False
-// when none.
+// The solid triangle surfaces of a mesh (see-through ones let the light through: left out), read for tracing; of one
+// see-through all over those that may glow, as they are where its light comes from. False when none.
 bool read_surfaces(MeshInstance3D *p_mesh, bool p_skinned, LocalVector<SurfaceRead> &r_surfaces) {
 	const Ref<Mesh> mesh = p_mesh->get_mesh();
 	HashMap<ObjectID, Ref<Image>> images;
+	bool solid = false;
+	for (int s = 0; s < mesh->get_surface_count(); s++) {
+		solid = solid || material_opacity(surface_material(p_mesh, s)) >= SEE_THROUGH_OPACITY;
+	}
 	for (int s = 0; s < mesh->get_surface_count(); s++) {
 		const Ref<Material> material = surface_material(p_mesh, s);
-		if (mesh->surface_get_primitive_type(s) != Mesh::PRIMITIVE_TRIANGLES || material_opacity(material) < SEE_THROUGH_OPACITY) {
+		SurfaceRead read;
+		read.glows = !p_skinned && (p_mesh->has_meta(meta_emission()) || material_may_glow(material));
+		if (mesh->surface_get_primitive_type(s) != Mesh::PRIMITIVE_TRIANGLES || (material_opacity(material) < SEE_THROUGH_OPACITY && (solid || !read.glows))) {
 			continue;
 		}
 		const Array arrays = mesh->surface_get_arrays(s);
-		SurfaceRead read;
-		read.glows = !p_skinned && (p_mesh->has_meta(meta_emission()) || material_may_glow(material));
 		read.vertices = arrays[Mesh::ARRAY_VERTEX];
 		read.uvs = arrays[Mesh::ARRAY_TEX_UV];
 		read.normals = arrays[Mesh::ARRAY_NORMAL];
@@ -1495,16 +1083,19 @@ void triangle_looks(const SurfaceRead &p_read, int p_layer, int p_a, int p_b, in
 	memcpy(r_out, bits, sizeof(bits));
 }
 
-// A mesh with its surfaces' materials and which of them may glow, as a key (a mesh tinted by an override is read on
-// its own).
-uint64_t mesh_materials_key(MeshInstance3D *p_mesh, uint64_t p_seed) {
+constexpr uint64_t SKINNED_SEED = 0;
+constexpr uint64_t STANDING_SEED = 0x5747a71cu;
+
+// A mesh with its surfaces' materials and which of them may glow or are see-through, as a key (a mesh tinted by an
+// override is read on its own).
+uint64_t mesh_materials_key(const MeshInstance3D *p_mesh, uint64_t p_seed) {
 	const Ref<Mesh> mesh = p_mesh->get_mesh();
 	uint64_t key = hash_murmur3_one_64(mesh->get_instance_id(), p_seed);
 	key = hash_murmur3_one_64(p_mesh->has_meta(meta_emission()) ? 1 : 0, key);
 	for (int i = 0; i < mesh->get_surface_count(); i++) {
 		const Ref<Material> material = surface_material(p_mesh, i);
 		key = hash_murmur3_one_64(material.is_valid() ? uint64_t(material->get_instance_id()) : 0, key);
-		key = hash_murmur3_one_64(material_may_glow(material) ? 1 : 0, key);
+		key = hash_murmur3_one_64((material_may_glow(material) ? 1 : 0) | (material_opacity(material) < SEE_THROUGH_OPACITY ? 2 : 0), key);
 	}
 	return MAX(key, uint64_t(1));
 }
@@ -1547,7 +1138,7 @@ int PXTGI3D::_mesh_texture(ObjectID p_texture, const Ref<Image> &p_image) {
 
 // The build a skinned mesh traced as its triangles takes (made if new). 0 when it can't be traced.
 uint64_t PXTGI3D::_traced_build(MeshInstance3D *p_mesh) {
-	const uint64_t key = mesh_materials_key(p_mesh, 0);
+	const uint64_t key = mesh_materials_key(p_mesh, SKINNED_SEED);
 	if (traced_builds.has(key)) {
 		return traced_builds[key].levels.is_empty() ? 0 : key;
 	}
@@ -1659,16 +1250,15 @@ int PXTGI3D::_traced_level(const TracedMesh &p_traced, const Vector3 &p_eye) con
 
 // The levels of a mesh traced as its triangles where it stands (not skinned), made once per mesh and materials: each
 // a geometry block (its tree and triangles in the mesh's space, each triangle with its color) under
-// static_level_key(base, level). Returns the base key, 0 when it has no solid triangles.
-uint64_t PXTGI3D::_static_build(MeshInstance3D *p_mesh) {
-	const uint64_t base = mesh_materials_key(p_mesh, 0x5747a71cu);
-	if (const LocalVector<int> *known = static_levels.getptr(base)) {
-		return known->is_empty() ? 0 : base;
+// static_level_key(p_key, level), p_key its mesh_materials_key. False when it has no triangles to trace.
+bool PXTGI3D::_static_build(MeshInstance3D *p_mesh, uint64_t p_key) {
+	if (const LocalVector<int> *known = static_levels.getptr(p_key)) {
+		return !known->is_empty();
 	}
-	LocalVector<int> &triangles = static_levels.insert(base, LocalVector<int>())->value;
+	LocalVector<int> &triangles = static_levels.insert(p_key, LocalVector<int>())->value;
 	LocalVector<SurfaceRead> surfaces;
 	if (!read_surfaces(p_mesh, false, surfaces)) {
-		return 0;
+		return false;
 	}
 	int levels = 0;
 	for (const SurfaceRead &read : surfaces) {
@@ -1702,7 +1292,7 @@ uint64_t PXTGI3D::_static_build(MeshInstance3D *p_mesh) {
 		}
 		if (colors.is_empty()) {
 			triangles.clear();
-			return 0;
+			return false;
 		}
 		GeometryBlock block;
 		LocalVector<TriangleItem> items;
@@ -1734,15 +1324,14 @@ uint64_t PXTGI3D::_static_build(MeshInstance3D *p_mesh) {
 				memcpy(block.looks.ptrw() + k * 8, &looks[items[k].index * 8], 8 * sizeof(float));
 			}
 		}
-		block.type = 5;
 		block.bounds = AABB(corners[0], Vector3());
 		for (const Vector3 &v : corners) {
 			block.bounds.expand_to(v);
 		}
-		geometry_blocks.insert(static_level_key(base, level), block);
+		geometry_blocks.insert(static_level_key(p_key, level), block);
 		triangles.push_back(colors.size());
 	}
-	return base;
+	return true;
 }
 
 // A traced mesh in this frame's pose: its triangles skinned into world space (as Godot skins it: each vertex by its
@@ -1889,67 +1478,40 @@ void PXTGI3D::_node_removed(Node *p_node) {
 	viewport_worlds.erase(p_node->get_instance_id());
 }
 
-// A tracked shape's look (its body's mesh) or a mesh's own: albedo, emission.
-Pair<Color, Color> PXTGI3D::_look_of(Node *p_node) const {
+// A mesh's look: albedo, emission.
+Pair<Color, Color> PXTGI3D::_look_of(const MeshInstance3D *p_mesh) {
 	Pair<Color, Color> look;
-	if (MeshInstance3D *mesh = Object::cast_to<MeshInstance3D>(p_node)) {
-		mesh_look(mesh, look.first, look.second);
-	} else {
-		body_look(p_node->get_parent(), look.first, look.second);
-	}
+	mesh_look(p_mesh, look.first, look.second);
 	return look;
 }
 
-// The looks of the tracked shapes and meshes that glow or may glow, and of a slice of the rest, worked out again: a
-// shape whose look changed is rewritten (r_changed); one that starts or stops giving off light or letting it through,
-// or a collision shape given another Shape3D, means finding the shapes again. The glowing ones every frame: a lamp dimmed or switched off
-// by its material changes the light at once (and they are few).
-void PXTGI3D::_restyle_slice(LocalVector<int> &r_changed) {
+// The looks of the meshes that glow or may glow, and of a slice of the rest, worked out again (their records are written
+// anew every frame); one to be traced otherwise, or no longer, or now, means finding the meshes again. The glowing ones
+// every frame: a lamp dimmed or switched off by its material changes the light at once (and they are few).
+void PXTGI3D::_restyle_slice() {
 	auto restyle = [&](const ObjectID &p_id) {
-		Node *node = ObjectDB::get_instance<Node>(p_id);
+		const MeshInstance3D *mesh = ObjectDB::get_instance<MeshInstance3D>(p_id);
 		Pair<Color, Color> *known = looks.getptr(p_id);
-		if (node == nullptr || known == nullptr) {
+		if (mesh == nullptr || known == nullptr) {
 			return;
 		}
-		// A mesh asking to be traced, or no longer: find the shapes again.
-		if (MeshInstance3D *mesh = Object::cast_to<MeshInstance3D>(node)) {
-			if (wants_traced(mesh) != traced_nodes.has(p_id) || (static_root(mesh) != nullptr) != static_nodes.has(p_id)) {
-				tracked_changed = true;
-			}
-			// Another mesh or material: its triangles read again.
-			const int *at = entry_of.getptr(p_id);
-			if (at && shapes[*at].mesh_levels && mesh->get_mesh().is_valid() && mesh_materials_key(mesh, 0x5747a71cu) != shapes[*at].mesh_levels) {
-				tracked_changed = true;
-			}
+		const uint64_t *key = static_nodes.getptr(p_id);
+		if (wants_traced(mesh) != traced_nodes.has(p_id) || (static_root(mesh) != nullptr) != (key != nullptr)) {
+			tracked_changed = true;
+		} else if (key != nullptr && mesh_materials_key(mesh, STANDING_SEED) != *key) {
+			tracked_changed = true; // another mesh or material: its triangles read again
 		}
-		const Pair<Color, Color> look = _look_of(node);
-		const int *index = entry_of.getptr(p_id);
-		const CollisionShape3D *cs = Object::cast_to<CollisionShape3D>(node);
-		if (cs && Object::cast_to<ConcavePolygonShape3D>(cs->get_shape().ptr())) {
-			const uint32_t *glass = glass_of.getptr(p_id);
-			if (glass_signature(body_glass(cs->get_parent())) != (glass ? *glass : 0)) {
-				tracked_changed = true; // a pane turned solid or clear
-			}
-		}
-		if (index) {
-			if (cs && (cs->get_shape().is_valid() ? cs->get_shape()->get_instance_id() : ObjectID()) != shapes[*index].shape_resource) {
-				tracked_changed = true;
-			}
-		}
+		const Pair<Color, Color> look = _look_of(mesh);
 		if (look.first == known->first && look.second == known->second) {
 			return;
 		}
-		if ((look.second.get_luminance() > 0.0f) != (known->second.get_luminance() > 0.0f) && (index == nullptr || !(shapes[*index].may_glow || shapes[*index].glow_traced))) {
-			tracked_changed = true;
-		}
-		if (lets_light_through(look) != lets_light_through(*known)) {
+		if ((look.first.a < SEE_THROUGH_OPACITY) != (known->first.a < SEE_THROUGH_OPACITY)) {
 			tracked_changed = true;
 		}
 		*known = look;
-		if (index) {
-			shapes[*index].albedo = look.first;
-			shapes[*index].emission = shapes[*index].traced >= 0 || shapes[*index].glow_traced ? Color(0, 0, 0) : look.second;
-			r_changed.push_back(*index);
+		if (const int *index = entry_of.getptr(p_id)) {
+			entries[*index].albedo = look.first;
+			entries[*index].emission = entries[*index].traced >= 0 ? Color(0, 0, 0) : look.second;
 		}
 	};
 	for (const ObjectID &id : glow_order) {
@@ -1961,81 +1523,68 @@ void PXTGI3D::_restyle_slice(LocalVector<int> &r_changed) {
 	}
 }
 
-// The mesh drawing an emissive shape and its glowing surface (the brightest, as its look takes); null when the glow
-// isn't a surface's (given in metadata on the node, or no mesh).
-MeshInstance3D *PXTGI3D::_emissive_mesh(int p_index, int &r_surface) const {
-	const ShapeEntry &entry = shapes[p_index];
-	Node *node = ObjectDB::get_instance<Node>(entry.shape_node);
-	if (node == nullptr) {
-		return nullptr;
-	}
-	MeshInstance3D *mesh = nullptr;
-	if (entry.mesh_proxy || entry.mesh_levels) {
-		mesh = Object::cast_to<MeshInstance3D>(node);
-	} else if (node->get_parent() != nullptr && !node->get_parent()->has_meta(meta_emission())) {
-		mesh = body_mesh(node->get_parent());
-	}
-	if (mesh == nullptr || mesh->get_mesh().is_null() || mesh->has_meta(meta_emission())) {
-		return nullptr;
-	}
-	const Ref<Mesh> source = mesh->get_mesh();
-	r_surface = -1;
-	float brightest = 0.0f;
-	for (int i = 0; i < source->get_surface_count(); i++) {
-		// The brightest; while none glows, the first that may (switched off by its emission energy).
-		const Ref<Material> material = surface_material(mesh, i);
-		const float glow = material_glow(material).get_luminance();
-		if (glow > brightest || (r_surface < 0 && material_may_glow(material))) {
-			brightest = glow;
-			r_surface = i;
-		}
-	}
-	return r_surface < 0 ? nullptr : mesh;
+// The mesh of entry p_index while it is drawn, else null.
+MeshInstance3D *PXTGI3D::_drawn_mesh(int p_index) const {
+	MeshInstance3D *mesh = entries[p_index].range_hidden ? nullptr : ObjectDB::get_instance<MeshInstance3D>(entries[p_index].mesh);
+	return mesh != nullptr && mesh->is_inside_tree() && mesh->is_visible_in_tree() ? mesh : nullptr;
 }
 
-// Where an emissive gives off light: the box of its mesh's glowing surface, not of the whole shape. A door frame with a
-// thin strip of light otherwise shines from a slab the size of the door, around whatever stands by it, which can't
-// shadow it from inside that slab. Falls back on the shape's own box when the glow isn't a surface's.
+// A glowing mesh's glowing surface (the brightest, as its look takes); -1 when the glow isn't a surface's (given in the
+// mesh's metadata).
+int PXTGI3D::_emissive_surface(const MeshInstance3D *p_mesh) {
+	if (p_mesh->get_mesh().is_null() || p_mesh->has_meta(meta_emission())) {
+		return -1;
+	}
+	int surface = -1;
+	float brightest = 0.0f;
+	for (int i = 0; i < p_mesh->get_mesh()->get_surface_count(); i++) {
+		// The brightest; while none glows, the first that may (switched off by its emission energy).
+		const Ref<Material> material = surface_material(p_mesh, i);
+		const float glow = material_glow(material).get_luminance();
+		if (glow > brightest || (surface < 0 && material_may_glow(material))) {
+			brightest = glow;
+			surface = i;
+		}
+	}
+	return surface;
+}
+
+// Where an emissive gives off light: the box of its glowing surface, not of the whole mesh. A door frame with a thin strip
+// of light otherwise shines from a slab the size of the door, around whatever stands by it, which can't shadow it from
+// inside that slab. The whole mesh's when the glow isn't a surface's. False while it isn't drawn.
 bool PXTGI3D::_emissive_frame(int p_index, Transform3D &r_to_world, AABB &r_local) {
-	float type;
-	Vector3 extents;
-	if (!_shape_frame(p_index, r_to_world, type, extents)) {
+	const MeshInstance3D *mesh = _drawn_mesh(p_index);
+	if (mesh == nullptr) {
 		return false;
 	}
-	const EmissiveSurface *known = emissive_surfaces.getptr(p_index);
+	const AABB *known = emissive_bounds.getptr(p_index);
 	if (known == nullptr) {
-		EmissiveSurface found;
-		int surface = -1;
-		MeshInstance3D *mesh = _emissive_mesh(p_index, surface);
-		if (mesh != nullptr) {
+		AABB bounds = geometry_blocks[static_level_key(entries[p_index].mesh_levels, 0)].bounds;
+		const int surface = _emissive_surface(mesh);
+		if (surface >= 0) {
 			const Array arrays = mesh->get_mesh()->surface_get_arrays(surface);
 			const PackedVector3Array vertices = arrays[Mesh::ARRAY_VERTEX];
 			if (!vertices.is_empty()) {
-				found.bounds.position = vertices[0];
+				bounds = AABB(vertices[0], Vector3());
 				for (const Vector3 &vertex : vertices) {
-					found.bounds.expand_to(vertex);
+					bounds.expand_to(vertex);
 				}
-				found.mesh = mesh->get_instance_id();
 			}
 		}
-		known = &emissive_surfaces.insert(p_index, found)->value;
+		known = &emissive_bounds.insert(p_index, bounds)->value;
 	}
-	const MeshInstance3D *mesh = ObjectDB::get_instance<MeshInstance3D>(known->mesh);
-	if (mesh != nullptr && mesh->is_inside_tree()) {
-		r_to_world = mesh->get_global_transform();
-		r_local = known->bounds;
-		return true;
-	}
-	return _entry_frame(p_index, r_to_world, r_local);
+	r_to_world = mesh->get_global_transform();
+	r_local = *known;
+	return true;
 }
 
-// Which way an emissive shape's glow faces, in the world: along its mesh's glowing surface (the brightest, as its look
+// Which way an emissive's glow faces, in the world: along its glowing surface (the brightest, as its look
 // takes) when that surface mostly faces one way and is drawn one-sided; zero when it glows all round (a bulb, a
 // double-sided material, a glow given in metadata).
 Vector3 PXTGI3D::_emissive_facing(int p_index) {
-	int surface = -1;
-	MeshInstance3D *mesh = _emissive_mesh(p_index, surface);
-	if (mesh == nullptr) {
+	const MeshInstance3D *mesh = _drawn_mesh(p_index);
+	const int surface = mesh != nullptr ? _emissive_surface(mesh) : -1;
+	if (surface < 0) {
 		return Vector3();
 	}
 	const Ref<Mesh> source = mesh->get_mesh();
@@ -2095,16 +1644,16 @@ void PXTGI3D::_rescan() {
 	tracked_changed = false;
 	frames_since_rescan = 0;
 	surface_normals.clear();
-	emissive_surfaces.clear();
+	emissive_bounds.clear();
 	chosen_emissives.clear();
 	lit_emissives.clear();
 	HashMap<ObjectID, int> old_levels; // a traced mesh keeps its level across a rescan
-	for (const ShapeEntry &entry : shapes) {
+	for (const Entry &entry : entries) {
 		if (entry.mesh_levels) {
-			old_levels.insert(entry.shape_node, entry.level);
+			old_levels.insert(entry.mesh, entry.level);
 		}
 	}
-	shapes.clear();
+	entries.clear();
 	suns.clear();
 	omnis.clear();
 	spots.clear();
@@ -2118,21 +1667,9 @@ void PXTGI3D::_rescan() {
 	traced_meshes.clear();
 	traced_nodes.clear();
 	static_nodes.clear();
-	glass_of.clear();
-	glass_wholes.clear();
-	// The skinned meshes traced as their triangles. Their skeletons' physical bones' capsules are left out, and so are
-	// the shapes of their bodies they cover (traced_boxes): the mesh stands for the character, and the shapes would poke
-	// through it.
+	// The skinned meshes.
 	HashMap<ObjectID, TracedMesh> traced_found;
 	HashMap<ObjectID, int> root_triangles; // all the triangles of a root's traced meshes
-	HashSet<ObjectID> traced_skeletons;
-	HashMap<ObjectID, LocalVector<AABB>> traced_boxes; // by body: its traced meshes' world boxes
-	HashMap<ObjectID, bool> all_traced; // by body: whether every mesh drawn for it is traced
-	auto add_box = [&](MeshInstance3D *p_mesh) {
-		if (const CollisionObject3D *body = traced_body(p_mesh)) {
-			traced_boxes[body->get_instance_id()].push_back(p_mesh->get_global_transform().xform(p_mesh->get_aabb()));
-		}
-	};
 	for (const ObjectID &id : tracked) {
 		MeshInstance3D *mesh = ObjectDB::get_instance<MeshInstance3D>(id);
 		Node *root = mesh != nullptr ? traced_root(mesh) : nullptr;
@@ -2154,37 +1691,9 @@ void PXTGI3D::_rescan() {
 		traced.share = float(levels[0].corners.size() / 3);
 		root_triangles[traced.root] += levels[0].corners.size() / 3;
 		traced_found.insert(id, traced);
-		if (Skeleton3D *skeleton = Object::cast_to<Skeleton3D>(mesh->get_node_or_null(mesh->get_skeleton_path()))) {
-			traced_skeletons.insert(skeleton->get_instance_id());
-		}
-		add_box(mesh);
 	}
 	for (KeyValue<ObjectID, TracedMesh> &E : traced_found) {
 		E.value.share /= float(MAX(root_triangles[E.value.root], 1));
-	}
-	// The other meshes traced as their triangles where they stand: every one not kept out of GI nor told not to
-	// (static_root), but this node's own debug view. A glowing one glows where its glowing surfaces' triangles are hit.
-	struct StaticFound {
-		uint64_t base = 0;
-		ObjectID root;
-		int level = 0;
-	};
-	HashMap<ObjectID, StaticFound> static_found;
-	for (const ObjectID &id : tracked) {
-		MeshInstance3D *mesh = ObjectDB::get_instance<MeshInstance3D>(id);
-		Node *root = mesh != nullptr ? static_root(mesh) : nullptr;
-		if (root == nullptr || is_ancestor_of(mesh)) {
-			continue;
-		}
-		static_nodes.insert(id);
-		const uint64_t base = _static_build(mesh);
-		if (base == 0) {
-			continue;
-		}
-		const int levels = static_levels[base].size();
-		const int *old_level = old_levels.getptr(id);
-		static_found.insert(id, { base, root->get_instance_id(), old_level ? MIN(*old_level, levels - 1) : levels - 1 });
-		add_box(mesh);
 	}
 	for (const ObjectID &id : tracked) {
 		Node *n = ObjectDB::get_instance<Node>(id);
@@ -2193,195 +1702,72 @@ void PXTGI3D::_rescan() {
 		}
 		if (Object::cast_to<DirectionalLight3D>(n)) {
 			suns.push_back(id);
-			continue;
 		} else if (Object::cast_to<OmniLight3D>(n)) {
 			omnis.push_back(id);
-			continue;
 		} else if (Object::cast_to<SpotLight3D>(n)) {
 			spots.push_back(id);
-			continue;
 		} else if (Object::cast_to<ReflectionProbe>(n)) {
 			probes.push_back(id);
-			continue;
-		} else if (Object::cast_to<Light3D>(n)) {
+		}
+		MeshInstance3D *mesh = Object::cast_to<MeshInstance3D>(n);
+		if (mesh == nullptr || is_ancestor_of(mesh)) { // this node's own debug view
 			continue;
 		}
 		const Pair<Color, Color> *look = looks.getptr(id);
 		if (look == nullptr) {
-			look = &looks.insert(id, _look_of(n))->value;
+			look = &looks.insert(id, _look_of(mesh))->value;
 		}
 		look_order.push_back(id);
-		const bool glows = look->second.get_luminance() > 0.0f || may_glow(n);
+		const bool glows = look->second.get_luminance() > 0.0f || may_glow(mesh);
 		if (glows) {
 			glow_order.push_back(id);
 		}
-		ShapeEntry entry;
-		entry.shape_node = id;
+		Entry entry;
+		entry.mesh = id;
 		entry.albedo = look->first;
-		entry.emission = look->second;
-		entry.may_glow = glows;
-		if (MeshInstance3D *mesh = Object::cast_to<MeshInstance3D>(n)) {
-			if (const TracedMesh *traced = traced_found.getptr(id)) {
-				// A skinned mesh traced as its triangles (its glow, if any, isn't: it lights nothing).
-				entry.traced = traced_meshes.size();
-				traced_meshes.push_back(*traced);
-				entry.geometry_type = 5;
-				entry.emission = Color(0, 0, 0);
-				entry_of.insert(id, shapes.size());
-				shapes.push_back(entry);
+		if (const TracedMesh *traced = traced_found.getptr(id)) {
+			// Its glow, if any, isn't traced: it lights nothing.
+			entry.traced = traced_meshes.size();
+			traced_meshes.push_back(*traced);
+		} else if (const Node *root = static_root(mesh)) {
+			// Traced where it stands. A glowing one glows where its glowing surfaces' triangles are hit.
+			const uint64_t key = mesh_materials_key(mesh, STANDING_SEED);
+			static_nodes.insert(id, key);
+			if (!_static_build(mesh, key)) {
 				continue;
 			}
-			if (const StaticFound *found = static_found.getptr(id)) {
-				entry.mesh_levels = found->base;
-				entry.root = found->root;
-				entry.level = found->level;
-				entry.geometry_type = 5;
-				entry.geometry_key = static_level_key(found->base, found->level);
-				entry.local_bounds = geometry_blocks[entry.geometry_key].bounds;
-				const CollisionObject3D *body = traced_body(mesh);
-				entry.fixed = body == nullptr || (Object::cast_to<StaticBody3D>(body) && !Object::cast_to<AnimatableBody3D>(body));
-				entry_of.insert(id, shapes.size());
-				shapes.push_back(entry);
-				continue;
-			}
-			// A mesh right under a body is drawn for it: its shapes stand for it.
-			if (Object::cast_to<CollisionObject3D>(mesh->get_parent())) {
-				continue;
-			}
-			// A mesh outside any body only counts while it gives off light, or may (a lamp switched off by its emission
-			// energy: it stays where it is), and not when it's kept out of GI, as Godot's own GI leaves it out.
-			if (mesh->get_mesh().is_null() || !glows || mesh->get_gi_mode() == GeometryInstance3D::GI_MODE_DISABLED || mesh_has_collision(mesh)) {
-				continue;
-			}
-			entry.mesh_proxy = true;
+			const int levels = static_levels[key].size();
+			const int *old_level = old_levels.getptr(id);
+			entry.mesh_levels = key;
+			entry.root = root->get_instance_id();
+			entry.level = old_level ? MIN(*old_level, levels - 1) : levels - 1;
+			entry.local_bounds = geometry_blocks[static_level_key(key, entry.level)].bounds;
+			entry.emission = look->second;
+			entry.may_glow = glows;
+			const CollisionObject3D *body = body_of(mesh);
+			entry.fixed = body == nullptr || (Object::cast_to<StaticBody3D>(body) && !Object::cast_to<AnimatableBody3D>(body));
 		} else {
-			CollisionShape3D *cs = Object::cast_to<CollisionShape3D>(n);
-			// Left out where its body's traced meshes stand for it: all of the body's when every mesh drawn for it is
-			// traced, else those they cover.
-			Node *body = cs->get_parent();
-			if (const LocalVector<AABB> *boxes = traced_boxes.getptr(body->get_instance_id())) {
-				bool *all = all_traced.getptr(body->get_instance_id());
-				if (all == nullptr) {
-					LocalVector<MeshInstance3D *> drawn;
-					collect_meshes(body, drawn);
-					bool every = !drawn.is_empty();
-					for (MeshInstance3D *m : drawn) {
-						every = every && (traced_found.has(m->get_instance_id()) || static_found.has(m->get_instance_id()));
-					}
-					all = &all_traced.insert(body->get_instance_id(), every)->value;
-				}
-				if (*all || covered_by(cs, *boxes)) {
-					continue;
-				}
-			}
-			if (const PhysicalBone3D *bone = Object::cast_to<PhysicalBone3D>(cs->get_parent())) {
-				const Skeleton3D *skeleton = bone->get_skeleton();
-				if (skeleton != nullptr && traced_skeletons.has(skeleton->get_instance_id())) {
-					continue;
-				}
-			}
-			entry.fixed = Object::cast_to<StaticBody3D>(cs->get_parent()) && !Object::cast_to<AnimatableBody3D>(cs->get_parent());
-			// A shape left of a body whose look's mesh is traced: that mesh glows, not this.
-			if (MeshInstance3D *drawn = body_mesh(body); drawn != nullptr && static_found.has(drawn->get_instance_id())) {
-				entry.glow_traced = true;
-				entry.emission = Color(0, 0, 0);
-				entry.may_glow = false;
-			}
-			bool cut = false;
-			if (cs->get_shape().is_valid()) {
-				if (Object::cast_to<ConcavePolygonShape3D>(cs->get_shape().ptr())) {
-					if (const uint32_t signature = glass_signature(body_glass(cs->get_parent()))) {
-						glass_of.insert(id, signature);
-						uint64_t whole;
-						if (_geometry_for(cs, whole, true)) {
-							glass_wholes.push_back(whole);
-						}
-					}
-				}
-				entry.shape_resource = cs->get_shape()->get_instance_id();
-				if (const GeometryBlock *block = _geometry_for(cs, entry.geometry_key)) {
-					entry.geometry_type = block->type;
-					entry.local_bounds = block->bounds;
-					cut = block->cut;
-				}
-			}
-			// Glass: the light goes through, as it does in the image (its look is still followed, as it can turn
-			// solid). Of a mesh whose glass is cut out, the rest (the frame) stays.
-			if (lets_light_through(*look) && !cut) {
-				continue;
-			}
+			continue;
 		}
-		entry_of.insert(id, shapes.size());
-		shapes.push_back(entry);
+		entry_of.insert(id, entries.size());
+		entries.push_back(entry);
 	}
 	// Those with a visibility range (read each frame, as it can be set at any time) or a visibility parent.
-	for (ShapeEntry &entry : shapes) {
-		if (GeometryInstance3D *node = ObjectDB::get_instance<GeometryInstance3D>(entry.shape_node)) {
-			GeometryInstance3D *parent = visibility_parent_of(node);
-			entry.range_parent = parent ? parent->get_instance_id() : ObjectID();
-			entry.ranged = true;
-		}
+	for (Entry &entry : entries) {
+		GeometryInstance3D *parent = visibility_parent_of(ObjectDB::get_instance<Node>(entry.mesh));
+		entry.range_parent = parent ? parent->get_instance_id() : ObjectID();
 	}
-	body_entries.clear();
-	proxy_entries.clear();
 	// Those that glow, and those that may (a lamp switched off by its emission energy): switched on, it's among them.
 	emissive_entries.clear();
-	for (uint32_t i = 0; i < shapes.size(); i++) {
-		if (shapes[i].may_glow && shapes[i].traced < 0) {
+	entry_signature = 0;
+	for (uint32_t i = 0; i < entries.size(); i++) {
+		if (entries[i].may_glow) {
 			emissive_entries.push_back(i);
 		}
+		entry_signature = hash_murmur3_one_64(uint64_t(entries[i].mesh), entry_signature);
 	}
-	// Where each emissive's glow is on its shape: its glowing surface's box in the shape's frame (the mesh and the
-	// shape move together, so it holds as the body moves), grown 5 cm so that a hit on the collision face over a
-	// strip set a little into the mesh counts.
-	for (int i : emissive_entries) {
-		ShapeEntry &entry = shapes[i];
-		entry.glow_region_set = false;
-		if (entry.mesh_levels) {
-			continue; // its triangles say where it glows
-		}
-		Transform3D mesh_frame;
-		AABB surface_box;
-		Transform3D shape_frame;
-		float type;
-		Vector3 extents;
-		if (!_emissive_frame(i, mesh_frame, surface_box) || !_shape_frame(i, shape_frame, type, extents)) {
-			continue;
-		}
-		const EmissiveSurface *surface = emissive_surfaces.getptr(i);
-		if (surface == nullptr || surface->mesh.is_null()) {
-			continue;
-		}
-		AABB region = (shape_frame.affine_inverse() * mesh_frame).xform(surface_box);
-		Vector3 grow;
-		for (int a = 0; a < 3; a++) {
-			grow[a] = 0.05f / MAX(shape_frame.basis.get_column(a).length(), 1e-4f);
-		}
-		region.position -= grow;
-		region.size += grow * 2.0f;
-		entry.glow_region = region;
-		entry.glow_region_set = true;
-	}
-	shape_signature = 0;
-	for (uint32_t i = 0; i < shapes.size(); i++) {
-		Object *node = ObjectDB::get_instance(shapes[i].shape_node);
-		shape_signature = hash_murmur3_one_64(uint64_t(shapes[i].shape_node), shape_signature);
-		if (shapes[i].mesh_proxy || shapes[i].traced >= 0 || shapes[i].mesh_levels) {
-			proxy_entries.push_back(i);
-		} else if (CollisionShape3D *cs = Object::cast_to<CollisionShape3D>(node)) {
-			body_entries[cs->get_parent()->get_instance_id()].push_back(i);
-			shape_signature = hash_murmur3_one_64(cs->get_shape().is_valid() ? uint64_t(cs->get_shape()->get_instance_id()) : 0, shape_signature);
-			shape_signature = hash_murmur3_one_64(shapes[i].geometry_key, shape_signature);
-		}
-	}
-	mesh_shapes = false;
-	for (const ShapeEntry &entry : shapes) {
-		mesh_shapes = mesh_shapes || entry.geometry_type == 5;
-	}
-	// The geometry buffer: each hull's planes, each mesh's tree and triangles, laid end to end (in vec4s). Kept as it is
-	// while it holds every shape's, as a new one is uploaded whole: laid out again when one is missing, or when most of
-	// it is no longer used. The meshes with glass are in it whole too, so a pane turning solid or clear finds its other
-	// version there.
+	// The geometry buffer: each mesh's tree and triangles, laid end to end (in vec4s). Kept as it is while it holds every
+	// mesh's, as a new one is uploaded whole: laid out again when one is missing, or when most of it is no longer used.
 	HashSet<uint64_t> wanted;
 	int64_t wanted_size = 0;
 	bool rebuild = false;
@@ -2391,9 +1777,9 @@ void PXTGI3D::_rescan() {
 		}
 		wanted.insert(p_key);
 		const GeometryBlock &block = geometry_blocks[p_key];
-		wanted_size += block.planes.size() + block.nodes.size() + block.triangles.size() + block.looks.size();
+		wanted_size += block.nodes.size() + block.triangles.size() + block.looks.size();
 	};
-	for (const ShapeEntry &entry : shapes) {
+	for (const Entry &entry : entries) {
 		if (entry.mesh_levels) {
 			// Each of its levels, so the one it's traced at can change without laying the buffer out again.
 			for (uint32_t level = 0; level < static_levels[entry.mesh_levels].size(); level++) {
@@ -2401,10 +1787,7 @@ void PXTGI3D::_rescan() {
 				want(key);
 				rebuild = rebuild || !geometry_placed.has(key);
 			}
-		} else if (entry.geometry_type && entry.traced < 0) {
-			want(entry.geometry_key);
-			rebuild = rebuild || !geometry_placed.has(entry.geometry_key);
-		} else if (entry.traced >= 0) {
+		} else {
 			// A skinned mesh's looks don't move with it: only they are here, each level's likewise.
 			const uint64_t build = traced_meshes[entry.traced].build;
 			const LocalVector<TracedLevel> &levels = traced_builds[build].levels;
@@ -2420,9 +1803,6 @@ void PXTGI3D::_rescan() {
 			}
 		}
 	}
-	for (uint64_t key : glass_wholes) {
-		want(key);
-	}
 	if (rebuild || wanted_size * 3 < geometry.size()) {
 		geometry.clear();
 		geometry_placed.clear();
@@ -2432,23 +1812,19 @@ void PXTGI3D::_rescan() {
 			const int base = geometry.size() / 4;
 			// The mesh's node and triangle indices are relative: the shader adds these bases.
 			const int triangles_at = base + block.nodes.size() / 4;
-			geometry_placed.insert(key, Vector3i(base, block.type == 4 ? block.planes.size() / 4 : triangles_at, block.looks.is_empty() ? -1 : triangles_at + block.triangles.size() / 4));
+			geometry_placed.insert(key, Vector3i(base, triangles_at, block.looks.is_empty() ? -1 : triangles_at + block.triangles.size() / 4));
 			if (!block.triangles.is_empty()) {
 				mesh_ranges.push_back(Vector2i(triangles_at, block.triangles.size() / 12));
 			}
-			geometry.append_array(block.planes);
 			geometry.append_array(block.nodes);
 			geometry.append_array(block.triangles);
 			geometry.append_array(block.looks);
 		}
 		geometry_version = ++versions;
 	}
-	for (ShapeEntry &entry : shapes) {
-		if (entry.geometry_type && entry.traced < 0) {
-			const Vector3i &at = geometry_placed[entry.geometry_key];
-			entry.geometry_a = at.x;
-			entry.geometry_b = at.y;
-			entry.geometry_looks = at.z;
+	for (Entry &entry : entries) {
+		if (entry.mesh_levels) {
+			entry.placed = geometry_placed[static_level_key(entry.mesh_levels, entry.level)];
 		}
 	}
 	_lay_out_traced();
@@ -2459,7 +1835,7 @@ void PXTGI3D::_lay_out_traced() {
 	dynamic_geometry.clear();
 	dynamic_mesh_ranges.clear();
 	HashMap<ObjectID, int> characters;
-	for (ShapeEntry &entry : shapes) {
+	for (Entry &entry : entries) {
 		if (entry.traced < 0) {
 			continue;
 		}
@@ -2469,114 +1845,27 @@ void PXTGI3D::_lay_out_traced() {
 		traced.pose = 0; // at rest here until skinned
 		const int base = (geometry.size() + traced.at) / 4;
 		const Vector<float> nodes = pack_tree(level.nodes.ptr(), level.nodes.size() / PhysXGIEffect::NODE_FLOATS);
-		entry.geometry_a = base;
-		entry.geometry_b = base + nodes.size() / 4;
-		entry.geometry_looks = geometry_placed[static_level_key(traced.build, traced.level)].z;
+		entry.placed = Vector3i(base, base + nodes.size() / 4, geometry_placed[static_level_key(traced.build, traced.level)].z);
 		traced.packed_floats = nodes.size();
 		dynamic_geometry.append_array(nodes);
 		dynamic_geometry.append_array(level.triangles);
 		const int character = characters.insert(traced.root, characters.has(traced.root) ? characters[traced.root] : characters.size())->value;
-		dynamic_mesh_ranges.push_back(Vector3i(entry.geometry_b, level.triangles.size() / 12, character));
+		dynamic_mesh_ranges.push_back(Vector3i(entry.placed.y, level.triangles.size() / 12, character));
 	}
 	dynamic_version = ++versions;
 }
 
-// Where shape p_index is and its local bounds (an emissive's box); false when it can't be traced.
-bool PXTGI3D::_entry_frame(int p_index, Transform3D &r_to_world, AABB &r_local) const {
-	float record[PhysXGIEffect::PRIMITIVE_FLOATS];
-	AABB world;
-	if (!_write_entry(p_index, record, world)) {
+// Entry p_index's GPU record and world bounds; false while its mesh isn't drawn.
+bool PXTGI3D::_write_entry(int p_index, float *r_out, AABB &r_bounds) const {
+	const Entry &entry = entries[p_index];
+	const MeshInstance3D *mesh = _drawn_mesh(p_index);
+	if (mesh == nullptr) {
 		return false;
 	}
-	// The record holds world-to-local rows: their inverse is the shape's frame; its local box from the world one.
-	Transform3D to_local;
-	for (int r = 0; r < 3; r++) {
-		to_local.basis.rows[r] = Vector3(record[r * 4 + 0], record[r * 4 + 1], record[r * 4 + 2]);
-		to_local.origin[r] = record[r * 4 + 3];
-	}
-	r_to_world = to_local.affine_inverse();
-	r_local = to_local.xform(world);
-	const ShapeEntry &entry = shapes[p_index];
-	if (entry.geometry_type) {
-		r_local = entry.local_bounds;
-	} else {
-		const float type = record[12];
-		const Vector3 e(record[13], record[14], record[15]);
-		r_local = type == 1.0f ? AABB(-Vector3(e.x, e.x, e.x), Vector3(2, 2, 2) * e.x) : AABB(-e, e * 2.0f);
-	}
-	return true;
-}
-
-// Where shape p_index is and what it is (type, extents), from its node; false when it can't be traced (gone, hidden,
-// disabled).
-bool PXTGI3D::_shape_frame(int p_index, Transform3D &r_to_world, float &r_type, Vector3 &r_extents) const {
-	const ShapeEntry &entry = shapes[p_index];
-	if (entry.range_hidden) {
-		return false;
-	}
-	float type = 0.0f;
-	Vector3 extents;
-	Transform3D to_world;
-	if (entry.traced >= 0) {
-		// Its triangles are skinned into world space: its frame is the world's.
-		MeshInstance3D *mesh = ObjectDB::get_instance<MeshInstance3D>(entry.shape_node);
-		if (mesh == nullptr || !mesh->is_inside_tree() || !mesh->is_visible_in_tree()) {
-			return false;
-		}
-		type = 5.0f;
-	} else if (entry.mesh_levels) {
-		MeshInstance3D *mesh = ObjectDB::get_instance<MeshInstance3D>(entry.shape_node);
-		if (mesh == nullptr || !mesh->is_inside_tree() || !mesh->is_visible_in_tree()) {
-			return false;
-		}
-		to_world = mesh->get_global_transform();
-		type = 5.0f;
-	} else if (entry.mesh_proxy) {
-		MeshInstance3D *mesh = ObjectDB::get_instance<MeshInstance3D>(entry.shape_node);
-		if (mesh == nullptr || !mesh->is_inside_tree() || !mesh->is_visible_in_tree() || mesh->get_mesh().is_null()) {
-			return false;
-		}
-		const AABB bounds = mesh->get_aabb();
-		extents = bounds.size * 0.5f;
-		to_world = mesh->get_global_transform() * Transform3D(Basis(), bounds.get_center());
-	} else {
-		CollisionShape3D *cs = ObjectDB::get_instance<CollisionShape3D>(entry.shape_node);
-		if (cs == nullptr || cs->is_disabled() || !cs->is_inside_tree() || !cs->is_visible_in_tree() || cs->get_shape().is_null()) {
-			return false;
-		}
-		to_world = cs->get_global_transform();
-		Ref<Shape3D> shape = cs->get_shape();
-		if (entry.geometry_type) {
-			type = float(entry.geometry_type);
-		} else if (Ref<BoxShape3D> box = shape; box.is_valid()) {
-			extents = box->get_size() * 0.5f;
-		} else if (Ref<SphereShape3D> sphere = shape; sphere.is_valid()) {
-			type = 1.0f;
-			extents = Vector3(sphere->get_radius(), 0, 0);
-		} else if (Ref<CapsuleShape3D> capsule = shape; capsule.is_valid()) {
-			type = 2.0f;
-			extents = Vector3(capsule->get_radius(), capsule->get_height() * 0.5f, capsule->get_radius());
-		} else if (Ref<CylinderShape3D> cylinder = shape; cylinder.is_valid()) {
-			type = 3.0f;
-			extents = Vector3(cylinder->get_radius(), cylinder->get_height() * 0.5f, cylinder->get_radius());
-		} else {
-			return false;
-		}
-	}
-	r_to_world = to_world;
-	r_type = type;
-	r_extents = extents;
-	return true;
-}
-
-// Shape p_index's GPU record and world bounds, placed at p_to_world.
-void PXTGI3D::_pack_entry(int p_index, const Transform3D &p_to_world, float p_type, const Vector3 &p_extents, float *r_out, AABB &r_bounds) const {
-	const ShapeEntry &entry = shapes[p_index];
-	const float type = p_type;
-	const Vector3 extents = p_extents;
-	const Transform3D to_local = p_to_world.affine_inverse();
-	const AABB local_bounds = entry.geometry_type ? entry.local_bounds : (type == 1.0f ? AABB(-Vector3(extents.x, extents.x, extents.x), Vector3(2, 2, 2) * extents.x) : AABB(-extents, extents * 2.0f));
-	r_bounds = p_to_world.xform(local_bounds);
+	// A skinned mesh's triangles are in world space already.
+	const Transform3D to_world = entry.traced >= 0 ? Transform3D() : mesh->get_global_transform();
+	const Transform3D to_local = to_world.affine_inverse();
+	r_bounds = to_world.xform(entry.local_bounds);
 	float *p = r_out;
 	for (int r = 0; r < 3; r++) {
 		p[r * 4 + 0] = to_local.basis.rows[r].x;
@@ -2584,14 +1873,9 @@ void PXTGI3D::_pack_entry(int p_index, const Transform3D &p_to_world, float p_ty
 		p[r * 4 + 2] = to_local.basis.rows[r].z;
 		p[r * 4 + 3] = to_local.origin[r];
 	}
-	p[12] = type;
-	p[13] = extents.x;
-	p[14] = extents.y;
-	p[15] = extents.z;
-	if (entry.geometry_type) {
-		store_int(&p[13], entry.geometry_a);
-		store_int(&p[14], entry.geometry_b);
-		store_int(&p[15], entry.geometry_looks);
+	p[12] = entry.traced >= 0 ? 1.0f : 0.0f;
+	for (int k = 0; k < 3; k++) {
+		store_int(&p[13 + k], entry.placed[k]);
 	}
 	p[16] = entry.albedo.r;
 	p[17] = entry.albedo.g;
@@ -2601,59 +1885,9 @@ void PXTGI3D::_pack_entry(int p_index, const Transform3D &p_to_world, float p_ty
 	p[21] = entry.emission.g;
 	p[22] = entry.emission.b;
 	p[23] = entry.fixed ? 1.0f : 0.0f;
-	const Vector3 lo = entry.glow_region.position;
-	const Vector3 hi = entry.glow_region.get_end();
-	p[24] = lo.x;
-	p[25] = lo.y;
-	p[26] = lo.z;
-	p[27] = entry.mesh_levels ? 2.0f : (entry.glow_region_set ? 1.0f : 0.0f); // 2: where its triangles glow
-	p[28] = hi.x;
-	p[29] = hi.y;
-	p[30] = hi.z;
-	p[31] = entry.traced >= 0 ? 1.0f : 0.0f; // a traced mesh: its hits never take the screen's light
-}
-
-// Shape p_index's GPU record and world bounds, from its node; false when it can't be traced.
-bool PXTGI3D::_write_entry(int p_index, float *r_out, AABB &r_bounds) const {
-	Transform3D to_world;
-	float type;
-	Vector3 extents;
-	if (!_shape_frame(p_index, to_world, type, extents)) {
-		return false;
-	}
-	_pack_entry(p_index, to_world, type, extents, r_out, r_bounds);
 	return true;
 }
 
-// As _write_entry, also noting where the shape sits on its body, for the frames its body moves.
-bool PXTGI3D::_refresh_entry(int p_index, float *r_out, AABB &r_bounds) {
-	ShapeEntry &entry = shapes[p_index];
-	entry.posed = false;
-	if (!_shape_frame(p_index, entry.in_body, entry.type, entry.extents)) {
-		return false;
-	}
-	const Transform3D to_world = entry.in_body;
-	_pack_entry(p_index, to_world, entry.type, entry.extents, r_out, r_bounds);
-	if (!entry.mesh_proxy && entry.traced < 0 && entry.mesh_levels == 0) {
-		const Node3D *body = ObjectDB::get_instance<CollisionShape3D>(entry.shape_node)->get_parent_node_3d();
-		if (body) {
-			entry.in_body = body->get_global_transform().affine_inverse() * to_world;
-			entry.posed = true;
-		}
-	}
-	return true;
-}
-
-// Whether the physics backend reports the bodies it moved (into moved_poses). None does yet, so every shape is
-// checked each frame; a backend hook would fill moved_poses in NOTIFICATION_INTERNAL_PHYSICS_PROCESS.
-static bool moved_bodies_reported() {
-	return false;
-}
-
-// The shapes' records and their tree, refreshed for what changed: a rescan that finds different shapes rebuilds the
-// tree; otherwise only the shapes on bodies PhysX moved are rewritten, placed from the bodies' poses (and a slice of
-// every shape each frame from its node, to catch bodies moved outside the simulation and shapes edited, hidden or
-// disabled) and the tree is refit around them, rebuilt after a while of motion to stay tight.
 // As Godot culls p_node by its visibility range and parent from p_eye: -1 hidden (too far, or by its parent), 1 hidden
 // too close (its visibility children show), 0 shown, 2 shown fading. Fading counts as shown, as both levels are drawn.
 int PXTGI3D::_range_state(Node *p_node, const Vector3 &p_eye, HashMap<ObjectID, int> &r_known) {
@@ -2701,6 +1935,9 @@ int PXTGI3D::_range_state(Node *p_node, const Vector3 &p_eye, HashMap<ObjectID, 
 	return state;
 }
 
+// The meshes' records and their tree, refreshed for what changed: a rescan that finds different meshes rebuilds the
+// tree; otherwise only the records of those that moved or look different are rewritten and the tree is refit around them,
+// rebuilt after a while of motion to stay tight.
 void PXTGI3D::_update_primitives(PhysXGIEffect::Snapshot &r_snapshot, const Vector3 &p_eye) {
 	constexpr int PF = PhysXGIEffect::PRIMITIVE_FLOATS;
 	bool rebuild = false;
@@ -2711,23 +1948,20 @@ void PXTGI3D::_update_primitives(PhysXGIEffect::Snapshot &r_snapshot, const Vect
 			break;
 		}
 	}
-	// The shapes found again when tracked nodes came or went, at most every 10 frames (a stream of spawned debris
+	// The meshes found again when tracked nodes came or went, at most every 10 frames (a stream of spawned debris
 	// doesn't rebuild the tree every frame).
 	if (tracked_root.is_null() || (tracked_changed && ++frames_since_rescan >= 10)) {
-		const uint32_t before = shape_signature;
+		const uint32_t before = entry_signature;
 		_rescan();
-		rebuild = shape_signature != before || mesh_shapes != tree_mesh_walk;
+		rebuild = entry_signature != before;
 	}
 	if (rebuild) {
-		movers.clear(); // the shapes are numbered anew
+		movers.clear(); // the entries are numbered anew
 	}
 	// The meshes Godot doesn't draw from here by their visibility ranges (HLOD): left out while so.
 	HashMap<ObjectID, int> range_known;
-	for (ShapeEntry &entry : shapes) {
-		if (!entry.ranged) {
-			continue;
-		}
-		GeometryInstance3D *node = ObjectDB::get_instance<GeometryInstance3D>(entry.shape_node);
+	for (Entry &entry : entries) {
+		GeometryInstance3D *node = ObjectDB::get_instance<GeometryInstance3D>(entry.mesh);
 		if (node == nullptr || (entry.range_parent.is_null() && !has_visibility_range(node))) {
 			entry.range_hidden = false;
 			continue;
@@ -2750,8 +1984,8 @@ void PXTGI3D::_update_primitives(PhysXGIEffect::Snapshot &r_snapshot, const Vect
 	}
 	// Each mesh traced where it stands at the level its distance calls for (all its levels are in the geometry buffer:
 	// only its record changes).
-	for (uint32_t i = 0; i < shapes.size(); i++) {
-		ShapeEntry &entry = shapes[i];
+	for (uint32_t i = 0; i < entries.size(); i++) {
+		Entry &entry = entries[i];
 		const LocalVector<int> *levels = entry.mesh_levels ? static_levels.getptr(entry.mesh_levels) : nullptr;
 		if (levels == nullptr || levels->is_empty()) {
 			continue;
@@ -2766,19 +2000,16 @@ void PXTGI3D::_update_primitives(PhysXGIEffect::Snapshot &r_snapshot, const Vect
 		}
 		if (level != entry.level) {
 			entry.level = level;
-			entry.geometry_key = static_level_key(entry.mesh_levels, level);
-			const Vector3i &at = geometry_placed[entry.geometry_key];
-			entry.geometry_a = at.x;
-			entry.geometry_b = at.y;
-			entry.geometry_looks = at.z;
-			entry.local_bounds = geometry_blocks[entry.geometry_key].bounds;
+			const uint64_t key = static_level_key(entry.mesh_levels, level);
+			entry.placed = geometry_placed[key];
+			entry.local_bounds = geometry_blocks[key].bounds;
 		}
 	}
-	LocalVector<Pair<int, AABB>> moved; // the shapes that moved this frame, and their bounds before
+	LocalVector<Pair<int, AABB>> moved; // the entries that moved this frame, and their bounds before
 	// The traced meshes in this frame's pose, in place in their part of the geometry (its own upload); a mesh not drawn
-	// keeps its last pose, and its shape goes untraced.
+	// keeps its last pose, and goes untraced.
 	bool skinned = false;
-	for (ShapeEntry &entry : shapes) {
+	for (Entry &entry : entries) {
 		if (entry.traced < 0 || entry.range_hidden) {
 			continue;
 		}
@@ -2792,58 +2023,22 @@ void PXTGI3D::_update_primitives(PhysXGIEffect::Snapshot &r_snapshot, const Vect
 	if (skinned) {
 		dynamic_version = ++versions;
 	}
-	const int n = shapes.size();
+	const int n = entries.size();
 	LocalVector<int> changed;
 	if (rebuild || entry_floats.size() != uint32_t(n * PF)) {
 		entry_floats.resize(n * PF);
 		entry_bounds.resize(n);
 		entry_valid.resize(n);
 		for (int i = 0; i < n; i++) {
-			entry_valid[i] = _refresh_entry(i, &entry_floats[i * PF], entry_bounds[i]);
+			entry_valid[i] = _write_entry(i, &entry_floats[i * PF], entry_bounds[i]);
 		}
 		rebuild = true;
 	} else {
-		// Each candidate with the pose of the PhysX body that moved it (its shapes placed from it), or none (read from
-		// its node).
-		LocalVector<Pair<int, const Transform3D *>> candidates;
-		LocalVector<int> restyled;
-		_restyle_slice(restyled);
-		for (int i : restyled) {
-			candidates.push_back({ i, nullptr });
-		}
-		if (!moved_bodies_reported()) {
-			for (int i = 0; i < n; i++) {
-				candidates.push_back({ i, nullptr });
-			}
-		} else {
-			for (const KeyValue<ObjectID, Transform3D> &E : moved_poses) {
-				if (const LocalVector<int> *list = body_entries.getptr(E.key)) {
-					for (int i : *list) {
-						candidates.push_back({ i, &E.value });
-					}
-				}
-			}
-			for (int i : proxy_entries) {
-				candidates.push_back({ i, nullptr });
-			}
-			// And a slice of every shape read from its node (all in half a second), for bodies moved outside the
-			// simulation and shapes edited, hidden or disabled.
-			for (int k = 0; k < n / 30 + 1 && n > 0; k++) {
-				candidates.push_back({ int(verify_cursor++ % uint32_t(n)), nullptr });
-			}
-		}
+		_restyle_slice();
 		float scratch[PF];
 		AABB bounds;
-		for (const Pair<int, const Transform3D *> &c : candidates) {
-			const int i = c.first;
-			const ShapeEntry &entry = shapes[i];
-			bool valid;
-			if (c.second && entry.posed && entry_valid[i]) {
-				_pack_entry(i, *c.second * entry.in_body, entry.type, entry.extents, scratch, bounds);
-				valid = true;
-			} else {
-				valid = _refresh_entry(i, scratch, bounds);
-			}
+		for (int i = 0; i < n; i++) {
+			const bool valid = _write_entry(i, scratch, bounds);
 			if (valid != bool(entry_valid[i])) {
 				rebuild = true;
 			}
@@ -2857,19 +2052,19 @@ void PXTGI3D::_update_primitives(PhysXGIEffect::Snapshot &r_snapshot, const Vect
 		}
 		if (rebuild) {
 			for (int i = 0; i < n; i++) {
-				entry_valid[i] = _refresh_entry(i, &entry_floats[i * PF], entry_bounds[i]);
+				entry_valid[i] = _write_entry(i, &entry_floats[i * PF], entry_bounds[i]);
 			}
 		}
 	}
 	// A traced mesh's record stays the same as it moves (its triangles are in world space): only its bounds change.
 	for (int i = 0; i < n; i++) {
-		if (shapes[i].traced >= 0 && entry_valid[i] && entry_bounds[i] != shapes[i].local_bounds) {
+		if (entries[i].traced >= 0 && entry_valid[i] && entry_bounds[i] != entries[i].local_bounds) {
 			moved.push_back({ i, entry_bounds[i] });
-			entry_bounds[i] = shapes[i].local_bounds;
+			entry_bounds[i] = entries[i].local_bounds;
 			changed.push_back(i);
 		}
 	}
-	// The movers: where each shape that moved has been the last frames.
+	// The movers: where each mesh that moved has been the last frames.
 	const uint32_t at = ++mover_frame % MOVER_TRAIL;
 	for (const Pair<int, AABB> &m : moved) {
 		Mover *found = nullptr;
@@ -2915,11 +2110,9 @@ void PXTGI3D::_update_primitives(PhysXGIEffect::Snapshot &r_snapshot, const Vect
 		ordered_floats.clear();
 		tree_nodes.clear();
 		leaf_order.clear();
-		// With triangle meshes, leaves of one shape (the walk enters a mesh straight from its leaf). The levels fill the
-		// walk's stack (WALK_DEPTH), beside a mesh's own 23.
-		tree_mesh_walk = mesh_shapes;
+		// The levels fill the walk's stack (WALK_DEPTH), beside a mesh's own 23.
 		if (!items.is_empty()) {
-			build_bvh(items, 0, items.size(), entry_floats.ptr(), tree_nodes, ordered_floats, leaf_order, tree_mesh_walk ? 1 : 4, tree_mesh_walk ? 17 : 15);
+			build_bvh(items, 0, items.size(), entry_floats.ptr(), tree_nodes, ordered_floats, leaf_order, 17);
 		}
 		entry_slot.resize(n);
 		for (int i = 0; i < n; i++) {
@@ -2978,8 +2171,6 @@ void PXTGI3D::_update_primitives(PhysXGIEffect::Snapshot &r_snapshot, const Vect
 	r_snapshot.primitive_count = published_count;
 	r_snapshot.nodes = published_nodes;
 	r_snapshot.primitives_version = primitives_version;
-	r_snapshot.mesh_walk = tree_mesh_walk;
-	moved_poses.clear();
 }
 
 void PXTGI3D::_publish() {
@@ -3050,7 +2241,7 @@ void PXTGI3D::_publish() {
 		for (int i : emissive_entries) {
 			Transform3D frame;
 			AABB local;
-			if (shapes[i].emission.get_luminance() <= 0.0f || !_emissive_frame(i, frame, local)) {
+			if (entries[i].emission.get_luminance() <= 0.0f || !_emissive_frame(i, frame, local)) {
 				continue;
 			}
 			const Vector3 center = frame.xform(local.get_center());
@@ -3059,7 +2250,7 @@ void PXTGI3D::_publish() {
 			const float sz = (frame.basis.get_column(2) * local.size.z).length();
 			const float face = MAX(MAX(sx * sy, sy * sz), sx * sz);
 			const Vector3 nearest = Geometry3D::get_closest_point_to_segment(center, eye, view_end);
-			float score = shapes[i].emission.get_luminance() * face / MAX(center.distance_squared_to(nearest), 1.0f);
+			float score = entries[i].emission.get_luminance() * face / MAX(center.distance_squared_to(nearest), 1.0f);
 			if (chosen_emissives.has(i)) {
 				score *= 2.0f;
 			}
@@ -3092,7 +2283,7 @@ void PXTGI3D::_publish() {
 				axis[a] = half[a];
 				s.emissive_axis[k][a] = frame.basis.xform(axis);
 			}
-			s.emissive_color[k] = shapes[e].emission;
+			s.emissive_color[k] = entries[e].emission;
 			s.emissive_facing[k] = _emissive_facing(e);
 			// Three quarters by the light it gives, a quarter evenly: none goes unpicked for long.
 			s.emissive_pick[k] = 0.75f * (-scored[k].first) / MAX(total, 1e-12f) + 0.25f / count;
@@ -3113,9 +2304,9 @@ void PXTGI3D::_publish() {
 	s.dynamic_version = dynamic_version;
 	// The traced meshes' bounds, grown so a screen pixel on their skin counts as inside.
 	s.traced_count = 0;
-	for (uint32_t i = 0; i < shapes.size() && s.traced_count < PhysXGIEffect::Snapshot::MAX_TRACED; i++) {
-		if (shapes[i].traced >= 0 && i < entry_valid.size() && entry_valid[i]) {
-			const AABB box = shapes[i].local_bounds.grow(0.05f);
+	for (uint32_t i = 0; i < entries.size() && s.traced_count < PhysXGIEffect::Snapshot::MAX_TRACED; i++) {
+		if (entries[i].traced >= 0 && i < entry_valid.size() && entry_valid[i]) {
+			const AABB box = entries[i].local_bounds.grow(0.05f);
 			s.traced_lo[s.traced_count] = box.position;
 			s.traced_hi[s.traced_count] = box.get_end();
 			s.traced_count++;
@@ -3250,7 +2441,7 @@ void PXTGI3D::_publish() {
 	}
 	for (int i : emissive_entries) {
 		// A hidden one gives off nothing.
-		const Color c = i < (int)entry_valid.size() && entry_valid[i] ? shapes[i].emission : Color(0, 0, 0);
+		const Color c = i < (int)entry_valid.size() && entry_valid[i] ? entries[i].emission : Color(0, 0, 0);
 		sources = hash_murmur3_one_float(c.r + c.g * 3.1f + c.b * 7.3f, sources);
 	}
 	if (sources != last_sources_hash) {
@@ -3262,7 +2453,7 @@ void PXTGI3D::_publish() {
 	s.light_change_age = light_change_age;
 	PhysXGIEffect::set_settings(get_instance_id(), s);
 	_update_traced_shadows();
-	// Anything that changes the light (shapes moved, lights, settings) means converging again.
+	// Anything that changes the light (meshes moved, lights, settings) means converging again.
 	uint32_t h = hash_murmur3_one_64(s.primitives_version);
 	h = hash_murmur3_one_float(s.intensity, h);
 	h = hash_murmur3_one_float(s.reflection_screen_distance, h);
@@ -3341,9 +2532,6 @@ void PXTGI3D::_notification(int p_what) {
 			} else {
 				_deactivate();
 			}
-		} break;
-		case NOTIFICATION_INTERNAL_PHYSICS_PROCESS: {
-			// The physics thread is parked here: a backend that reports moved bodies would fill moved_poses now.
 		} break;
 		case NOTIFICATION_INTERNAL_PROCESS: {
 			if (!attached_world.is_valid()) {

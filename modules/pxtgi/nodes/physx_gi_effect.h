@@ -118,7 +118,7 @@ public:
 	bool shadow_reference = false; // the history holds the reference's sums
 	Size2i reference_size;
 	uint32_t reference_samples = 0; // paths a pixel summed so far
-	uint32_t reference_key = 0; // the view, shapes and lights they were for
+	uint32_t reference_key = 0; // the view, meshes and lights they were for
 	Size2i reflect_size;
 	Size2i trace_size; // the frame's, or half or a quarter of it each way (Settings::trace_resolution)
 	Size2i targets_for;
@@ -173,7 +173,7 @@ public:
 
 // PXTGI's GPU side, computed before the opaque pass (PRE_OPAQUE) and written into Godot's per-pixel GI buffer, which
 // every Forward+ surface shader multiplies by its albedo (COMPOSITOR_EFFECT_FLAG_PROVIDES_GI: Godot's own GI step
-// doesn't run). The visible pixels are path traced against the collision shapes, a share of them a frame, a hit taking
+// doesn't run). The visible pixels are path traced against the scene's meshes, a share of them a frame, a hit taking
 // the light last frame's image showed there or else a radiance cache's; filtered along depth and normals. Plus traced
 // reflections, traced shadows (the emissives' direct light among them), and the GI volume the transparent surfaces and
 // the volumetric fog take (PASS_VOLUME).
@@ -181,12 +181,10 @@ class PhysXGIEffect : public CompositorEffect {
 	GDCLASS(PhysXGIEffect, CompositorEffect);
 
 public:
-	// One collision shape the off-screen rays are traced against: world-to-local rows, the shape (x: 0 box, 1 sphere,
-	// 2 capsule, 3 cylinder along local y, 4 convex hull, 5 triangle mesh; yzw: half extents; the radius; the radius
-	// and half the height; for a hull its first plane and plane count, for a mesh its first tree node and first
-	// triangle, in the geometry buffer, as int bits), its body's albedo, the light it emits, and where on it that light
-	// is (a box in its local frame, min with w 1 when set, then max; unset: all of it).
-	static constexpr int PRIMITIVE_FLOATS = 32;
+	// One mesh the rays are traced against (the shaders' Primitive): world-to-local rows, whether it is skinned (its
+	// triangles are in world space) and where its tree, its triangles and their looks start in the geometry buffer (int
+	// bits), its albedo, the light it gives off and whether it never moves.
+	static constexpr int PRIMITIVE_FLOATS = 24;
 
 	// A bounding volume tree over the primitives, or a mesh's over its triangles, as built, two vec4 per node: min (w: the
 	// right child for an inner node, the first primitive for a leaf), max (w: 0 for an inner node, the leaf's primitive
@@ -199,8 +197,8 @@ public:
 		int primitive_count = 0;
 		uint64_t primitives_version = 0; // primitives and nodes: uploaded only when this changes
 		Vector<float> nodes; // packed
-		// Hull planes and mesh trees and triangles (vec4s), shared by the primitives that point into it; uploaded when
-		// the version changes.
+		// The meshes' trees and triangles (vec4s), shared by the primitives that point into it; uploaded when the version
+		// changes.
 		Vector<float> geometry;
 		uint64_t geometry_version = 0;
 		// The traced meshes' albedo textures, a mirror's rays' (TEXTURE_SIDE square, RGBA8 with mips, sRGB): their
@@ -240,13 +238,13 @@ public:
 		float spot_size[MAX_SPOTS] = {};
 		float spot_fog[MAX_SPOTS] = {};
 		float intensity = 1.0f;
-		float world_distance = 60.0f; // how far a GI ray goes against the collision shapes
+		float world_distance = 60.0f; // how far a GI ray goes against the meshes
 		int rays_per_texel = 16;
 		int update_fraction = 8; // each pixel is traced every this many frames
 		int trace_resolution = 2; // the GI's pixels: 0 the frame's, 1 half as many each way, 2 a quarter
 		float filter_width = 1.0f; // how far the spatial filter reaches, a multiple of its default (0: off)
 		int cache_history = 32; // the samples (one a frame) a radiance cache cell averages
-		// Emissive shapes sampled directly by every texel (the nearest to the camera): an oriented box each (center and
+		// Emissive meshes sampled directly by every texel (the nearest to the camera): an oriented box each (center and
 		// three half axes, world space) and the light its surface gives off.
 		static constexpr int MAX_EMISSIVES = 64;
 		int emissive_count = 0;
@@ -255,14 +253,14 @@ public:
 		Color emissive_color[MAX_EMISSIVES];
 		Vector3 emissive_facing[MAX_EMISSIVES]; // the way a one-sided glow faces; zero: it glows all round
 		float emissive_pick[MAX_EMISSIVES]; // how often each is picked (the shares add up to 1)
-		int emissive_slot[MAX_EMISSIVES]; // its shape's slot in the tree's records (-1: none)
-		uint32_t emissive_id[MAX_EMISSIVES]; // which shape it is, from frame to frame
+		int emissive_slot[MAX_EMISSIVES]; // its mesh's slot in the tree's records (-1: none)
+		uint32_t emissive_id[MAX_EMISSIVES]; // which mesh it is, from frame to frame
 		static constexpr int MAX_EMISSIVE_LIGHTS = 4;
 		int emissive_lights = 0; // the first emissives (the brightest) lit as lights: exactly, with traced shadows
 		bool multi_bounce = true; // off-screen hits light from the radiance cache
 		int light_change_age = 1 << 20; // frames since the light sources changed (0: this frame): the GI follows quickly for a while
 		float reflection_screen_distance = 24.0f; // how far a reflection ray is searched for on screen
-		int reflection_mode = 2; // 0: Godot's own, 1: screen space, 2: screen space then the collision shapes, 3: and the probes
+		int reflection_mode = 2; // 0: Godot's own, 1: screen space, 2: screen space then the meshes, 3: and the probes
 		float reflection_cutoff = 0.5f; // rougher surfaces reflect the bounce light around them
 		bool fog_traced = true; // off: the scene's shaders draw a planet's fog themselves, without shadows in it
 		int fog_scale = 8; // a fog screen texel's side in pixels
@@ -277,9 +275,9 @@ public:
 		int traced_count = 0;
 		Vector3 traced_lo[MAX_TRACED];
 		Vector3 traced_hi[MAX_TRACED];
-		// Boxes around the shapes that moved lately (where they've been, grown by their size): the cache cells inside
+		// Boxes around the meshes that moved lately (where they've been, grown by their size): the cache cells inside
 		// average only their last few samples, so the light a body takes or gives back as it moves isn't left to fade.
-		// Each one's step: the most a shape in it moved in a frame lately (a held pixel's surface may have too).
+		// Each one's step: the most a mesh in it moved in a frame lately (a held pixel's surface may have too).
 		static constexpr int MAX_MOVERS = 8;
 		int mover_count = 0;
 		Vector3 mover_lo[MAX_MOVERS];
@@ -290,13 +288,9 @@ public:
 		Vector3 probe_core[MAX_PROBES];
 		int probe_overrides[MAX_PROBES] = {};
 		int debug = 0; // 0: GI, 1: last frame's image at the reprojected pixel, 2: reconstruct / project round trip error
-		// The shapes include triangle meshes: the tree has leaves of one shape, and the tracing passes walk it and the
-		// meshes' trees in one loop.
-		bool mesh_walk = false;
 		// The debug views (PXTGI3D::debug_view): 0 off, 2 the radiance cache's cells around the camera, 3 the stats.
 		int debug_view = 0;
 		// The rays traced by the GPU's ray tracing units (ray queries) where it can: 0 none, 1 the GI's, 2 every pass's.
-		// Triangle meshes only: with any other shape in the scene, all of them walk the trees.
 		int hardware_rays = 0;
 		// The meshes' first triangles (as their records have them) and how many; the skinned ones', each with the number
 		// of its character.
@@ -378,10 +372,7 @@ private:
 	// The shaders and samplers, shared by every world's effect.
 	static RID shaders[PASS_COUNT];
 	static RID pipelines[PASS_COUNT];
-	// The tracing passes again, built to walk the shapes and the meshes in one loop (Snapshot::mesh_walk).
-	static RID mesh_walk_shaders[PASS_COUNT];
-	static RID mesh_walk_pipelines[PASS_COUNT];
-	// And again with ray queries (Snapshot::hardware_rays), made when first asked for.
+	// The tracing passes again, with ray queries (Snapshot::hardware_rays), made when first asked for.
 	static RID hardware_shaders[PASS_COUNT];
 	static RID hardware_pipelines[PASS_COUNT];
 	static bool hardware_failed;
@@ -391,12 +382,11 @@ private:
 	static RID nearest_sampler;
 	static bool shaders_failed;
 
-	// One effect a world, with that world's shapes and radiance cache.
+	// One effect a world, with that world's meshes and radiance cache.
 	static HashMap<ObjectID, Ref<PhysXGIEffect>> effects;
 	// The effect of the world PXTGI3D last left: hidden and shown again, the node goes on with its cache.
 	static Ref<PhysXGIEffect> parked_effect;
 	ObjectID world;
-	bool mesh_walk = false; // this frame's
 	int hardware_rays = 0; // this frame's
 	// The ray queries' structures: a standing mesh's, by its first triangle, over a copy of its triangles; and the scene's.
 	HashMap<int, RID> mesh_structures;
@@ -431,7 +421,7 @@ private:
 	uint64_t dynamic_uploaded = UINT64_MAX;
 	int geometry_static_floats = 0; // where the dynamic part starts in the buffer
 	int geometry_dynamic_floats = 0;
-	int tree_capacity = 0; // floats, for the shapes' tree after them
+	int tree_capacity = 0; // floats, for the meshes' tree after them
 
 	// The radiance cache: surface patches the off-screen rays hit, hashed by position (cells growing with distance from
 	// the camera) and facing; each holds the light leaving it, bounce light included, refined a ray per frame.
@@ -452,15 +442,10 @@ private:
 	void _read_debug_cells(RenderingDevice *p_rd, const Vector3 &p_camera);
 
 	static bool _ensure_shaders(RenderingDevice *p_rd);
-	enum Walk {
-		WALK_SHAPES,
-		WALK_MESHES,
-		WALK_HARDWARE,
-	};
 	static bool _traces(int p_pass);
-	static bool _make_shader(RenderingDevice *p_rd, int p_pass, Walk p_walk, RID &r_shader, RID &r_pipeline);
+	static bool _make_shader(RenderingDevice *p_rd, int p_pass, bool p_hardware, RID &r_shader, RID &r_pipeline);
 	static bool _ensure_hardware_shaders(RenderingDevice *p_rd);
-	// The ray queries' structures brought up to this frame's shapes; false: they can't stand for them.
+	// The ray queries' structures brought up to this frame's meshes; false: no ray queries here, or nothing to trace.
 	bool _update_structures(RenderingDevice *p_rd, const Snapshot &p_snapshot);
 	void _free_structures(RenderingDevice *p_rd);
 	bool _ensure(RenderingDevice *p_rd);

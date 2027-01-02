@@ -63,8 +63,6 @@ uint32_t PhysXGIEffect::debug_stats[PhysXGIEffect::STAT_COUNT] = {};
 uint64_t PhysXGIEffect::debug_stat_serial = 0;
 RID PhysXGIEffect::shaders[PASS_COUNT];
 RID PhysXGIEffect::pipelines[PASS_COUNT];
-RID PhysXGIEffect::mesh_walk_shaders[PASS_COUNT];
-RID PhysXGIEffect::mesh_walk_pipelines[PASS_COUNT];
 RID PhysXGIEffect::hardware_shaders[PASS_COUNT];
 RID PhysXGIEffect::hardware_pipelines[PASS_COUNT];
 bool PhysXGIEffect::hardware_failed = false;
@@ -93,8 +91,8 @@ layout(set = 0, binding = 9, std140) uniform Frame {
 	ivec4 sizes; // xy: the frame, zw: the trace
 	vec4 misc; // frame index, how far reflections search on screen, intensity, debug mode
 	vec4 sun_direction; // toward the sun, world space
-	vec4 sun_color; // w: the camera's exposure, which the shapes' glow is scaled by
-	vec4 ambient; // w: how far a GI ray goes against the collision shapes
+	vec4 sun_color; // w: the camera's exposure, which the meshes' glow is scaled by
+	vec4 ambient; // w: how far a GI ray goes against the meshes
 	ivec4 counts; // x: primitives, y: where their tree is in the geometry buffer (0: none), z: omni lights, w: spot lights
 	vec4 omni_position[8]; // w: 1 / range
 	vec4 omni_color[8]; // w: attenuation exponent
@@ -102,8 +100,8 @@ layout(set = 0, binding = 9, std140) uniform Frame {
 	vec4 spot_direction[8]; // w: cosine of the cone's half angle
 	vec4 spot_color[8]; // w: attenuation exponent
 	vec4 spot_cone[8]; // x: the cone edge's falloff exponent
-	vec4 reflect; // x: mode (0 Godot's own, 1 screen space, 2 and the shapes, 3 and the probes), y: roughness cutoff, z: emissives, w: the light sources just changed
-	vec4 emit_center[64]; // w: its shape's slot in the records (-1: none)
+	vec4 reflect; // x: mode (0 Godot's own, 1 screen space, 2 and the meshes, 3 and the probes), y: roughness cutoff, z: emissives, w: the light sources just changed
+	vec4 emit_center[64]; // w: its mesh's slot in the records (-1: none)
 	vec4 emit_x[64]; // half axes; the three w: which way a one-sided glow faces (zero: all round)
 	vec4 emit_y[64];
 	vec4 emit_z[64];
@@ -156,7 +154,7 @@ layout(set = 0, binding = 9, std140) uniform Frame {
 	// The lights' sizes, which Godot shades a surface with as well as its shadows: the omni lights' radii (0 and 1, four
 	// to a vec4), the spot lights' (2 and 3); x of 4: the sine of the sun's angular radius.
 	vec4 light_size[5];
-	// Boxes around the shapes that moved lately (Snapshot::mover_lo / hi); lo's w: the most a shape in it moved in a frame.
+	// Boxes around the meshes that moved lately (Snapshot::mover_lo / hi); lo's w: the most a mesh in it moved in a frame.
 	vec4 mover_lo[8];
 	vec4 mover_hi[8];
 	ivec4 movers; // x: count, y: the samples a cache cell averages (cache_history)
@@ -168,7 +166,7 @@ layout(set = 0, binding = 9, std140) uniform Frame {
 	vec4 fog_energy[5];
 	vec4 prev_fog; // x: 1 where last frame's provided fog is bound (60, 61), 2 where the fog was drawn by formula, y: its screen texels' size in pixels
 	ivec4 fog_quality; // x: the most steps a fog screen texel's ray is marched in, y: there is a sun map
-	vec4 tree_lo; // the shape tree's first two vec4s (see Geometry)
+	vec4 tree_lo; // the mesh tree's first two vec4s (see Geometry)
 	vec4 tree_step;
 	vec4 exposed; // x: the camera's exposure over last frame's, which light kept from that frame is scaled by
 	// The planets that dim or hide the sun: how many; y: 1 when the fog is a planet's, whose light the sky's rays take too.
@@ -834,28 +832,27 @@ uint cache_print(uint key) {
 }
 )";
 
-// The collision shapes the rays fall back on (bindings 4 and 5), and the light leaving them; spliced in at @WORLD@ by
+// The meshes the rays fall back on (bindings 4 and 10), and the light leaving them; spliced in at @WORLD@ by
 // the shaders that trace (which bind the depth and colour at 0 and 2).
 const char *WORLD = R"(
 struct Primitive {
 	vec4 r0;
 	vec4 r1;
 	vec4 r2;
-	vec4 shape;
+	vec4 mesh; // x: 1 for a skinned one; yzw (int bits): where its tree, its triangles and their looks (-1: none) start
 	vec4 albedo;
-	vec4 emission;
-	vec4 glow_lo; // where on the shape the glow is, in its local frame (w 1: set; 2: on its glowing triangles; unset: all of it)
-	vec4 glow_hi; // w: 1 for a traced skinned mesh
+	vec4 emission; // where its triangles glow; w: 1 when it never moves (a static body's, or no body's)
 };
 layout(std430, set = 0, binding = 4) restrict readonly buffer Primitives {
 	Primitive p[];
 }
 prims;
 
-// Hull planes (normal, offset), mesh triangles (three corners), and the trees over a mesh's triangles and over the shapes.
+// The meshes' triangles (three corners), and the trees over a mesh's triangles and over the meshes.
 // A tree: its box's low corner (w: its root's link), what a step of its nodes' boxes is along each axis, then its nodes but
 // the root, a vec4 each: x, y, z its box in steps (the low side's in the low 16 bits), w its link. A link: an inner node's
-// first child, the second right after it; a leaf's LEAF, its shapes or triangles less one (2 bits), the first of them.
+// first child, the second right after it; a leaf's LEAF, its triangles less one (2 bits), the first
+// of them; the meshes' tree has one mesh a leaf.
 layout(std430, set = 0, binding = 10) restrict readonly buffer Geometry {
 	vec4 v[];
 }
@@ -868,15 +865,15 @@ vec3 inverse_dir(vec3 d) {
 	return 1.0 / mix(d, vec3(1e-8), lessThan(abs(d), vec3(1e-8)));
 }
 
-// The color of the triangle the last trace hit, plus 1 (a traced mesh's triangles carry their own); zero when it hit
-// something else, or a triangle without one (its shape's albedo). x negative: the triangle glows (-0.25: no color).
+// The color of the triangle the last trace hit, plus 1; zero for one without (its mesh's albedo). x negative: the triangle
+// glows (-0.25: no color).
 vec3 traced_albedo = vec3(0.0);
 
-// While set, traces see only static bodies' shapes (what a reflection probe's capture can be trusted to hold).
+// While set, traces see only the meshes that never move (what a reflection probe's capture can be trusted to hold).
 bool trace_static_only = false;
 
-// Triangles nearer than this along a ray don't count: a triangle mesh is hit from either side, so a ray from a surface
-// a little behind its mesh shape (not quite where the mesh drawn is) would hit it at once.
+// Triangles nearer than this along a ray don't count: they are hit from either side, so a ray from a surface a little
+// behind them (a coarser level's aren't quite where the mesh is drawn) would hit them at once.
 float mesh_min_t = 0.0;
 
 #ifdef MESH_LOOKS
@@ -886,154 +883,6 @@ vec2 traced_at = vec2(0.0);
 
 vec3 triangle_albedo(int tris, int k) {
 	return vec3(geo.v[tris + k * 3].w, geo.v[tris + k * 3 + 1].w, geo.v[tris + k * 3 + 2].w);
-}
-
-#ifdef INSIDE_SHAPE
-// Inside round shape q (a sphere, capsule or cylinder), the nearest way out of it from local point lo, not
-// normalized; outside, zero.
-vec3 outward(Primitive q, vec3 lo, int type) {
-	if (type == 1) {
-		return dot(lo, lo) < q.shape.y * q.shape.y ? lo : vec3(0.0);
-	} else if (type == 2) {
-		float half_len = max(q.shape.z - q.shape.y, 0.0);
-		vec3 v = lo - vec3(0.0, clamp(lo.y, -half_len, half_len), 0.0);
-		return dot(v, v) < q.shape.y * q.shape.y ? v : vec3(0.0);
-	}
-	float side = q.shape.y - length(lo.xz);
-	float cap = q.shape.z - abs(lo.y);
-	if (min(side, cap) <= 0.0) {
-		return vec3(0.0);
-	}
-	return side < cap ? vec3(lo.x, 0.0, lo.z) : vec3(0.0, sign(lo.y), 0.0);
-}
-#endif
-
-// Shape q (not a mesh) along a world-space ray, if closer than best; its world normal.
-bool hit_primitive(Primitive q, vec3 o, vec3 d, inout float best, out vec3 normal) {
-	vec3 lo = vec3(dot(q.r0.xyz, o) + q.r0.w, dot(q.r1.xyz, o) + q.r1.w, dot(q.r2.xyz, o) + q.r2.w);
-	vec3 ld = vec3(dot(q.r0.xyz, d), dot(q.r1.xyz, d), dot(q.r2.xyz, d));
-	vec3 n;
-	float t;
-	int type = int(q.shape.x + 0.5);
-	if (type == 4) {
-		// Convex hull: the ray's span inside every plane's half space.
-		int first = floatBitsToInt(q.shape.y);
-		int count = floatBitsToInt(q.shape.z);
-		float t_in = -1e30;
-		float t_out = best;
-		for (int i = first; i < first + count; i++) {
-			vec4 plane = geo.v[i];
-			float denom = dot(plane.xyz, ld);
-			float dist = dot(plane.xyz, lo) - plane.w;
-			if (abs(denom) < 1e-12) {
-				if (dist > 0.0) {
-					return false;
-				}
-				continue;
-			}
-			float th = -dist / denom;
-			if (denom < 0.0) {
-				if (th > t_in) {
-					t_in = th;
-					n = plane.xyz;
-				}
-			} else {
-				t_out = min(t_out, th);
-			}
-		}
-		if (t_in > t_out || t_in >= best) {
-			return false;
-		}
-		t = t_in;
-	} else if (type == 2 || type == 3) {
-		// Capsule / cylinder along local y: the infinite cylinder first, then the end caps (spheres or discs).
-		float r = q.shape.y;
-		float half_len = type == 2 ? max(q.shape.z - r, 0.0) : q.shape.z;
-		vec3 pa = vec3(0.0, -half_len, 0.0);
-		vec3 ba = vec3(0.0, 2.0 * half_len, 0.0);
-		vec3 oa = lo - pa;
-		float baba = dot(ba, ba);
-		float bard = dot(ba, ld);
-		float baoa = dot(ba, oa);
-		float a = baba * dot(ld, ld) - bard * bard;
-		float b = baba * dot(oa, ld) - baoa * bard;
-		float c = baba * dot(oa, oa) - baoa * baoa - r * r * baba;
-		float h = b * b - a * c;
-		if (h < 0.0) {
-			return false;
-		}
-		h = sqrt(h);
-		t = (-b - h) / a;
-		float y = baoa + t * bard;
-		if (y > 0.0 && y < baba) {
-			n = (oa + ld * t - ba * (y / baba)) / r;
-		} else if (type == 2) {
-			// The sphere at the end the ray reached.
-			vec3 oc = y <= 0.0 ? oa : lo - (pa + ba);
-			float qa = dot(ld, ld);
-			float qb = dot(oc, ld);
-			float qc = dot(oc, oc) - r * r;
-			float qh = qb * qb - qa * qc;
-			if (qh < 0.0) {
-				return false;
-			}
-			t = (-qb - sqrt(qh)) / qa;
-			n = oc + ld * t;
-		} else {
-			// The disc at the end the ray reached.
-			t = ((y < 0.0 ? 0.0 : baba) - baoa) / bard;
-			if (abs(b + a * t) >= h) {
-				return false;
-			}
-			n = vec3(0.0, y < 0.0 ? -1.0 : 1.0, 0.0);
-		}
-		if (t >= best) {
-			return false;
-		}
-	} else if (type == 0) {
-		vec3 inv = inverse_dir(ld);
-		vec3 t0 = (-q.shape.yzw - lo) * inv;
-		vec3 t1 = (q.shape.yzw - lo) * inv;
-		vec3 lo_t = min(t0, t1);
-		vec3 hi_t = max(t0, t1);
-		t = max(max(lo_t.x, lo_t.y), lo_t.z);
-		float out_t = min(min(hi_t.x, hi_t.y), hi_t.z);
-		if (t > out_t || t >= best) {
-			return false;
-		}
-		n = t == lo_t.x ? vec3(-sign(ld.x), 0.0, 0.0) : (t == lo_t.y ? vec3(0.0, -sign(ld.y), 0.0) : vec3(0.0, 0.0, -sign(ld.z)));
-	} else {
-		float a = dot(ld, ld);
-		float b = dot(lo, ld);
-		float c = dot(lo, lo) - q.shape.y * q.shape.y;
-		float h = b * b - a * c;
-		if (h < 0.0) {
-			return false;
-		}
-		t = (-b - sqrt(h)) / a;
-		if (t >= best) {
-			return false;
-		}
-		n = lo + ld * t;
-	}
-	if (t <= 0.0) {
-		// Behind the ray's start, or around it. A round shape's mesh is drawn a little inside it, so a ray can start
-		// inside one: passed through on its way out (from the shape's own surface), blocked on its way in, as by the
-		// mesh (the floor under a character). A box or a hull is drawn as it is: what's inside one is hidden.
-#ifdef INSIDE_SHAPE
-		if (type >= 1 && type <= 3 && dot(outward(q, lo, type), ld) < 0.0) {
-			best = min(best, 1e-3);
-			normal = d; // along the ray: its inside
-			return true;
-		}
-#endif
-		return false;
-	}
-	best = t;
-	traced_albedo = vec3(0.0);
-	// Local to world for a normal: the transpose of the world-to-local rows.
-	normal = normalize(n.x * q.r0.xyz + n.y * q.r1.xyz + n.z * q.r2.xyz);
-	return true;
 }
 
 // Where a ray enters a node's box (1e30: it misses it, or only beyond best): its plane at step q lies q * per_step + from
@@ -1057,7 +906,7 @@ layout(std430, set = 0, binding = 63) restrict readonly buffer StructureSlots {
 }
 structure_slots;
 
-// As the walk below, by a ray query: the scene holds triangle meshes alone.
+// As the walk below, by a ray query.
 int walk_world(vec3 o, vec3 d, inout float t, out vec3 normal, bool any_hit) {
 	normal = vec3(0.0);
 	if (f.counts.y == 0 || !(t > mesh_min_t)) {
@@ -1089,7 +938,7 @@ int walk_world(vec3 o, vec3 d, inout float t, out vec3 normal, bool any_hit) {
 	}
 	int k = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
 	Primitive q = prims.p[hit];
-	int tris = floatBitsToInt(q.shape.z);
+	int tris = floatBitsToInt(q.mesh.z);
 	vec4 a = geo.v[tris + k * 3];
 	vec4 b = geo.v[tris + k * 3 + 1];
 	vec4 c = geo.v[tris + k * 3 + 2];
@@ -1110,11 +959,7 @@ int walk_world(vec3 o, vec3 d, inout float t, out vec3 normal, bool any_hit) {
 // and a chain of selects an access): a thread's entries a group apart. Shared memory bounds how many groups run at once:
 // the passes with a thread a pixel keep only the first WALK_SHARED there, the rest (seldom reached) in an array big
 // enough (256 bytes) that AMD's driver doesn't put it in registers.
-#ifdef MESH_WALK
 #define WALK_DEPTH 40
-#else
-#define WALK_DEPTH 16
-#endif
 #ifndef WALK_SHARED
 #define WALK_SHARED WALK_DEPTH
 #endif
@@ -1144,13 +989,12 @@ uint walk_pop(int at) {
 	return WALK_AT(at);
 }
 
-// The nearest shape along the ray, walking the tree near child first (the far one waits on the stack, and is skipped
-// when a hit closer than its box has been found by then). With any_hit, the first shape in the way will do (shadow
-// rays): returns at once.
-// With triangle meshes among the shapes (MESH_WALK), the shape tree and the meshes' trees are walked in one loop, a node a
-// step, all from one buffer: rays in different meshes keep stepping together, where walking each mesh in a loop of its
-// own leaves the rest of their group idle until it's done. The shape tree then has leaves of one shape; a mesh's nodes
-// sit above the shape tree's on the stack, so popping one of the shape tree's means the mesh is done.
+// The nearest mesh along the ray, walking the tree near child first (the far one waits on the stack, and is skipped
+// when a hit closer than its box has been found by then). With any_hit, the first in the way will do (shadow rays):
+// returns at once.
+// The meshes' tree and each mesh's own are walked in one loop, a node a step, all from one buffer: rays in different
+// meshes keep stepping together, where walking each mesh in a loop of its own leaves the rest of their group idle until
+// it's done. A mesh's nodes sit above the meshes' tree's on the stack, so popping one of the latter means the mesh is done.
 int walk_world(vec3 o, vec3 d, inout float t, out vec3 normal, bool any_hit) {
 	int hit = -1;
 	if (f.counts.y == 0) {
@@ -1165,13 +1009,11 @@ int walk_world(vec3 o, vec3 d, inout float t, out vec3 normal, bool any_hit) {
 	}
 	uint link = floatBitsToUint(f.tree_lo.w);
 	int top = 0;
-#ifdef MESH_WALK
 	int mesh = -1; // the record whose mesh is being walked
 	int mesh_top = 0; // where its nodes start on the stack
 	int mesh_tris = 0;
 	vec3 lo; // the ray in its space
 	vec3 ld;
-#endif
 	while (true) {
 		if ((link & LEAF) == 0u) {
 			vec4 a = geo.v[nodes + int(link)];
@@ -1189,9 +1031,8 @@ int walk_world(vec3 o, vec3 d, inout float t, out vec3 normal, bool any_hit) {
 			}
 		} else {
 			int first = int(link & 0x1fffffffu);
-			int last = first + int((link >> 29u) & 3u);
-#ifdef MESH_WALK
 			if (mesh >= 0) {
+				int last = first + int((link >> 29u) & 3u);
 				for (int k = first; k <= last; k++) {
 					vec3 a = geo.v[mesh_tris + k * 3].xyz;
 					vec3 e1 = geo.v[mesh_tris + k * 3 + 1].xyz - a;
@@ -1238,45 +1079,27 @@ int walk_world(vec3 o, vec3 d, inout float t, out vec3 normal, bool any_hit) {
 						}
 					}
 				}
-			} else if (int(prims.p[first].shape.x + 0.5) == 5) {
-				if (!trace_static_only || prims.p[first].emission.w >= 0.5) {
-					// Into a mesh: the ray in its space, its own tree from its root.
-					Primitive q = prims.p[first];
-					vec3 mo = vec3(dot(q.r0.xyz, o) + q.r0.w, dot(q.r1.xyz, o) + q.r1.w, dot(q.r2.xyz, o) + q.r2.w);
-					vec3 md = vec3(dot(q.r0.xyz, d), dot(q.r1.xyz, d), dot(q.r2.xyz, d));
-					int at = floatBitsToInt(q.shape.y);
-					vec4 tree_lo = geo.v[at];
-					vec3 minv = inverse_dir(md);
-					vec3 m_step = geo.v[at + 1].xyz * minv;
-					vec3 m_from = (tree_lo.xyz - mo) * minv;
-					if (node_entry(uvec3(0xffff0000u), m_step, m_from, t) < 1e30) {
-						mesh = first;
-						mesh_top = top;
-						mesh_tris = floatBitsToInt(q.shape.z);
-						nodes = at;
-						lo = mo;
-						ld = md;
-						per_step = m_step;
-						from = m_from;
-						link = floatBitsToUint(tree_lo.w);
-						continue;
-					}
-				}
-			} else
-#endif
-			{
-				for (int i = first; i <= last; i++) {
-					if (trace_static_only && prims.p[i].emission.w < 0.5) {
-						continue;
-					}
-					vec3 n;
-					if (hit_primitive(prims.p[i], o, d, t, n)) {
-						hit = i;
-						normal = n;
-						if (any_hit) {
-							return hit;
-						}
-					}
+			} else if (!trace_static_only || prims.p[first].emission.w >= 0.5) {
+				// Into a mesh: the ray in its space, its own tree from its root.
+				Primitive q = prims.p[first];
+				vec3 mo = vec3(dot(q.r0.xyz, o) + q.r0.w, dot(q.r1.xyz, o) + q.r1.w, dot(q.r2.xyz, o) + q.r2.w);
+				vec3 md = vec3(dot(q.r0.xyz, d), dot(q.r1.xyz, d), dot(q.r2.xyz, d));
+				int at = floatBitsToInt(q.mesh.y);
+				vec4 tree_lo = geo.v[at];
+				vec3 minv = inverse_dir(md);
+				vec3 m_step = geo.v[at + 1].xyz * minv;
+				vec3 m_from = (tree_lo.xyz - mo) * minv;
+				if (node_entry(uvec3(0xffff0000u), m_step, m_from, t) < 1e30) {
+					mesh = first;
+					mesh_top = top;
+					mesh_tris = floatBitsToInt(q.mesh.z);
+					nodes = at;
+					lo = mo;
+					ld = md;
+					per_step = m_step;
+					from = m_from;
+					link = floatBitsToUint(tree_lo.w);
+					continue;
 				}
 			}
 		}
@@ -1284,7 +1107,6 @@ int walk_world(vec3 o, vec3 d, inout float t, out vec3 normal, bool any_hit) {
 		bool found = false;
 		while (top > 0) {
 			top--;
-#ifdef MESH_WALK
 			if (mesh >= 0 && top < mesh_top) {
 #ifdef BLOCKER_DISTANCE
 				if (any_hit && hit >= 0) {
@@ -1297,7 +1119,6 @@ int walk_world(vec3 o, vec3 d, inout float t, out vec3 normal, bool any_hit) {
 				per_step = f.tree_step.xyz * inv;
 				from = (f.tree_lo.xyz - o) * inv;
 			}
-#endif
 			vec4 a = geo.v[nodes + int(walk_pop(top))];
 			if (node_entry(floatBitsToUint(a.xyz), per_step, from, t) < 1e30) {
 				link = floatBitsToUint(a.w);
@@ -1342,7 +1163,7 @@ bool blocked(vec3 o, vec3 d, float reach) {
 	return walk_world(o, d, reach, n, true) >= 0;
 }
 
-// Where a ray from x along d leaves the box around every shape.
+// Where a ray from x along d leaves the box around every mesh.
 float scene_exit(vec3 x, vec3 d) {
 	if (f.counts.y == 0) {
 		return 1.0;
@@ -1358,8 +1179,7 @@ const float RAY_OFF = 0.002;
 // How far short of a light its shadow rays stop.
 const float LIGHT_GAP = 0.01;
 
-// Whether light from p_reach away along l gets to a surface at x (facing n). Traced from the light's side: where bodies
-// meet (a character standing in the floor), x lies inside one, and a ray leaving it doesn't see it.
+// Whether light from p_reach away along l gets to a surface at x (facing n). Traced from the light's side.
 bool arrives(vec3 x, vec3 n, vec3 l, float p_reach) {
 	return !blocked(x + n * RAY_OFF + l * p_reach, -l, p_reach);
 }
@@ -1567,7 +1387,7 @@ float sized_nl(float p_nl, float p_size, float p_dist) {
 	return max(p_nl * acos(y) - x * q + atan(q, x) / s2, 0.0) / 3.14159265;
 }
 
-// The light a surface patch receives straight from the sun and the omni lights (shadowed by the shapes), and the
+// The light a surface patch receives straight from the sun and the omni lights (shadowed by the meshes), and the
 // ambient light: what it shows times its albedo, before any bounce light. As Godot draws it, so what a ray reads off
 // the screen and what it works out off it agree.
 vec3 direct_light(vec3 x, vec3 n) {
@@ -1649,13 +1469,13 @@ bool godot_lit(vec3 x, vec3 n) {
 	return false;
 }
 
-// The light leaving a shape's surface toward the ray: last frame's image where that point was on it; otherwise what it
+// The light leaving a mesh's surface toward the ray: last frame's image where that point was on it; otherwise what it
 // emits, plus its radiance cache cell (bounce light included) once that has been refined, or else the direct light on
 // its albedo. A pixel's ray (from_pixels) claims the cell for the cache and keeps it alive. A sharp one (a reflection,
 // which shows the point itself) takes the cells around it blended, as a cell is a quarter meter or more across, too
 // coarse to show as it is; a mirror's (mirror_hit) lights the point directly and takes only their bounce light (a
 // glossy surface's rays land somewhere new each frame, and lit directly they'd flicker between light and shadow).
-// Whether the shape in record slot p_hit is one of the emissives lit as lights: the GI leaves their glow out, as the
+// Whether the mesh in record slot p_hit is one of the emissives lit as lights: the GI leaves their glow out, as the
 // resolve adds their light exactly. Every other emissive glows wherever a ray finds it.
 bool lit_emissive(int p_hit) {
 	for (int i = 0; i < f.shadow_lights.w; i++) {
@@ -1666,7 +1486,7 @@ bool lit_emissive(int p_hit) {
 	return false;
 }
 
-// Whether the shape in record slot p_hit is one of the emissives (the path-traced reference samples them directly).
+// Whether the mesh in record slot p_hit is one of the emissives (the path-traced reference samples them directly).
 bool sampled_emissive(int p_hit) {
 	for (int i = 0; i < int(f.reflect.z); i++) {
 		if (int(f.emit_center[i].w) == p_hit) {
@@ -1674,19 +1494,6 @@ bool sampled_emissive(int p_hit) {
 		}
 	}
 	return false;
-}
-
-// Whether world point x on shape hit is where its glow is: its glowing surface's box, when it has one; on a mesh traced
-// where it stands, whether the triangle hit glows (p_triangle).
-bool in_glow(int hit, vec3 x, bool p_triangle) {
-	if (prims.p[hit].glow_lo.w > 1.5) {
-		return p_triangle;
-	}
-	if (prims.p[hit].glow_lo.w < 0.5) {
-		return true;
-	}
-	vec3 l = vec3(dot(prims.p[hit].r0.xyz, x) + prims.p[hit].r0.w, dot(prims.p[hit].r1.xyz, x) + prims.p[hit].r1.w, dot(prims.p[hit].r2.xyz, x) + prims.p[hit].r2.w);
-	return all(greaterThanEqual(l, prims.p[hit].glow_lo.xyz)) && all(lessThanEqual(l, prims.p[hit].glow_hi.xyz));
 }
 
 // The glow (luminance) of a cell at x (normal n) on a glowing face of an emissive not lit as a light, as world_light
@@ -1704,7 +1511,7 @@ float cell_glow(vec3 x, vec3 n) {
 	for (int a = 0; a < 3; a++, next_axis(axis, u, v, lens)) {
 		vec3 c;
 		vec3 fn;
-		if (emissive_face(e, a, x + n * 0.05, axis, u, v, lens, c, fn) && dot(fn, n) > 0.9 && abs(dot(x - c, fn)) < 0.05 && in_glow(hit, x, true)) {
+		if (emissive_face(e, a, x + n * 0.05, axis, u, v, lens, c, fn) && dot(fn, n) > 0.9 && abs(dot(x - c, fn)) < 0.05) {
 			return dot(prims.p[hit].emission.rgb * f.sun_color.w, vec3(0.2126, 0.7152, 0.0722));
 		}
 	}
@@ -1740,16 +1547,16 @@ vec3 world_light(vec3 x, vec3 n, int hit, sampler2D depth_tex, sampler2D color_t
 	bool triangle_glows = triangle.x < 0.0;
 	triangle.x = abs(triangle.x);
 	// Without with_glow the emissives lit as lights go without their glow here (it would count them twice); every
-	// other one glows as it is hit. Only where on the shape its glow is: a pot's light strip, not the pot.
-	bool glowing_here = prims.p[hit].emission.rgb != vec3(0.0) && in_glow(hit, x, triangle_glows);
+	// other one glows as it is hit. Only where its glow is: a pot's light strip, not the pot.
+	bool glowing_here = prims.p[hit].emission.rgb != vec3(0.0) && triangle_glows;
 	bool glows = with_glow || !(glow_sampled ? sampled_emissive(hit) : lit_emissive(hit));
 	hit_glow = glows && glowing_here;
 	vec3 albedo = triangle.x > 0.5 ? triangle - 1.0 : prims.p[hit].albedo.rgb;
-	// A shape's cell here (not a traced mesh's): a pixel's ray claims it or keeps it alive wherever it takes the light
+	// A mesh's cell here (not a skinned one's): a pixel's ray claims it or keeps it alive wherever it takes the light
 	// from, so the bright list knows the sources on screen too.
 	int slot = -1;
 	bool claimed = false;
-	if (f.cache.z != 0u && prims.p[hit].glow_hi.w < 0.5) {
+	if (f.cache.z != 0u && prims.p[hit].mesh.x < 0.5) {
 		slot = cache_slot(x, n, from_pixels, claimed);
 		if (slot >= 0 && claimed) {
 			cells.c[slot].pos = vec4(x, uintBitsToFloat(f.cache.x));
@@ -1771,9 +1578,9 @@ vec3 world_light(vec3 x, vec3 n, int hit, sampler2D depth_tex, sampler2D color_t
 		}
 	}
 	vec3 v = (f.world_to_view * vec4(x, 1.0)).xyz;
-	// A traced mesh's hit doesn't take the screen's light either: what's there may be its other side. Nor a side facing
+	// A skinned mesh's hit doesn't take the screen's light either: what's there may be its other side. Nor a side facing
 	// away from the camera: the screen shows the other side there (a wall's lit inside, for its outside).
-	if (!stale_image && prims.p[hit].glow_hi.w < 0.5 && v.z < -f.clip.x && dot(mat3(f.world_to_view) * n, v) < 0.0) {
+	if (!stale_image && prims.p[hit].mesh.x < 0.5 && v.z < -f.clip.x && dot(mat3(f.world_to_view) * n, v) < 0.0) {
 		vec2 sp = pixel_from_view(v, f.proj_info);
 		if (on_screen(sp)) {
 			float sd = texelFetch(depth_tex, ivec2(sp), 0).r;
@@ -1822,7 +1629,7 @@ vec3 world_light(vec3 x, vec3 n, int hit, sampler2D depth_tex, sampler2D color_t
 #endif
 	if (stale_cells) {
 		// Nothing but its glow and direct light.
-	} else if (prims.p[hit].glow_hi.w > 0.5 && f.cache.z != 0u) {
+	} else if (prims.p[hit].mesh.x > 0.5 && f.cache.z != 0u) {
 		// A traced skinned mesh moves through the cache's cells: one at its surface is fresh (no bounce light yet)
 		// where it has just moved to, and inside it once it moves on, a dark patch crossing it as it walks. Its bounce
 		// light comes from cells out in the open in front of it (more than a cell's blend away), holding the light
@@ -1855,7 +1662,7 @@ vec3 world_light(vec3 x, vec3 n, int hit, sampler2D depth_tex, sampler2D color_t
 		}
 	} else {
 #ifdef SHORT_HITS
-	// Closer than its cell is across (a capsule's underside, from the floor it stands on), the cell's light, from
+	// Closer than its cell is across (a boot's sole, from the floor it stands on), the cell's light, from
 	// wherever on it the cell was made, can be light that doesn't reach here (a lit floor's, the open sky's): lit from
 	// here instead, but for the bounce.
 	short_lit = short_hit && f.cache.z != 0u;
@@ -2056,9 +1863,8 @@ vec3 emissive_candidate(vec3 x, vec3 n, vec2 xi, float pick, int first, int coun
 }
 
 // How far the shadow ray from x along l to the point on emissive p_index goes (0 or less: up against it). It stops where it
-// enters the emissive's box (a little grown): collision is often coarser than what is drawn, and a lamp mounted on a wall or
-// ceiling sits partly inside it. That collision would hide part of the lamp from its own sample points, a different part
-// each frame (a flicker); a real occluder lies outside the box.
+// enters the emissive's box (a little grown): a lamp mounted on a wall or ceiling sits partly inside it, which would hide
+// part of the lamp from its own sample points, a different part each frame (a flicker); a real occluder lies outside the box.
 float emissive_reach(vec3 x, vec3 l, float dist, int p_index) {
 	return min(dist - 0.05, emissive_entry(x, l, p_index, 0.05) - LIGHT_GAP);
 }
@@ -2419,7 +2225,7 @@ void main() {
 )",
 	// PASS_REFLECT: one reflection ray per texel at half size, the view mirrored about a normal drawn from the surface's
 	// roughness (GGX), so a mirror's rays stay together and a rough surface's spread. Marched against the depth buffer,
-	// then (traced mode) the collision shapes; stores the light found and whether anything was. Surfaces rougher than
+	// then (traced mode) the meshes; stores the light found and whether anything was. Surfaces rougher than
 	// the cutoff take the bounce light instead (PASS_RESOLVE); rays that find nothing leave it to Godot's (probes, sky).
 	R"(
 #[compute]
@@ -2466,14 +2272,14 @@ bool mirror_hit = false;
 // smooth normal (n: the triangle's).
 void mesh_looks(int hit, vec3 dir, float p_width, inout vec3 n) {
 	Primitive q = prims.p[hit];
-	int at = floatBitsToInt(q.shape.w);
-	if (int(q.shape.x + 0.5) != 5 || at < 0) {
+	int at = floatBitsToInt(q.mesh.w);
+	if (at < 0) {
 		return;
 	}
 	at += traced_triangle * 2; // PXTGI3D's triangle_looks
 	uvec4 looks = floatBitsToUint(geo.v[at]);
 	uvec2 more = floatBitsToUint(geo.v[at + 1].xy);
-	int tri = floatBitsToInt(q.shape.z) + traced_triangle * 3;
+	int tri = floatBitsToInt(q.mesh.z) + traced_triangle * 3;
 	vec3 e1 = geo.v[tri + 1].xyz - geo.v[tri].xyz;
 	vec3 e2 = geo.v[tri + 2].xyz - geo.v[tri].xyz;
 	vec3 face = cross(e1, e2);
@@ -2547,9 +2353,9 @@ vec3 without_film(vec3 seen, vec2 sp, vec2 pp, vec3 v, vec3 n) {
 	return max(seen - film.rgb * (0.04 * (-1.04 * a + q.z) + 1.04 * a + q.w), 0.2 * seen);
 }
 
-// The light a reflection probe's capture shows at world point x (facing n) on shape hit: from the first probe whose
-// box holds x, when the shape doesn't move (the capture may be older than the frame), x faces the capture point and
-// no static body's shape stands between them (the capture holds only the nearest thing in each direction). What moves
+// The light a reflection probe's capture shows at world point x (facing n) on mesh hit: from the first probe whose
+// box holds x, when the mesh doesn't move (the capture may be older than the frame), x faces the capture point and
+// nothing that never moves stands between them (the capture holds only the nearest thing in each direction). What moves
 // doesn't count: the capture may not have it where it is now (or at all, left out by the probe's cull mask), and a
 // character walking between a wall and the probe would shade its outline onto the wall.
 bool probe_source(vec3 x, vec3 n, int hit, out vec3 seen) {
@@ -3809,8 +3615,8 @@ void main() {
 }
 )",
 	// PASS_REFERENCE (PXTGI3D path_traced_reference): the GI buffers, bounce light and reflections, path traced against the
-	// collision shapes alone (no screen rays, cache, reuse or filter), summed over frames while nothing changes. A ground
-	// truth to hold the rest against, true where the shapes are the scene.
+	// meshes alone (no screen rays, cache, reuse or filter), summed over frames while nothing changes. A ground truth to
+	// hold the rest against.
 	R"(
 #[compute]
 #version 450
@@ -3826,7 +3632,6 @@ layout(push_constant, std430) uniform Params {
 	ivec4 ref; // x: paths summed so far (0: start over), y: paths to add, zw: the GI buffer's size
 }
 pc;
-#define INSIDE_SHAPE
 @WORLD@
 
 uint rng_state;
@@ -3844,8 +3649,7 @@ vec3 cosine_dir(vec3 n) {
 	return normalize(t * (sqrt(u) * cos(phi)) + b * (sqrt(u) * sin(phi)) + n * sqrt(max(0.0, 1.0 - u)));
 }
 
-// Whether the light from p_from reaches x. Traced from the light's side: where bodies meet (a character standing in the
-// floor), a point just off the floor lies inside the body, and a ray leaving it doesn't see the body.
+// Whether the light from p_from reaches x. Traced from the light's side.
 bool lit_from(vec3 p_from, vec3 x) {
 	vec3 d = x - p_from;
 	float len = length(d);
@@ -3958,16 +3762,12 @@ vec4 path(vec3 x, vec3 n, vec3 dir, bool reflection) {
 			break;
 		}
 		first_hit = 1.0;
-		// The inside of a shape (the start was in one): no light there.
-		if (dot(hn, dir) > 0.0) {
-			break;
-		}
 		vec3 y = x + dir * t;
 		vec3 triangle = traced_albedo;
 		bool triangle_glows = triangle.x < 0.0;
 		triangle.x = abs(triangle.x);
 		vec3 albedo = triangle.x > 0.5 ? triangle - 1.0 : prims.p[hit].albedo.rgb;
-		if (prims.p[hit].emission.rgb != vec3(0.0) && in_glow(hit, y, triangle_glows) && ((reflection && bounce == 0) || !sampled_emissive(hit))) {
+		if (prims.p[hit].emission.rgb != vec3(0.0) && triangle_glows && ((reflection && bounce == 0) || !sampled_emissive(hit))) {
 			light += weight * prims.p[hit].emission.rgb * f.sun_color.w;
 		}
 		x = y + hn * 0.002;
@@ -4060,7 +3860,6 @@ layout(push_constant, std430) uniform Params {
 }
 pc;
 @SHADOW_TILES@
-#define INSIDE_SHAPE
 // An any-hit ray stops at a mesh's near side, not the first triangle it tests: t is then where the blocker starts.
 #define BLOCKER_DISTANCE
 #define WALK_SHARED 16
@@ -4147,7 +3946,7 @@ void main() {
 	float all_lit = 1.0;
 	vec3 p = view_from_pixel(vec2(px), depth, f.proj_info, f.clip.x, f.clip.y);
 	vec3 n = normalize(nr.xyz * 2.0 - 1.0);
-	// The rays leave from just off the surface (see hit_primitive for the shapes they start inside): by what the positions'
+	// The rays leave from just off the surface: by what the positions'
 	// precision needs on a flat one, as a shadow's edge moves by as much (a window frame all in shade gets a sunlit line,
 	// thinner than a pixel, which shows as dashes). Farther off a curved one: its triangles are flat, and near the edge of
 	// its shade a ray would graze the next.
@@ -4296,7 +4095,7 @@ pc;
 const int SEARCH = 4;
 const int TAPS = 16;
 
-// Whether a shape that moved lately (f.mover_lo / hi, grown by grow) lies on the way from o along d, up to t_max.
+// Whether a mesh that moved lately (f.mover_lo / hi, grown by grow) lies on the way from o along d, up to t_max.
 bool mover_between(vec3 o, vec3 d, float t_max, float grow) {
 	vec3 inv = 1.0 / vec3(abs(d.x) < 1e-6 ? 1e-6 : d.x, abs(d.y) < 1e-6 ? 1e-6 : d.y, abs(d.z) < 1e-6 ? 1e-6 : d.z);
 	for (int i = 0; i < f.movers.x; i++) {
@@ -4411,7 +4210,7 @@ void main() {
 			vec3 hist = vec3(-1.0);
 			float past = 0.0; // how many there are
 			float was = -1.0; // and their mean
-			// Not where a shape that moved lately stands between here and the light: the shadow may have moved with it,
+			// Not where a mesh that moved lately stands between here and the light: the shadow may have moved with it,
 			// and the last frames' would trail behind it.
 			if (kept && on_screen(pp) && !mover_between(xw, lc, sun ? 1e4 : to_light, sun ? 0.0 : size)) {
 				vec2 tc = pp - 0.5;
@@ -4834,7 +4633,7 @@ void main() {
 }
 )",
 	// PASS_PT_TRACE: a pixel of each tile of update_fraction pixels, path traced from its surface with rays_per_texel
-	// rays against the collision shapes (the tile's pixels take turns, one a frame). A hit's light is read as
+	// rays against the meshes (the tile's pixels take turns, one a frame). A hit's light is read as
 	// world_light reads it (last frame's image where it shows, else the radiance cache). A ray in four, by chance, goes
 	// to a cell of the bright list. The rays leave the emissives' glow out: their direct light is the traced shadows'
 	// (PASS_SHADOW's shared layer). A hit off screen closer than its cell is across traces its own direct light, taking
@@ -4864,7 +4663,6 @@ pc;
 #define SCREEN_VELOCITY (pc.pt.z != 0)
 #define SHORT_HITS
 #define CELLS_FOLLOW_HITS
-#define INSIDE_SHAPE
 @SCREEN@
 @WORLD@
 @BRIGHT@
@@ -4996,7 +4794,7 @@ void main() {
 				inv_dist += 1.0 / max(t, 0.05);
 				nearby += dir / max(t, 0.05);
 				float w = ray_weight(x, dir, xn, bright_share, h, hn, bright_slot);
-				if (w > 0.0 && dot(hn, dir) <= 0.0) { // else into the shape it starts in (the floor a capsule stands in): dark
+				if (w > 0.0) {
 					short_hit = t < 0.25 * float(1u << cache_level(h));
 					short_lit = false;
 					vec3 seen = world_light(h, hn, hit, depth_tex, color_tex, true, false, false);
@@ -5464,8 +5262,8 @@ void main() {
 	// probes on nested grids around the camera, each level's spacing four times the last's, lattice point c at
 	// (c + 0.5) x spacing (off the planes the floors are often on). Each probe's rays a frame, over the sphere, take what
 	// world_light gives (the sky past the scene), plus the emissives' light from a point picked on one of them, into its
-	// running means: the light arriving, and its luminance's direction. One inside a shape (a ray back toward it from along one of its rays meets a surface) is left out. A
-	// level's probes take their rays every few frames (the coarser, the fewer), a workgroup at a time, and a shadow ray
+	// running means: the light arriving, and its luminance's direction. A level's
+	// probes take their rays every few frames (the coarser, the fewer), a workgroup at a time, and a shadow ray
 	// to each of the first four lights with traced shadows (their running share of the light reaching the probe). Its reach
 	// along each axis, up to a spacing (a ray an update, all six while it's new), lets those taking the volume leave out
 	// probes behind a wall; how far its light comes from (no farther than it sees along the light's mean direction).
@@ -5481,7 +5279,7 @@ layout(set = 0, binding = 21) uniform sampler2D velocity_tex;
 // The probes' light, here and in the images, is at an exposure of 1: they take turns, and it may change between.
 struct Probe {
 	vec4 light; // rgb: the mean light arriving over its last whole cycle of rays, a: 1 once it has one
-	vec4 direction; // xyz: 3 x the mean of the light's luminance times its direction (that cycle), w: the share of tests finding it inside
+	vec4 direction; // xyz: 3 x the mean of the light's luminance times its direction (that cycle)
 	ivec4 at; // xyz: the lattice point it's for, w: 0 until it is, then bit 30 set and its reach (bits 5a: axis a's)
 	vec4 shadow; // the share of each traced light's light reaching it (pc.lights)
 };
@@ -5601,12 +5399,9 @@ void main() {
 		had_rays = probes.p[index].light.a > 0.0 ? 2.0 * float(VOLUME_CYCLE) * float(rays) : pasts.p[index].light_before.a + pasts.p[index].sum.a;
 		had_rays = restart ? min(had_rays, 3.0 * float(rays)) : had_rays;
 	}
-	// The inside test while it's new, then now and then (what's around may move).
-	bool test_inside = fresh || had_rays < 8.0 || (f.cache.x / period + i) % 16u == 0u;
 	vec3 sum = vec3(0.0);
 	vec3 toward = vec3(0.0);
 	float far_sum = 0.0;
-	float inside = 0.0;
 	uint h = hash_u(index ^ 0x9e3779b9u);
 	// With emissives in the scene, each ray also takes their light from a point picked on one of them.
 	bool sample_emissives = f.reflect.z > 0.0;
@@ -5624,17 +5419,10 @@ void main() {
 		vec3 wn;
 		int hit = trace_world(x, d, far, wn);
 		vec3 light = vec3(0.0);
-		if (hit >= 0 && dot(wn, d) < 0.0) {
+		if (hit >= 0) {
 			light = world_light(x + d * far, wn, hit, depth_tex, color_tex, false, !sample_emissives, false);
-		} else if (hit < 0) {
-			if (sees_sky(x, d, f.ambient.w)) {
-				light = background_from(x, d);
-			}
-		}
-		if (k == 0 && test_inside) {
-			// Inside a shape a ray starts in finds nothing of that shape; coming back from past it, it does.
-			float back = 0.5 * (hit >= 0 ? far : f.ambient.w);
-			inside = hit >= 0 && dot(wn, d) >= 0.0 ? 1.0 : (blocked(x + d * back, -d, back * 0.999) ? 1.0 : 0.0);
+		} else if (sees_sky(x, d, f.ambient.w)) {
+			light = background_from(x, d);
 		}
 		float luminance = dot(light, vec3(0.2126, 0.7152, 0.0722));
 		vec3 toward_k = luminance * d;
@@ -5740,9 +5528,6 @@ void main() {
 			past.sum = vec4(0.0);
 			past.toward = vec4(0.0);
 		}
-		if (test_inside) {
-			probe.direction.w = had_rays == 0.0 ? inside : mix(probe.direction.w, inside, 0.25);
-		}
 		// How far its light comes from (luminance weighted), over its last few dozen rays.
 		float keep = had_rays == 0.0 ? 0.0 : 15.0 / 16.0;
 		past.direction_before.w = mix(dot(sum, vec3(0.2126, 0.7152, 0.0722)), past.direction_before.w, keep);
@@ -5757,8 +5542,8 @@ void main() {
 	had_rays = probe_light(probe, past, cycle, light, direction);
 	light *= f.misc.z;
 	direction *= f.misc.z;
-	// Left out inside a shape; weighed in over its first rays.
-	float valid = (probe.direction.w < 0.5 ? 1.0 : 0.0) * min(had_rays / 16.0, 1.0);
+	// Weighed in over its first rays.
+	float valid = min(had_rays / 16.0, 1.0);
 	// No more than keeps the light it gives every facing positive (see gi_volume_ambient).
 	float most = 1.5 * dot(light, vec3(0.2126, 0.7152, 0.0722));
 	if (length(direction) > most) {
@@ -6146,7 +5931,7 @@ void main() {
 		return;
 	}
 	if (pc.size.z == -1) {
-		// A sun map texel: traced down from where its ray enters the box around every shape, as far as the fog reads
+		// A sun map texel: traced down from where its ray enters the box around every mesh, as far as the fog reads
 		// (the rest is never read: left as it is).
 		vec3 l = f.sun_direction.xyz;
 		vec2 at = sun_corner + (vec2(t) + 0.5) * SUN_MAP_TEXEL;
@@ -7069,7 +6854,7 @@ void PhysXGIEffect::free_shared() {
 			return;
 		}
 		for (int i = 0; i < PASS_COUNT; i++) {
-			for (RID *r : { &pipelines[i], &shaders[i], &mesh_walk_pipelines[i], &mesh_walk_shaders[i], &hardware_pipelines[i], &hardware_shaders[i] }) {
+			for (RID *r : { &pipelines[i], &shaders[i], &hardware_pipelines[i], &hardware_shaders[i] }) {
 				if (r->is_valid()) {
 					rd->free_rid(*r);
 					*r = RID();
@@ -7114,20 +6899,17 @@ bool PhysXGIEffect::_traces(int p_pass) {
 	return p_pass == PASS_REFLECT || p_pass == PASS_CACHE || p_pass == PASS_REFERENCE || p_pass == PASS_SHADOW || p_pass == PASS_PT_TRACE || p_pass == PASS_VOLUME || p_pass == PASS_FOG;
 }
 
-bool PhysXGIEffect::_make_shader(RenderingDevice *p_rd, int p_pass, Walk p_walk, RID &r_shader, RID &r_pipeline) {
+bool PhysXGIEffect::_make_shader(RenderingDevice *p_rd, int p_pass, bool p_hardware, RID &r_shader, RID &r_pipeline) {
 	Ref<RDShaderFile> file;
 	file.instantiate();
 	// The sky's radiance map is an array (a layer per roughness) or one texture (a mip per roughness), as the
 	// project sets it for Godot's own shaders.
 	String defines = RendererSceneRenderRD::get_singleton()->is_using_radiance_octmap_array() ? "#define SKY_OCTMAP_ARRAY\n" : "";
-	if (p_walk != WALK_SHAPES) {
-		defines += "#define MESH_WALK\n";
-	}
-	if (p_walk == WALK_HARDWARE) {
+	if (p_hardware) {
 		defines += "#define HARDWARE_RAYS\n";
 	}
 	String source = String(SHADERS[p_pass]).replace("@WORLD@", WORLD).replace("@CACHE@", CACHE).replace("@SHADOW_TILES@", SHADOW_TILES).replace("@COMMON@", defines + String(sun_planets_inc_shader_glsl) + COMMON).replace("@PLANET_FOG@", planet_fog_inc_shader_glsl).replace("@ROWS@", itos(GROUP_ROWS[p_pass])).replace("@SUN_MAP_SIZE@", itos(SUN_MAP_SIZE)).replace("@BRIGHT@", BRIGHT).replace("@FRESH@", FRESH).replace("@BRIGHT_SAMPLE@", BRIGHT_SAMPLE).replace("@SCREEN@", SCREEN);
-	if (p_walk == WALK_HARDWARE) {
+	if (p_hardware) {
 		source = source.replace("#version 450", "#version 460\n#extension GL_EXT_ray_query : require");
 	}
 	if (file->parse_versions_from_text(source) != OK) {
@@ -7155,7 +6937,7 @@ bool PhysXGIEffect::_ensure_hardware_shaders(RenderingDevice *p_rd) {
 	}
 	hardware_failed = true;
 	for (int i = 0; i < PASS_COUNT; i++) {
-		if (_traces(i) && !_make_shader(p_rd, i, WALK_HARDWARE, hardware_shaders[i], hardware_pipelines[i])) {
+		if (_traces(i) && !_make_shader(p_rd, i, true, hardware_shaders[i], hardware_pipelines[i])) {
 			return false;
 		}
 	}
@@ -7189,16 +6971,10 @@ void PhysXGIEffect::_free_structures(RenderingDevice *p_rd) {
 }
 
 bool PhysXGIEffect::_update_structures(RenderingDevice *p_rd, const Snapshot &p_snapshot) {
-	if (!p_rd->has_feature(RD::SUPPORTS_RAY_QUERY) || p_snapshot.primitive_count == 0 || !p_snapshot.mesh_walk) {
+	if (!p_rd->has_feature(RD::SUPPORTS_RAY_QUERY) || p_snapshot.primitive_count == 0) {
 		return false;
 	}
 	const float *records = p_snapshot.primitives.ptr();
-	for (int i = 0; i < p_snapshot.primitive_count; i++) {
-		if (int(records[i * PRIMITIVE_FLOATS + 12] + 0.5f) != 5) {
-			WARN_PRINT_ONCE("PXTGI: hardware_rays needs a scene of triangle meshes alone; a collision shape is traced, so the trees are walked.");
-			return false;
-		}
-	}
 	if (!_ensure_hardware_shaders(p_rd)) {
 		return false;
 	}
@@ -7295,7 +7071,7 @@ bool PhysXGIEffect::_update_structures(RenderingDevice *p_rd, const Snapshot &p_
 		slots.push_back(i);
 	}
 	for (KeyValue<int, LocalVector<Vector3i>> &E : characters) {
-		E.value.sort(); // by their first triangles: the records' order changes as the shapes' tree is built again
+		E.value.sort(); // by their first triangles: the records' order changes as the meshes' tree is built again
 		SkinnedStructure &structure = skinned_structures[E.key];
 		bool same = structure.meshes.size() == E.value.size();
 		bool moved = false;
@@ -7351,8 +7127,7 @@ bool PhysXGIEffect::_ensure_shaders(RenderingDevice *p_rd) {
 	}
 	shaders_failed = true;
 	for (int i = 0; i < PASS_COUNT; i++) {
-		// The tracing passes twice: walking the shapes alone, and the shapes and the meshes in one loop.
-		if (!_make_shader(p_rd, i, WALK_SHAPES, shaders[i], pipelines[i]) || (_traces(i) && !_make_shader(p_rd, i, WALK_MESHES, mesh_walk_shaders[i], mesh_walk_pipelines[i]))) {
+		if (!_make_shader(p_rd, i, false, shaders[i], pipelines[i])) {
 			return false;
 		}
 	}
@@ -7629,14 +7404,13 @@ void PhysXGIEffect::_run_dispatches(RenderingDevice *p_rd, bool p_one_by_one) {
 		}
 		RD::ComputeListID list = RD::INVALID_ID;
 		for (const Dispatch *d : members) {
-			const bool walk_meshes = mesh_walk && mesh_walk_pipelines[d->pass].is_valid();
-			const bool hardware = walk_meshes && (hardware_rays == 2 || (hardware_rays == 1 && d->pass == PASS_PT_TRACE));
+			const bool hardware = _traces(d->pass) && (hardware_rays == 2 || (hardware_rays == 1 && d->pass == PASS_PT_TRACE));
 			Vector<RD::Uniform> uniforms = d->uniforms;
 			if (hardware) {
 				uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 62, scene_structure));
 				uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 63, structure_slots));
 			}
-			const RID set = p_rd->uniform_set_create(uniforms, hardware ? hardware_shaders[d->pass] : (walk_meshes ? mesh_walk_shaders[d->pass] : shaders[d->pass]), 0);
+			const RID set = p_rd->uniform_set_create(uniforms, hardware ? hardware_shaders[d->pass] : shaders[d->pass], 0);
 			ERR_CONTINUE(!set.is_valid());
 			sets.push_back(set);
 			if (list == RD::INVALID_ID || p_one_by_one) {
@@ -7647,7 +7421,7 @@ void PhysXGIEffect::_run_dispatches(RenderingDevice *p_rd, bool p_one_by_one) {
 				p_rd->capture_timestamp(p_one_by_one ? String("PXTGI ") + d->name + (hardware ? " (hardware)" : "") : name);
 				list = p_rd->compute_list_begin();
 			}
-			p_rd->compute_list_bind_compute_pipeline(list, hardware ? hardware_pipelines[d->pass] : (walk_meshes ? mesh_walk_pipelines[d->pass] : pipelines[d->pass]));
+			p_rd->compute_list_bind_compute_pipeline(list, hardware ? hardware_pipelines[d->pass] : pipelines[d->pass]);
 			p_rd->compute_list_bind_uniform_set(list, set, 0);
 			if (d->push_size > 0) {
 				p_rd->compute_list_set_push_constant(list, d->push, d->push_size);
@@ -7914,7 +7688,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	}
 	data.ambient[3] = s.world_distance;
 	data.counts[0] = s.primitive_count;
-	// The shapes' tree goes after the geometry (its first vec4 is never the buffer's: see below).
+	// The meshes' tree goes after the geometry (its first vec4 is never the buffer's: see below).
 	const int tree_at = 1 + (s.geometry.size() + s.dynamic_geometry.size()) / 4;
 	data.counts[1] = s.nodes.is_empty() ? 0 : tree_at;
 	if (!s.nodes.is_empty()) {
@@ -7942,7 +7716,6 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	}
 	data.light_size[4][0] = s.sun_size;
 	data.fog_energy[4][0] = s.sun_fog;
-	mesh_walk = s.mesh_walk;
 	data.reflect[0] = (float)s.reflection_mode;
 	data.reflect[1] = s.reflection_cutoff;
 	data.reflect[2] = (float)s.emissive_count;
@@ -8217,7 +7990,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	}
 	rd->buffer_update(data_buffer, 0, sizeof(data), &data);
 
-	// The shapes, grown as needed (an empty buffer can't be bound: at least one); sent only when they changed.
+	// The meshes, grown as needed (an empty buffer can't be bound: at least one); sent only when they changed.
 	const bool send_primitives = s.primitives_version != primitives_uploaded;
 	primitives_uploaded = s.primitives_version;
 	if (s.primitive_count > primitive_capacity || primitive_buffer.is_null()) {
@@ -8234,7 +8007,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	if (primitives_uploaded == UINT64_MAX) {
 		primitives_uploaded = s.primitives_version;
 	}
-	// The geometry, after it the traced meshes' part, a vec4 to spare, then the shapes' tree: the whole buffer made again
+	// The geometry, after it the traced meshes' part, a vec4 to spare, then the meshes' tree: the whole buffer made again
 	// when the geometry changes, a part's size does or the tree outgrows it, else the traced part and the tree rewritten
 	// when they change (every frame they move).
 	const int64_t tree_offset = int64_t(tree_at) * 4 * sizeof(float);
@@ -8621,7 +8394,7 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	bool shadow_reference_adds = false;
 	int32_t reference_add = 0; // paths the reference adds this frame
 	if (s.reference) {
-		// Summed while the view, the shapes and the lights stay as they are; started over when any changes.
+		// Summed while the view, the meshes and the lights stay as they are; started over when any changes.
 		uint32_t key = hash_murmur3_one_64(s.primitives_version);
 		key = hash_murmur3_one_64(s.dynamic_version, key);
 		key = hash_murmur3_one_32(out_size.x | (out_size.y << 16), key);

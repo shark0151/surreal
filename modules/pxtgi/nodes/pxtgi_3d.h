@@ -37,14 +37,12 @@
 #include "core/templates/local_vector.h"
 #include "core/variant/typed_array.h"
 #include "scene/3d/node_3d.h"
-#include "scene/resources/3d/shape_3d.h"
 #include "scene/resources/environment.h"
 #include "scene/resources/immediate_mesh.h"
 
-// PXTGI (experimental): the module's own per-pixel global illumination, traced on screen and then against the physics
-// shapes, delivered through Forward+'s stock GI path: PhysXGIEffect writes Godot's per-pixel GI buffer before the
+// PXTGI (experimental): the module's own per-pixel global illumination, traced on screen and then against the scene's
+// meshes, delivered through Forward+'s stock GI path: PhysXGIEffect writes Godot's per-pixel GI buffer before the
 // opaque pass (COMPOSITOR_EFFECT_FLAG_PROVIDES_GI), and every opaque surface multiplies it by its albedo.
-class CollisionShape3D;
 class MeshInstance3D;
 
 class PXTGI3D : public Node3D {
@@ -94,42 +92,23 @@ class PXTGI3D : public Node3D {
 	float traced_mesh_full_distance = 5.0f;
 	ObjectID attached_world;
 
-	// The collision shapes found in the scene (rescanned now and then), each with its body's albedo and emission;
-	// and emissive meshes outside any body, which stand in as their bounding box (mesh_proxy).
-	struct ShapeEntry {
-		ObjectID shape_node;
+	// A traced mesh found in the scene (rescanned now and then): a skinned one (traced), or one traced where it stands
+	// (mesh_levels).
+	struct Entry {
+		ObjectID mesh;
 		Color albedo;
 		Color emission;
-		// Where on the shape the glow is (in its own frame): its mesh's glowing surface's box, a little grown. A hit
-		// outside it doesn't glow (a pot's thin light strip lights only its band, not the pot). Unset: all of it.
-		bool glow_region_set = false;
-		AABB glow_region;
 		bool may_glow = false; // glows, or may once its material's emission energy is turned up: kept among the emissives
-		bool mesh_proxy = false;
-		bool fixed = false; // a static body's shape (not animatable): a reflection probe's capture of it stays true
-		ObjectID shape_resource; // a collision shape's Shape3D when found: another one means finding the shapes again
-		// Hulls and meshes: their type (4, 5), where their geometry starts in the geometry buffer, their local bounds.
-		int geometry_type = 0;
-		uint64_t geometry_key = 0; // its block in geometry_blocks
-		int geometry_a = 0;
-		int geometry_b = 0;
-		int geometry_looks = -1; // a mesh's triangles' looks (GeometryBlock), -1: none
+		bool fixed = false; // never moves (a static body's, not animatable, or no body's): a reflection probe's capture of it stays true
+		Vector3i placed; // where its tree, its triangles and their looks (-1: none) start in the geometry buffer
 		AABB local_bounds;
-		// Where the shape sits on its body and what it is (type, extents), read from its node when last checked: the
-		// shapes of a body PhysX moved are placed from the body's own pose, without the scene tree.
-		bool posed = false;
-		Transform3D in_body;
-		float type = 0.0f;
-		Vector3 extents;
-		int traced = -1; // a skinned mesh traced as its triangles (its index in traced_meshes), not a collision shape
-		// A mesh traced as its triangles where it stands: its levels (static_levels, 0: not one), the one traced now, and
-		// the node whose "pxtgi_traced" budget it takes (itself when none).
+		int traced = -1; // a skinned mesh: its index in traced_meshes
+		// One that isn't: its levels (static_levels), the one traced now, and the node whose "pxtgi_traced" budget it takes
+		// (itself when none).
 		uint64_t mesh_levels = 0;
 		int level = 0;
 		ObjectID root;
-		bool glow_traced = false; // a shape whose body's glowing mesh is traced: its glow is the mesh's, not its own
-		// A mesh with a visibility range or parent (HLOD): left out while Godot doesn't draw it at this distance.
-		bool ranged = false;
+		// With a visibility range or parent (HLOD): left out while Godot doesn't draw it at this distance.
 		bool range_hidden = false;
 		ObjectID range_parent;
 	};
@@ -179,32 +158,26 @@ class PXTGI3D : public Node3D {
 	int _traced_level(const TracedMesh &p_traced, const Vector3 &p_eye) const;
 	void _lay_out_traced();
 	HashSet<ObjectID> traced_nodes; // the meshes traced since the last rescan: their flag changing means finding them again
-	HashSet<ObjectID> static_nodes; // the meshes static_root took at the last rescan, likewise
+	HashMap<ObjectID, uint64_t> static_nodes; // the meshes static_root took then, by their mesh_materials_key, likewise
 	Vector<float> dynamic_geometry; // the traced meshes' trees and triangles, after the static geometry
 	uint64_t dynamic_version = 0;
-	// Hull planes, or a mesh's tree and triangles, built once per shape resource.
+	// A mesh's tree and triangles, or only a skinned one's looks.
 	struct GeometryBlock {
-		int type = 0;
-		Vector<float> planes; // hull: normal, offset
-		Vector<float> nodes; // mesh: its tree, packed (indices relative to the mesh)
-		Vector<float> triangles; // mesh: 12 floats a triangle (three corners, padded)
-		Vector<float> looks; // a traced mesh's with textures: 8 floats a triangle (triangle_looks)
+		Vector<float> nodes; // its tree, packed (indices relative to the mesh)
+		Vector<float> triangles; // 12 floats a triangle (three corners, padded)
+		Vector<float> looks; // with textures: 8 floats a triangle (triangle_looks)
 		AABB bounds;
-		bool cut = false; // mesh: its body's glass is left out
 	};
-	HashMap<uint64_t, GeometryBlock> geometry_blocks; // by its shape's instance id, or that and the glass left out
-	HashMap<uint64_t, LocalVector<int>> static_levels; // a mesh's triangles at each level, by _static_build's key (empty: none)
+	HashMap<uint64_t, GeometryBlock> geometry_blocks; // by static_level_key
+	HashMap<uint64_t, LocalVector<int>> static_levels; // a mesh's triangles at each level, by its mesh_materials_key (empty: none)
 	static uint64_t static_level_key(uint64_t p_base, int p_level) { return hash_murmur3_one_64(uint64_t(p_level), p_base); }
-	uint64_t _static_build(MeshInstance3D *p_mesh);
+	bool _static_build(MeshInstance3D *p_mesh, uint64_t p_key);
 	HashMap<ObjectID, bool> range_shown; // each ranged node's last state, for the margins' hysteresis
 	int _range_state(Node *p_node, const Vector3 &p_eye, HashMap<ObjectID, int> &r_known);
 	Vector<float> geometry;
 	uint64_t geometry_version = 0;
-	HashMap<uint64_t, Vector3i> geometry_placed; // where each block is in geometry: ShapeEntry's geometry_a, geometry_b, geometry_looks
-	LocalVector<uint64_t> glass_wholes; // the blocks, whole, of the meshes with glass
-
-	const GeometryBlock *_geometry_for(const CollisionShape3D *p_node, uint64_t &r_key, bool p_whole = false);
-	LocalVector<ShapeEntry> shapes;
+	HashMap<uint64_t, Vector3i> geometry_placed; // where each block is in geometry: Entry's placed
+	LocalVector<Entry> entries;
 	LocalVector<ObjectID> suns; // every DirectionalLight3D: the brightest one drawn on surfaces is the sun, chosen each frame
 	uint32_t last_hash = 0; // what was published last: a change means the GI has to converge again
 	// What gives off light (which lights and emitters, how bright; not where, as moving lamps change it every frame),
@@ -214,72 +187,57 @@ class PXTGI3D : public Node3D {
 	LocalVector<ObjectID> omnis;
 	LocalVector<ObjectID> spots;
 	LocalVector<ObjectID> probes; // ReflectionProbes: where they override the GI, it isn't traced
-	uint32_t shape_signature = 0; // the shapes found by the last rescan: a change means rebuilding the tree
+	uint32_t entry_signature = 0; // the meshes found by the last rescan: a change means rebuilding the tree
 
-	// The nodes the GI keeps track of (lights, reflection probes, the collision shapes of bodies, meshes outside any
-	// body): found by one walk of the scene when PXTGI starts, then kept up to date from the scene tree's node_added and
-	// node_removed, so finding the shapes again never walks the whole scene.
+	// The nodes the GI keeps track of (lights, reflection probes, meshes): found by one walk of the scene when PXTGI starts, then kept up to date from the scene tree's node_added and
+	// node_removed, so finding the meshes again never walks the whole scene.
 	HashSet<ObjectID> tracked;
 	ObjectID tracked_root; // the node they were found under (the edited scene in the editor); none: walk again
 	HashMap<ObjectID, ObjectID> viewport_worlds; // the viewports under it and their worlds: only nodes in this node's are tracked
-	bool tracked_changed = true; // a tracked node came or went (or a look or shape changed): find the shapes again
+	bool tracked_changed = true; // a tracked node came or went (or a look or mesh changed): find the meshes again
 	int frames_since_rescan = 0;
-	// Each tracked shape's and mesh's look (albedo, emission), worked out once and then again each frame for those that
+	// Each tracked mesh's look (albedo, emission), worked out once and then again each frame for those that
 	// glow or may glow, and for a slice of the rest (all in about a second), so a changed material reaches the GI
 	// without a pause.
 	HashMap<ObjectID, Pair<Color, Color>> looks;
-	HashMap<ObjectID, uint32_t> glass_of; // a triangle mesh shape's body's see-through surfaces (glass_signature)
 	LocalVector<ObjectID> look_order;
 	LocalVector<ObjectID> glow_order;
 	uint32_t look_cursor = 0;
-	HashMap<ObjectID, int> entry_of; // a shape node's index in shapes
-	uint32_t verify_cursor = 0;
+	HashMap<ObjectID, int> entry_of; // a mesh's index in entries
 
 	void _track_all(Node *p_root);
 	void _node_added(Node *p_node);
 	void _node_removed(Node *p_node);
 	Node *_scan_root() const;
-	Pair<Color, Color> _look_of(Node *p_node) const;
-	void _restyle_slice(LocalVector<int> &r_changed);
+	static Pair<Color, Color> _look_of(const MeshInstance3D *p_mesh);
+	void _restyle_slice();
 
-	// Each shape's GPU record and world bounds (in shape order), kept between frames: only what moved is rewritten,
+	// Each entry's GPU record and world bounds (in their order), kept between frames: only what moved is rewritten,
 	// and the tree is refit rather than rebuilt.
 	LocalVector<float> entry_floats;
 	LocalVector<AABB> entry_bounds;
 	LocalVector<uint8_t> entry_valid;
-	HashMap<ObjectID, LocalVector<int>> body_entries; // a physics body's shapes, by its node
-	// The poses of the PhysX bodies awake in the physics steps since the last frame, by their nodes: read during
-	// physics process, where the space may be read even with physics on its own thread.
-	HashMap<ObjectID, Transform3D> moved_poses;
-	LocalVector<int> proxy_entries; // emissive meshes outside any body: checked every frame
-	// Whether the shapes include triangle meshes (found at the last rescan), and whether the tree was last built for
-	// them: leaves of one shape, the meshes walked in the same loop as the shapes (Snapshot::mesh_walk).
-	bool mesh_shapes = false;
-	bool tree_mesh_walk = false;
-	LocalVector<int> emissive_entries; // shapes that give off light: sampled directly
+	LocalVector<int> emissive_entries; // those that give off light: sampled directly
 	// A mesh resource's surfaces' area-weighted mean normals (their length: how much of the surface faces that way),
 	// for which way a flat glow faces.
 	HashMap<ObjectID, Vector<Vector3>> surface_normals;
-	HashSet<int> chosen_emissives; // the emissives sampled directly last frame (shape indices): a head start this one
+	HashSet<int> chosen_emissives; // the emissives sampled directly last frame (their entries): a head start this one
 	HashSet<int> lit_emissives; // those of them lit as lights last frame: a further head start
-	struct EmissiveSurface {
-		ObjectID mesh; // Unset: the shape's own box.
-		AABB bounds;
-	};
-	HashMap<int, EmissiveSurface> emissive_surfaces;
-	MeshInstance3D *_emissive_mesh(int p_index, int &r_surface) const;
+	HashMap<int, AABB> emissive_bounds; // where an emissive entry glows, in its mesh's space (_emissive_frame)
+	MeshInstance3D *_drawn_mesh(int p_index) const;
+	static int _emissive_surface(const MeshInstance3D *p_mesh);
 	bool _emissive_frame(int p_index, Transform3D &r_to_world, AABB &r_local);
 	Vector3 _emissive_facing(int p_index);
 	LocalVector<float> ordered_floats; // the records in the tree's leaf order
 	LocalVector<float> tree_nodes;
-	LocalVector<int> leaf_order; // leaf slot -> shape
-	LocalVector<int> entry_slot; // shape -> leaf slot (-1: not in the tree)
+	LocalVector<int> leaf_order; // leaf slot -> entry
+	LocalVector<int> entry_slot; // entry -> leaf slot (-1: not in the tree)
 	Vector<float> published_primitives;
 	Vector<float> published_nodes;
 	int published_count = 0;
 	uint64_t primitives_version = 0;
 	int moves_since_build = 0;
-	// The shapes that moved lately, each with its bounds over the last MOVER_TRAIL frames; dropped MOVER_KEEP frames
+	// The meshes that moved lately, each with its bounds over the last MOVER_TRAIL frames; dropped MOVER_KEEP frames
 	// after it last moved.
 	static constexpr int MOVER_TRAIL = 8;
 	static constexpr int MOVER_KEEP = 16;
@@ -292,11 +250,7 @@ class PXTGI3D : public Node3D {
 	uint32_t mover_frame = 0;
 
 	void _rescan();
-	bool _shape_frame(int p_index, Transform3D &r_to_world, float &r_type, Vector3 &r_extents) const;
-	void _pack_entry(int p_index, const Transform3D &p_to_world, float p_type, const Vector3 &p_extents, float *r_out, AABB &r_bounds) const;
 	bool _write_entry(int p_index, float *r_out, AABB &r_bounds) const;
-	bool _refresh_entry(int p_index, float *r_out, AABB &r_bounds);
-	bool _entry_frame(int p_index, Transform3D &r_to_world, AABB &r_local) const;
 	void _update_primitives(PhysXGIEffect::Snapshot &r_snapshot, const Vector3 &p_eye);
 
 	static void _set_traced_shadow(RID p_light, bool p_traced);
