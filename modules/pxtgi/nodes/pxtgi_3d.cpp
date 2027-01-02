@@ -1997,7 +1997,9 @@ MeshInstance3D *PXTGI3D::_emissive_mesh(int p_index, int &r_surface) const {
 // thin strip of light otherwise shines from a slab the size of the door, around whatever stands by it, which can't
 // shadow it from inside that slab. Falls back on the shape's own box when the glow isn't a surface's.
 bool PXTGI3D::_emissive_frame(int p_index, Transform3D &r_to_world, AABB &r_local) {
-	if (!_entry_frame(p_index, r_to_world, r_local)) {
+	float type;
+	Vector3 extents;
+	if (!_shape_frame(p_index, r_to_world, type, extents)) {
 		return false;
 	}
 	const EmissiveSurface *known = emissive_surfaces.getptr(p_index);
@@ -2022,8 +2024,9 @@ bool PXTGI3D::_emissive_frame(int p_index, Transform3D &r_to_world, AABB &r_loca
 	if (mesh != nullptr && mesh->is_inside_tree()) {
 		r_to_world = mesh->get_global_transform();
 		r_local = known->bounds;
+		return true;
 	}
-	return true;
+	return _entry_frame(p_index, r_to_world, r_local);
 }
 
 // Which way an emissive shape's glow faces, in the world: along its mesh's glowing surface (the brightest, as its look
