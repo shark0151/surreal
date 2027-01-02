@@ -295,6 +295,13 @@ public:
 		bool mesh_walk = false;
 		// The debug views (PXTGI3D::debug_view): 0 off, 2 the radiance cache's cells around the camera, 3 the stats.
 		int debug_view = 0;
+		// The rays traced by the GPU's ray tracing units (ray queries) where it can: 0 none, 1 the GI's, 2 every pass's.
+		// Triangle meshes only: with any other shape in the scene, all of them walk the trees.
+		int hardware_rays = 0;
+		// The meshes' first triangles (as their records have them) and how many; the skinned ones', each with the number
+		// of its character.
+		Vector<Vector2i> mesh_ranges;
+		Vector<Vector3i> dynamic_mesh_ranges;
 		bool measure_passes = false; // PXTGI3D measure_passes: the passes run one by one, each timed
 		// Bumped by PXTGI3D::reset_history (a camera cut): every view drops its history; cache_reset also empties the
 		// radiance cache.
@@ -374,6 +381,10 @@ private:
 	// The tracing passes again, built to walk the shapes and the meshes in one loop (Snapshot::mesh_walk).
 	static RID mesh_walk_shaders[PASS_COUNT];
 	static RID mesh_walk_pipelines[PASS_COUNT];
+	// And again with ray queries (Snapshot::hardware_rays), made when first asked for.
+	static RID hardware_shaders[PASS_COUNT];
+	static RID hardware_pipelines[PASS_COUNT];
+	static bool hardware_failed;
 	static RID linear_sampler;
 	static RID mip_sampler;
 	static RID repeat_sampler; // as mip_sampler, repeating
@@ -386,6 +397,27 @@ private:
 	static Ref<PhysXGIEffect> parked_effect;
 	ObjectID world;
 	bool mesh_walk = false; // this frame's
+	int hardware_rays = 0; // this frame's
+	// The ray queries' structures: a standing mesh's, by its first triangle, over a copy of its triangles; and the scene's.
+	HashMap<int, RID> mesh_structures;
+	// A character's: all its skinned meshes in one, fitted to each pose.
+	struct SkinnedStructure {
+		RID blas;
+		LocalVector<Vector3i> meshes; // first triangle, how many, the record's slot
+	};
+	HashMap<int, SkinnedStructure> skinned_structures; // by its number in dynamic_mesh_ranges
+	RID structure_slots; // the records the scene's instances stand for, a character's one after another
+	int structure_slots_capacity = 0;
+	RID structure_geometry; // the copies: the geometry's, and the skinned meshes' part
+	RID structure_dynamic;
+	uint64_t structure_geometry_version = UINT64_MAX;
+	uint64_t structure_dynamic_version = UINT64_MAX;
+	uint64_t structure_primitives_version = UINT64_MAX;
+	Vector<float> structure_dynamic_last; // the skinned triangles they stand for
+	int structure_static_floats = 0;
+	int structure_dynamic_floats = 0;
+	RID scene_structure;
+	int scene_structure_capacity = 0;
 	RID data_buffer; // the frame's matrices
 	// Last frame's provided fog (screen, depth), bound for every pass at 60 and 61 (any texture when there was none).
 	RID prev_fog[2];
@@ -420,6 +452,17 @@ private:
 	void _read_debug_cells(RenderingDevice *p_rd, const Vector3 &p_camera);
 
 	static bool _ensure_shaders(RenderingDevice *p_rd);
+	enum Walk {
+		WALK_SHAPES,
+		WALK_MESHES,
+		WALK_HARDWARE,
+	};
+	static bool _traces(int p_pass);
+	static bool _make_shader(RenderingDevice *p_rd, int p_pass, Walk p_walk, RID &r_shader, RID &r_pipeline);
+	static bool _ensure_hardware_shaders(RenderingDevice *p_rd);
+	// The ray queries' structures brought up to this frame's shapes; false: they can't stand for them.
+	bool _update_structures(RenderingDevice *p_rd, const Snapshot &p_snapshot);
+	void _free_structures(RenderingDevice *p_rd);
 	bool _ensure(RenderingDevice *p_rd);
 	// The frame's passes, collected by _dispatch, then run by stage. The passes of a stage run at the same time: none may
 	// use what another one of them writes (the cache's cells excepted: their passes claim and read them atomically).

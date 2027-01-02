@@ -60,6 +60,9 @@
 		<member name="fog_traced" type="bool" setter="set_fog_traced" getter="get_fog_traced" default="true">
 			If [code]true[/code], the fog is marched, with the lights' shafts and shadows and the bounce light in it. If [code]false[/code], the scene's shaders work out a planet's fog by a formula (see [method RenderingServer.light_directional_set_planets]), which is cheaper but knows no shadows; the environment's volumetric fog isn't drawn then.
 		</member>
+		<member name="hardware_rays" type="int" setter="set_hardware_rays" getter="get_hardware_rays" default="0">
+			Experimental. Which rays the graphics card's ray tracing units trace, in place of PXTGI's own walk of the meshes' trees: none ([code]0[/code]), the bounce light's ([code]1[/code]) or every pass's ([code]2[/code]). Needs a card with ray queries (Vulkan), and a scene where only triangle meshes are traced: with any other collision shape among them, PXTGI walks the trees as with [code]0[/code].
+		</member>
 		<member name="intensity" type="float" setter="set_intensity" getter="get_intensity" default="1.0">
 			How strong the bounce light is: [code]1.0[/code] is physically based; higher brightens it artistically.
 		</member>

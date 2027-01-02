@@ -65,6 +65,9 @@ RID PhysXGIEffect::shaders[PASS_COUNT];
 RID PhysXGIEffect::pipelines[PASS_COUNT];
 RID PhysXGIEffect::mesh_walk_shaders[PASS_COUNT];
 RID PhysXGIEffect::mesh_walk_pipelines[PASS_COUNT];
+RID PhysXGIEffect::hardware_shaders[PASS_COUNT];
+RID PhysXGIEffect::hardware_pipelines[PASS_COUNT];
+bool PhysXGIEffect::hardware_failed = false;
 RID PhysXGIEffect::linear_sampler;
 RID PhysXGIEffect::mip_sampler;
 RID PhysXGIEffect::repeat_sampler;
@@ -1047,6 +1050,62 @@ float node_entry(uvec3 box, vec3 per_step, vec3 from, float best) {
 
 )"
 					R"(
+#ifdef HARDWARE_RAYS
+layout(set = 0, binding = 62) uniform accelerationStructureEXT scene_structure;
+layout(std430, set = 0, binding = 63) restrict readonly buffer StructureSlots {
+	int v[];
+}
+structure_slots;
+
+// As the walk below, by a ray query: the scene holds triangle meshes alone.
+int walk_world(vec3 o, vec3 d, inout float t, out vec3 normal, bool any_hit) {
+	normal = vec3(0.0);
+	if (f.counts.y == 0 || !(t > mesh_min_t)) {
+		return -1;
+	}
+	uint mask = trace_static_only ? 1u : 0xffu;
+	rayQueryEXT rq;
+#ifdef BLOCKER_DISTANCE
+	// Through a face it leaves a mesh by: the one it came in by is nearer, so it goes on.
+	rayQueryInitializeEXT(rq, scene_structure, any_hit ? gl_RayFlagsNoOpaqueEXT : gl_RayFlagsOpaqueEXT, mask, o, mesh_min_t, d, t);
+	while (rayQueryProceedEXT(rq)) {
+		rayQueryConfirmIntersectionEXT(rq);
+		if (!rayQueryGetIntersectionFrontFaceEXT(rq, false)) { // Vulkan's front is Godot's back
+			rayQueryTerminateEXT(rq);
+		}
+	}
+#else
+	rayQueryInitializeEXT(rq, scene_structure, any_hit ? gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT : gl_RayFlagsOpaqueEXT, mask, o, mesh_min_t, d, t);
+	while (rayQueryProceedEXT(rq)) {
+	}
+#endif
+	if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
+		return -1;
+	}
+	t = rayQueryGetIntersectionTEXT(rq, true);
+	int hit = structure_slots.v[rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true) + rayQueryGetIntersectionGeometryIndexEXT(rq, true)];
+	if (any_hit) {
+		return hit;
+	}
+	int k = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+	Primitive q = prims.p[hit];
+	int tris = floatBitsToInt(q.shape.z);
+	vec4 a = geo.v[tris + k * 3];
+	vec4 b = geo.v[tris + k * 3 + 1];
+	vec4 c = geo.v[tris + k * 3 + 2];
+	vec3 n = cross(b.xyz - a.xyz, c.xyz - a.xyz);
+	normal = normalize(n.x * q.r0.xyz + n.y * q.r1.xyz + n.z * q.r2.xyz);
+	if (dot(normal, d) > 0.0) {
+		normal = -normal; // hit from either side
+	}
+	traced_albedo = vec3(a.w, b.w, c.w);
+#ifdef MESH_LOOKS
+	traced_triangle = k;
+	traced_at = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+#endif
+	return hit;
+}
+#else
 // The walks' stacks, in shared memory rather than registers (an array indexed at run time takes a register an entry,
 // and a chain of selects an access): a thread's entries a group apart. Shared memory bounds how many groups run at once:
 // the passes with a thread a pixel keep only the first WALK_SHARED there, the rest (seldom reached) in an array big
@@ -1252,6 +1311,7 @@ int walk_world(vec3 o, vec3 d, inout float t, out vec3 normal, bool any_hit) {
 	}
 	return hit;
 }
+#endif
 
 int trace_world(vec3 o, vec3 d, inout float t, out vec3 normal) {
 	return walk_world(o, d, t, normal, false);
@@ -7009,7 +7069,7 @@ void PhysXGIEffect::free_shared() {
 			return;
 		}
 		for (int i = 0; i < PASS_COUNT; i++) {
-			for (RID *r : { &pipelines[i], &shaders[i], &mesh_walk_pipelines[i], &mesh_walk_shaders[i] }) {
+			for (RID *r : { &pipelines[i], &shaders[i], &mesh_walk_pipelines[i], &mesh_walk_shaders[i], &hardware_pipelines[i], &hardware_shaders[i] }) {
 				if (r->is_valid()) {
 					rd->free_rid(*r);
 					*r = RID();
@@ -7041,12 +7101,245 @@ PhysXGIEffect::~PhysXGIEffect() {
 		if (rd == nullptr) {
 			return;
 		}
+		_free_structures(rd);
 		for (RID r : { data_buffer, primitive_buffer, cache_keys, cache_cells, bright_cells, geometry_buffer, mesh_textures, stats_buffer }) {
 			if (r.is_valid()) {
 				rd->free_rid(r);
 			}
 		}
 	});
+}
+
+bool PhysXGIEffect::_traces(int p_pass) {
+	return p_pass == PASS_REFLECT || p_pass == PASS_CACHE || p_pass == PASS_REFERENCE || p_pass == PASS_SHADOW || p_pass == PASS_PT_TRACE || p_pass == PASS_VOLUME || p_pass == PASS_FOG;
+}
+
+bool PhysXGIEffect::_make_shader(RenderingDevice *p_rd, int p_pass, Walk p_walk, RID &r_shader, RID &r_pipeline) {
+	Ref<RDShaderFile> file;
+	file.instantiate();
+	// The sky's radiance map is an array (a layer per roughness) or one texture (a mip per roughness), as the
+	// project sets it for Godot's own shaders.
+	String defines = RendererSceneRenderRD::get_singleton()->is_using_radiance_octmap_array() ? "#define SKY_OCTMAP_ARRAY\n" : "";
+	if (p_walk != WALK_SHAPES) {
+		defines += "#define MESH_WALK\n";
+	}
+	if (p_walk == WALK_HARDWARE) {
+		defines += "#define HARDWARE_RAYS\n";
+	}
+	String source = String(SHADERS[p_pass]).replace("@WORLD@", WORLD).replace("@CACHE@", CACHE).replace("@SHADOW_TILES@", SHADOW_TILES).replace("@COMMON@", defines + String(sun_planets_inc_shader_glsl) + COMMON).replace("@PLANET_FOG@", planet_fog_inc_shader_glsl).replace("@ROWS@", itos(GROUP_ROWS[p_pass])).replace("@SUN_MAP_SIZE@", itos(SUN_MAP_SIZE)).replace("@BRIGHT@", BRIGHT).replace("@FRESH@", FRESH).replace("@BRIGHT_SAMPLE@", BRIGHT_SAMPLE).replace("@SCREEN@", SCREEN);
+	if (p_walk == WALK_HARDWARE) {
+		source = source.replace("#version 450", "#version 460\n#extension GL_EXT_ray_query : require");
+	}
+	if (file->parse_versions_from_text(source) != OK) {
+		// A compile error comes back as a parse error: its first lines say where.
+		const String err = file->get_spirv().is_valid() ? file->get_spirv()->get_stage_compile_error(RD::SHADER_STAGE_COMPUTE).get_slicec('\n', 0) + " " + file->get_spirv()->get_stage_compile_error(RD::SHADER_STAGE_COMPUTE).get_slicec('\n', 1) : file->get_base_error();
+		ERR_FAIL_V_MSG(false, vformat("PhysXGI: %s shader failed to parse: %s", PASS_NAMES[p_pass], err));
+	}
+	Ref<RDShaderSPIRV> spirv = file->get_spirv();
+	ERR_FAIL_COND_V(spirv.is_null(), false);
+	const String err = spirv->get_stage_compile_error(RD::SHADER_STAGE_COMPUTE);
+	ERR_FAIL_COND_V_MSG(!err.is_empty(), false, vformat("PhysXGI: %s shader: %s", PASS_NAMES[p_pass], err));
+	r_shader = p_rd->shader_create_from_spirv(file->get_spirv_stages());
+	ERR_FAIL_COND_V(!r_shader.is_valid(), false);
+	r_pipeline = p_rd->compute_pipeline_create(r_shader);
+	ERR_FAIL_COND_V(!r_pipeline.is_valid(), false);
+	return true;
+}
+
+bool PhysXGIEffect::_ensure_hardware_shaders(RenderingDevice *p_rd) {
+	if (hardware_pipelines[PASS_PT_TRACE].is_valid() && !hardware_failed) {
+		return true;
+	}
+	if (hardware_failed) {
+		return false;
+	}
+	hardware_failed = true;
+	for (int i = 0; i < PASS_COUNT; i++) {
+		if (_traces(i) && !_make_shader(p_rd, i, WALK_HARDWARE, hardware_shaders[i], hardware_pipelines[i])) {
+			return false;
+		}
+	}
+	hardware_failed = false;
+	return true;
+}
+
+void PhysXGIEffect::_free_structures(RenderingDevice *p_rd) {
+	// The scene's before the meshes', theirs before the triangles they are made from.
+	if (scene_structure.is_valid()) {
+		p_rd->free_rid(scene_structure);
+		scene_structure = RID();
+	}
+	for (const KeyValue<int, RID> &E : mesh_structures) {
+		p_rd->free_rid(E.value);
+	}
+	mesh_structures.clear();
+	for (const KeyValue<int, SkinnedStructure> &E : skinned_structures) {
+		p_rd->free_rid(E.value.blas);
+	}
+	skinned_structures.clear();
+	for (RID *r : { &structure_geometry, &structure_dynamic, &structure_slots }) {
+		if (r->is_valid()) {
+			p_rd->free_rid(*r);
+			*r = RID();
+		}
+	}
+	scene_structure_capacity = 0;
+	structure_slots_capacity = 0;
+	structure_geometry_version = structure_dynamic_version = structure_primitives_version = UINT64_MAX;
+}
+
+bool PhysXGIEffect::_update_structures(RenderingDevice *p_rd, const Snapshot &p_snapshot) {
+	if (!p_rd->has_feature(RD::SUPPORTS_RAY_QUERY) || p_snapshot.primitive_count == 0 || !p_snapshot.mesh_walk) {
+		return false;
+	}
+	const float *records = p_snapshot.primitives.ptr();
+	for (int i = 0; i < p_snapshot.primitive_count; i++) {
+		if (int(records[i * PRIMITIVE_FLOATS + 12] + 0.5f) != 5) {
+			WARN_PRINT_ONCE("PXTGI: hardware_rays needs a scene of triangle meshes alone; a collision shape is traced, so the trees are walked.");
+			return false;
+		}
+	}
+	if (!_ensure_hardware_shaders(p_rd)) {
+		return false;
+	}
+	if (p_snapshot.geometry_version != structure_geometry_version || p_snapshot.geometry.size() != structure_static_floats || p_snapshot.dynamic_geometry.size() != structure_dynamic_floats) {
+		_free_structures(p_rd);
+		const BitField<RD::BufferCreationBits> bits = RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT | RD::BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT;
+		if (!p_snapshot.geometry.is_empty()) {
+			structure_geometry = p_rd->vertex_buffer_create(p_snapshot.geometry.size() * sizeof(float), p_snapshot.geometry.to_byte_array(), bits);
+		}
+		if (!p_snapshot.dynamic_geometry.is_empty()) {
+			structure_dynamic = p_rd->vertex_buffer_create(p_snapshot.dynamic_geometry.size() * sizeof(float), p_snapshot.dynamic_geometry.to_byte_array(), bits);
+		}
+		structure_geometry_version = p_snapshot.geometry_version;
+		structure_dynamic_version = p_snapshot.dynamic_version;
+		structure_dynamic_last = p_snapshot.dynamic_geometry;
+		structure_static_floats = p_snapshot.geometry.size();
+		structure_dynamic_floats = p_snapshot.dynamic_geometry.size();
+	}
+	const int dynamic_at = structure_static_floats / 4; // where the skinned meshes' part starts, in vec4s
+	const bool posed = p_snapshot.dynamic_version != structure_dynamic_version;
+	if (!posed && p_snapshot.primitives_version == structure_primitives_version && scene_structure.is_valid()) {
+		return true;
+	}
+	if (posed && structure_dynamic.is_valid()) {
+		p_rd->buffer_update(structure_dynamic, 0, p_snapshot.dynamic_geometry.size() * sizeof(float), p_snapshot.dynamic_geometry.ptr());
+	}
+	structure_dynamic_version = p_snapshot.dynamic_version;
+	auto make = [&](const LocalVector<Vector3i> &p_meshes, bool p_skinned) {
+		LocalVector<RD::AccelerationStructureGeometry> geometries;
+		for (const Vector3i &mesh : p_meshes) {
+			RD::AccelerationStructureGeometry geometry;
+			geometry.flags = RD::ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT;
+			geometry.vertex_buffer = p_skinned ? structure_dynamic : structure_geometry;
+			geometry.vertex_offset = (mesh.x - (p_skinned ? dynamic_at : 0)) * 4 * sizeof(float);
+			geometry.vertex_stride = 4 * sizeof(float);
+			geometry.vertex_count = mesh.y * 3;
+			geometry.vertex_format = RD::DATA_FORMAT_R32G32B32_SFLOAT;
+			geometries.push_back(geometry);
+		}
+		BitField<RD::AccelerationStructureFlagBits> flags = RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT;
+		if (p_skinned) {
+			flags.set_flag(RD::ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT);
+		}
+		const RID blas = p_rd->blas_create(geometries, flags);
+		ERR_FAIL_COND_V(!blas.is_valid() || p_rd->blas_build(blas) != OK, RID());
+		return blas;
+	};
+	auto instance_of = [&](int p_slot, int p_at, const RID &p_blas) {
+		const float *q = records + p_slot * PRIMITIVE_FLOATS;
+		Transform3D to_local;
+		for (int r = 0; r < 3; r++) {
+			to_local.basis.rows[r] = Vector3(q[r * 4], q[r * 4 + 1], q[r * 4 + 2]);
+			to_local.origin[r] = q[r * 4 + 3];
+		}
+		RD::AccelerationStructureInstance instance;
+		instance.transform = to_local.affine_inverse();
+		instance.id = p_at;
+		instance.mask = q[23] >= 0.5f ? 0xFF : 0xFE; // the first bit: what trace_static_only sees
+		instance.hit_sbt_range = int64_t(1) << 32; // ray queries have no hit shaders, but none at all is refused
+		instance.flags = RD::ACCELERATION_STRUCTURE_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT;
+		instance.blas = p_blas;
+		return instance;
+	};
+	LocalVector<RD::AccelerationStructureInstance> instances;
+	LocalVector<int32_t> slots;
+	HashMap<int, LocalVector<Vector3i>> characters;
+	for (int i = 0; i < p_snapshot.primitive_count; i++) {
+		int first;
+		memcpy(&first, &records[i * PRIMITIVE_FLOATS + 14], sizeof(int));
+		if (first >= dynamic_at) {
+			for (const Vector3i &range : p_snapshot.dynamic_mesh_ranges) {
+				if (range.x == first) {
+					characters[range.z].push_back(Vector3i(first, range.y, i));
+					break;
+				}
+			}
+			continue;
+		}
+		RID *blas = mesh_structures.getptr(first);
+		if (blas == nullptr) {
+			LocalVector<Vector3i> mesh;
+			for (const Vector2i &range : p_snapshot.mesh_ranges) {
+				if (range.x == first) {
+					mesh.push_back(Vector3i(first, range.y, i));
+					break;
+				}
+			}
+			ERR_FAIL_COND_V(mesh.is_empty(), false);
+			const RID made = make(mesh, false);
+			ERR_FAIL_COND_V(!made.is_valid(), false);
+			blas = &mesh_structures.insert(first, made)->value;
+		}
+		instances.push_back(instance_of(i, slots.size(), *blas));
+		slots.push_back(i);
+	}
+	for (KeyValue<int, LocalVector<Vector3i>> &E : characters) {
+		E.value.sort(); // by their first triangles: the records' order changes as the shapes' tree is built again
+		SkinnedStructure &structure = skinned_structures[E.key];
+		bool same = structure.meshes.size() == E.value.size();
+		bool moved = false;
+		for (uint32_t k = 0; k < E.value.size() && same; k++) {
+			const Vector3i &mesh = E.value[k];
+			same = mesh.x == structure.meshes[k].x && mesh.y == structure.meshes[k].y;
+			const int at = (mesh.x - dynamic_at) * 4;
+			moved = moved || (posed && memcmp(p_snapshot.dynamic_geometry.ptr() + at, structure_dynamic_last.ptr() + at, mesh.y * 12 * sizeof(float)) != 0);
+		}
+		if (!same) { // one of them came or went (hidden, say)
+			if (structure.blas.is_valid()) {
+				p_rd->free_rid(structure.blas);
+			}
+			structure.blas = make(E.value, true);
+			ERR_FAIL_COND_V(!structure.blas.is_valid(), false);
+		} else if (moved) {
+			ERR_FAIL_COND_V(p_rd->blas_update(structure.blas) != OK, false);
+		}
+		structure.meshes = E.value;
+		instances.push_back(instance_of(E.value[0].z, slots.size(), structure.blas));
+		for (const Vector3i &mesh : E.value) {
+			slots.push_back(mesh.z);
+		}
+	}
+	structure_dynamic_last = p_snapshot.dynamic_geometry;
+	if (int(slots.size()) > structure_slots_capacity) {
+		if (structure_slots.is_valid()) {
+			p_rd->free_rid(structure_slots);
+		}
+		structure_slots_capacity = MAX(int(slots.size()) * 3 / 2, 64);
+		structure_slots = p_rd->storage_buffer_create(structure_slots_capacity * sizeof(int32_t));
+	}
+	p_rd->buffer_update(structure_slots, 0, slots.size() * sizeof(int32_t), slots.ptr());
+	if (p_snapshot.primitive_count > scene_structure_capacity || !scene_structure.is_valid()) {
+		if (scene_structure.is_valid()) {
+			p_rd->free_rid(scene_structure);
+		}
+		scene_structure_capacity = MAX(p_snapshot.primitive_count * 3 / 2, 64);
+		scene_structure = p_rd->tlas_create(scene_structure_capacity, RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT);
+		ERR_FAIL_COND_V(!scene_structure.is_valid(), false);
+	}
+	ERR_FAIL_COND_V(p_rd->tlas_build(scene_structure, instances) != OK, false);
+	structure_primitives_version = p_snapshot.primitives_version;
+	return true;
 }
 
 bool PhysXGIEffect::_ensure_shaders(RenderingDevice *p_rd) {
@@ -7059,32 +7352,8 @@ bool PhysXGIEffect::_ensure_shaders(RenderingDevice *p_rd) {
 	shaders_failed = true;
 	for (int i = 0; i < PASS_COUNT; i++) {
 		// The tracing passes twice: walking the shapes alone, and the shapes and the meshes in one loop.
-		const bool traces = i == PASS_REFLECT || i == PASS_CACHE || i == PASS_REFERENCE || i == PASS_SHADOW || i == PASS_PT_TRACE || i == PASS_VOLUME || i == PASS_FOG;
-		for (int variant = 0; variant < (traces ? 2 : 1); variant++) {
-			Ref<RDShaderFile> file;
-			file.instantiate();
-			// The sky's radiance map is an array (a layer per roughness) or one texture (a mip per roughness), as the
-			// project sets it for Godot's own shaders.
-			String defines = RendererSceneRenderRD::get_singleton()->is_using_radiance_octmap_array() ? "#define SKY_OCTMAP_ARRAY\n" : "";
-			if (variant == 1) {
-				defines += "#define MESH_WALK\n";
-			}
-			const String source = String(SHADERS[i]).replace("@WORLD@", WORLD).replace("@CACHE@", CACHE).replace("@SHADOW_TILES@", SHADOW_TILES).replace("@COMMON@", defines + String(sun_planets_inc_shader_glsl) + COMMON).replace("@PLANET_FOG@", planet_fog_inc_shader_glsl).replace("@ROWS@", itos(GROUP_ROWS[i])).replace("@SUN_MAP_SIZE@", itos(SUN_MAP_SIZE)).replace("@BRIGHT@", BRIGHT).replace("@FRESH@", FRESH).replace("@BRIGHT_SAMPLE@", BRIGHT_SAMPLE).replace("@SCREEN@", SCREEN);
-			if (file->parse_versions_from_text(source) != OK) {
-				// A compile error comes back as a parse error: its first lines say where.
-				const String err = file->get_spirv().is_valid() ? file->get_spirv()->get_stage_compile_error(RD::SHADER_STAGE_COMPUTE).get_slicec('\n', 0) + " " + file->get_spirv()->get_stage_compile_error(RD::SHADER_STAGE_COMPUTE).get_slicec('\n', 1) : file->get_base_error();
-				ERR_FAIL_V_MSG(false, vformat("PhysXGI: %s shader failed to parse: %s", PASS_NAMES[i], err));
-			}
-			Ref<RDShaderSPIRV> spirv = file->get_spirv();
-			ERR_FAIL_COND_V(spirv.is_null(), false);
-			const String err = spirv->get_stage_compile_error(RD::SHADER_STAGE_COMPUTE);
-			ERR_FAIL_COND_V_MSG(!err.is_empty(), false, vformat("PhysXGI: %s shader: %s", PASS_NAMES[i], err));
-			RID &shader = variant == 1 ? mesh_walk_shaders[i] : shaders[i];
-			RID &pipeline = variant == 1 ? mesh_walk_pipelines[i] : pipelines[i];
-			shader = p_rd->shader_create_from_spirv(file->get_spirv_stages());
-			ERR_FAIL_COND_V(!shader.is_valid(), false);
-			pipeline = p_rd->compute_pipeline_create(shader);
-			ERR_FAIL_COND_V(!pipeline.is_valid(), false);
+		if (!_make_shader(p_rd, i, WALK_SHAPES, shaders[i], pipelines[i]) || (_traces(i) && !_make_shader(p_rd, i, WALK_MESHES, mesh_walk_shaders[i], mesh_walk_pipelines[i]))) {
+			return false;
 		}
 	}
 	RD::SamplerState state;
@@ -7361,7 +7630,13 @@ void PhysXGIEffect::_run_dispatches(RenderingDevice *p_rd, bool p_one_by_one) {
 		RD::ComputeListID list = RD::INVALID_ID;
 		for (const Dispatch *d : members) {
 			const bool walk_meshes = mesh_walk && mesh_walk_pipelines[d->pass].is_valid();
-			const RID set = p_rd->uniform_set_create(d->uniforms, walk_meshes ? mesh_walk_shaders[d->pass] : shaders[d->pass], 0);
+			const bool hardware = walk_meshes && (hardware_rays == 2 || (hardware_rays == 1 && d->pass == PASS_PT_TRACE));
+			Vector<RD::Uniform> uniforms = d->uniforms;
+			if (hardware) {
+				uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 62, scene_structure));
+				uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 63, structure_slots));
+			}
+			const RID set = p_rd->uniform_set_create(uniforms, hardware ? hardware_shaders[d->pass] : (walk_meshes ? mesh_walk_shaders[d->pass] : shaders[d->pass]), 0);
 			ERR_CONTINUE(!set.is_valid());
 			sets.push_back(set);
 			if (list == RD::INVALID_ID || p_one_by_one) {
@@ -7369,10 +7644,10 @@ void PhysXGIEffect::_run_dispatches(RenderingDevice *p_rd, bool p_one_by_one) {
 					p_rd->compute_list_end();
 				}
 				// GPU timestamps (the visual profiler shows them): a stage's, or each pass's.
-				p_rd->capture_timestamp(p_one_by_one ? String("PXTGI ") + d->name : name);
+				p_rd->capture_timestamp(p_one_by_one ? String("PXTGI ") + d->name + (hardware ? " (hardware)" : "") : name);
 				list = p_rd->compute_list_begin();
 			}
-			p_rd->compute_list_bind_compute_pipeline(list, walk_meshes ? mesh_walk_pipelines[d->pass] : pipelines[d->pass]);
+			p_rd->compute_list_bind_compute_pipeline(list, hardware ? hardware_pipelines[d->pass] : (walk_meshes ? mesh_walk_pipelines[d->pass] : pipelines[d->pass]));
 			p_rd->compute_list_bind_uniform_set(list, set, 0);
 			if (d->push_size > 0) {
 				p_rd->compute_list_set_push_constant(list, d->push, d->push_size);
@@ -7990,6 +8265,14 @@ void PhysXGIEffect::_render(int p_callback_type, const RenderData *p_render_data
 	}
 	if (send_tree && s.nodes.size() > 0) {
 		rd->buffer_update(geometry_buffer, tree_offset, s.nodes.size() * sizeof(float), s.nodes.ptr());
+	}
+
+	hardware_rays = 0;
+	if (s.hardware_rays > 0) {
+		rd->capture_timestamp("PXTGI structures");
+		if (_update_structures(rd, s)) {
+			hardware_rays = s.hardware_rays;
+		}
 	}
 
 	if (s.mesh_textures.size() != mesh_textures_held) {

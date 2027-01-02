@@ -2426,12 +2426,16 @@ void PXTGI3D::_rescan() {
 	if (rebuild || wanted_size * 3 < geometry.size()) {
 		geometry.clear();
 		geometry_placed.clear();
+		mesh_ranges.clear();
 		for (uint64_t key : wanted) {
 			const GeometryBlock &block = geometry_blocks[key];
 			const int base = geometry.size() / 4;
 			// The mesh's node and triangle indices are relative: the shader adds these bases.
 			const int triangles_at = base + block.nodes.size() / 4;
 			geometry_placed.insert(key, Vector3i(base, block.type == 4 ? block.planes.size() / 4 : triangles_at, block.looks.is_empty() ? -1 : triangles_at + block.triangles.size() / 4));
+			if (!block.triangles.is_empty()) {
+				mesh_ranges.push_back(Vector2i(triangles_at, block.triangles.size() / 12));
+			}
 			geometry.append_array(block.planes);
 			geometry.append_array(block.nodes);
 			geometry.append_array(block.triangles);
@@ -2453,6 +2457,8 @@ void PXTGI3D::_rescan() {
 // The traced meshes' trees and triangles at their levels, after the static geometry (skinned in place every frame).
 void PXTGI3D::_lay_out_traced() {
 	dynamic_geometry.clear();
+	dynamic_mesh_ranges.clear();
+	HashMap<ObjectID, int> characters;
 	for (ShapeEntry &entry : shapes) {
 		if (entry.traced < 0) {
 			continue;
@@ -2469,6 +2475,8 @@ void PXTGI3D::_lay_out_traced() {
 		traced.packed_floats = nodes.size();
 		dynamic_geometry.append_array(nodes);
 		dynamic_geometry.append_array(level.triangles);
+		const int character = characters.insert(traced.root, characters.has(traced.root) ? characters[traced.root] : characters.size())->value;
+		dynamic_mesh_ranges.push_back(Vector3i(entry.geometry_b, level.triangles.size() / 12, character));
 	}
 	dynamic_version = ++versions;
 }
@@ -2997,6 +3005,7 @@ void PXTGI3D::_publish() {
 	s.debug = debug == DEBUG_GI_ONLY ? 0 : debug;
 	s.debug_view = debug_view;
 	s.measure_passes = measure_passes;
+	s.hardware_rays = hardware_rays;
 	s.history_serial = history_serial;
 	s.cache_reset = cache_reset;
 	s.multi_bounce = multi_bounce;
@@ -3097,6 +3106,8 @@ void PXTGI3D::_publish() {
 	}
 	s.geometry = geometry;
 	s.geometry_version = geometry_version;
+	s.mesh_ranges = mesh_ranges;
+	s.dynamic_mesh_ranges = dynamic_mesh_ranges;
 	s.mesh_textures = mesh_textures;
 	s.dynamic_geometry = dynamic_geometry;
 	s.dynamic_version = dynamic_version;
@@ -3480,6 +3491,8 @@ void PXTGI3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_debug"), &PXTGI3D::get_debug);
 	ClassDB::bind_method(D_METHOD("set_debug_view", "view"), &PXTGI3D::set_debug_view);
 	ClassDB::bind_method(D_METHOD("get_debug_view"), &PXTGI3D::get_debug_view);
+	ClassDB::bind_method(D_METHOD("set_hardware_rays", "mode"), &PXTGI3D::set_hardware_rays);
+	ClassDB::bind_method(D_METHOD("get_hardware_rays"), &PXTGI3D::get_hardware_rays);
 	ClassDB::bind_method(D_METHOD("set_measure_passes", "enabled"), &PXTGI3D::set_measure_passes);
 	ClassDB::bind_method(D_METHOD("get_measure_passes"), &PXTGI3D::get_measure_passes);
 	ClassDB::bind_method(D_METHOD("reset_history", "cache"), &PXTGI3D::reset_history, DEFVAL(false));
@@ -3512,6 +3525,7 @@ void PXTGI3D::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "path_traced_reference"), "set_path_traced_reference", "get_path_traced_reference");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "debug", PROPERTY_HINT_ENUM, "Off:0,Last Frame:1,Round Trip:2,World Position:5,GI Only:6,Shadow Mask:7"), "set_debug", "get_debug");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "debug_view", PROPERTY_HINT_ENUM, "Off:0,Cache:2,Stats:3"), "set_debug_view", "get_debug_view");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "hardware_rays", PROPERTY_HINT_ENUM, "Off,GI,All"), "set_hardware_rays", "get_hardware_rays");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "measure_passes"), "set_measure_passes", "get_measure_passes");
 }
 
