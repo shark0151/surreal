@@ -1350,6 +1350,7 @@ private:
 		// --- Bottom Level ---
 		Vector<RDG::ResourceTracker *> draw_trackers;
 		HashSet<RID> untracked_buffers;
+		bool allow_update = false;
 
 		// --- Top Level ---
 		uint32_t max_instance_count = 0;
@@ -1364,6 +1365,7 @@ private:
 		LocalVector<InstanceBuffer> instance_buffers;
 	};
 
+	Error _blas_build(RID p_blas, bool p_update);
 	Error _acceleration_structure_scratch_buffer_create(AccelerationStructure *p_acceleration_structure);
 	void _blas_remove_tlas_dependencies(AccelerationStructure *p_blas, RID p_blas_id);
 	void _tlas_remove_blas_dependencies(AccelerationStructure *p_tlas, RID p_tlas_id);
@@ -1398,6 +1400,7 @@ public:
 	};
 
 	Error blas_build(RID p_blas);
+	Error blas_update(RID p_blas);
 	Error tlas_build(RID p_tlas, Span<AccelerationStructureInstance> p_instances);
 
 private:

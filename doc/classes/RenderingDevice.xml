@@ -38,6 +38,14 @@
 				Once finished with your RID, you will want to free the RID using the RenderingDevice's [method free_rid] method.
 			</description>
 		</method>
+		<method name="blas_update" experimental="">
+			<return type="int" enum="Error" />
+			<param index="0" name="blas" type="RID" />
+			<description>
+				Fits the [param blas] to its vertices' new positions, which is much faster than building it again with [method blas_build]. Only the positions may have changed since it was built, not how many vertices there are or the indices. The farther they are from where they were when it was built, the slower it is to trace: build it again now and then.
+				The [param blas] must have been created with [constant ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT] and built once. As after [method blas_build], any TLAS that uses it must be built again.
+			</description>
+		</method>
 		<method name="buffer_clear">
 			<return type="int" enum="Error" />
 			<param index="0" name="buffer" type="RID" />
